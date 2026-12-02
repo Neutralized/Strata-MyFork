@@ -2382,9 +2382,14 @@ void warm_gemm_libraries(int device) {
     static const bool off = [] { const char* e = std::getenv("STRATA_PREFILL_WARM"); return e != nullptr && e[0] == '0'; }();
     if (off) return;
 #if defined(STRATA_USE_HIP)
+    // STRATA_HIPBLASLT_DEVICE=N: device N warms first, whatever the architectures, so hipBLASLt loads ITS architecture's
+    // solutions (one library per process, gemm.cu foreign_blas_arch); the other architectures' GEMMs then run on Strata's
+    // WMMA GEMM, so #3204's reason to skip the warm-up on a mixed pair does not hold.
+    const int owner = hipblaslt_device_asked();
+    if (owner >= 0 && device != owner) warm_gemm_libraries(owner);
     // #3204: not when the process sees cards of more than one architecture (gfx1151 + gfx1201: prompts -25%); see
     // warm_policy.hpp.  STRATA_PREFILL_WARM=1 asks for it anyway.
-    static const bool arch_ok = [] {
+    static const bool arch_ok = owner >= 0 || [] {
         std::vector<std::string> archs;
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess) { (void) cudaGetLastError(); return true; }

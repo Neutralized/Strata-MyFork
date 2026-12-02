@@ -678,6 +678,81 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 
 }  // namespace
 
+int hipblaslt_device_asked() {
+#if defined(__HIPCC__)
+    static const int dev = [] {
+        const char* v = std::getenv("STRATA_HIPBLASLT_DEVICE");
+        if (v == nullptr || v[0] < '0' || v[0] > '9') return -1;
+        const int d = std::atoi(v);
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || d >= count) { (void) hipGetLastError(); return -1; }
+        return d;
+    }();
+    return dev;
+#else
+    return -1;
+#endif
+}
+
+#if defined(STRATA_USE_HIP)
+namespace {
+#if defined(__HIPCC__)
+// Cards of two architectures in one process (a layer split over an RX 9060 XT gfx1200 and an RX 9070 XT gfx1201, #3204's
+// gfx1151 + gfx1201): hipBLASLt 1.5 (ROCm 10.2) keeps ONE solution library per process.  TensileHost::initialize
+// (rocblaslt/src/tensile_host.cpp) reads library/<arch>/TensileLibrary_lazy_<arch>.dat in a function-local `static int once`
+// for the device of the first call, and that file's top node is a Hardware predicate naming that one architecture.  On every
+// other architecture the heuristic then finds nothing, the tuning table's ids are "unavailable", and rocBLAS (whose gfx12
+// GEMMs default to hipBLASLt) falls back to Tensile, where the gfx12 packages carry only the untuned fallback kernels: the
+// second card's prompt projections ran 7-13x slower.  So the first device whose GEMM reaches hipBLASLt owns it, and a device
+// of another architecture runs its dense prompt GEMMs on Strata's Wave32 WMMA GEMM (gfx11 / gfx12, strata_wmma_gemm_*) where
+// the shape allows (the rest still goes to hipBLAS).  Not bit-identical to hipBLASLt (another summation order, FP32 sums).
+// STRATA_FOREIGN_ARCH_GEMM=0 turns it off; STRATA_HIPBLASLT_DEVICE=N makes device N the owner (prefill.cpp warms it first;
+// leave STRATA_PREFILL_WARM unset or 1, or another card's first GEMM can load hipBLASLt before N's does).
+std::string base_arch(int dev) {
+    hipDeviceProp_t p{};
+    if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); return {}; }
+    std::string a(p.gcnArchName);
+    if (const size_t c = a.find(':'); c != std::string::npos) a.resize(c);
+    return a;
+}
+std::atomic<int> g_blas_owner{-1};   // the device whose architecture hipBLASLt loaded (-1: none yet)
+bool foreign_blas_arch(bool has_table) {
+    static const bool off = [] { const char* v = std::getenv("STRATA_FOREIGN_ARCH_GEMM"); return v != nullptr && v[0] == '0'; }();
+    if (off) return false;
+    constexpr int kMaxDev = 64;
+    static std::atomic<int8_t> verdict[kMaxDev] = {};   // 0 unknown, 1 hipBLAS as before, 2 foreign: the WMMA GEMM
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
+    if (const int8_t v = verdict[dev].load(std::memory_order_acquire)) return v == 2;
+    const std::string mine = base_arch(dev);
+    // a GEMM reaches hipBLASLt where rocBLAS defaults to it (rocBLAS design notes: gfx117x, gfx12, gfx942/950) or where
+    // Strata's tuning table calls it; a card where neither holds never loads hipBLASLt's library and keeps its path
+    const bool reaches = has_table || mine.rfind("gfx12", 0) == 0 || mine.rfind("gfx117", 0) == 0 ||
+                         mine.rfind("gfx94", 0) == 0 || mine.rfind("gfx95", 0) == 0;
+    // STRATA_HIPBLASLT_DEVICE=N names the owner (its warm-up runs first, prefill.cpp); else the first device to get here
+    int owner = hipblaslt_device_asked();
+    const bool other = reaches && (owner >= 0 ? owner != dev : !g_blas_owner.compare_exchange_strong(owner, dev));
+    if (other) {
+        // another device owns it: foreign when its architecture differs and this card has the WMMA GEMM
+        const std::string theirs = base_arch(owner);
+        const bool foreign = !theirs.empty() && theirs != mine && strata_pf_padded_gemm_available();
+        if (foreign)
+            std::fprintf(stderr, "prefill gemm: HIP device %d (%s) is not the architecture hipBLASLt loaded (device %d, %s; one "
+                                 "library per process): its dense prompt GEMMs run on Strata's WMMA GEMM "
+                                 "(STRATA_FOREIGN_ARCH_GEMM=0 keeps hipBLAS, STRATA_HIPBLASLT_DEVICE=%d gives hipBLASLt to this card)\n",
+                         dev, mine.c_str(), owner, theirs.c_str(), dev);
+        verdict[dev].store(foreign ? 2 : 1, std::memory_order_release);
+        return foreign;
+    }
+    verdict[dev].store(1, std::memory_order_release);   // the owner, or a card that never reaches hipBLASLt
+    return false;
+}
+#else
+bool foreign_blas_arch(bool) { return false; }
+#endif
+}  // namespace
+#endif
+
 bool prompt_f16() {
 #if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
@@ -1161,8 +1236,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
-    if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+    // and, any T, on a card of another architecture than the one hipBLASLt loaded (foreign_blas_arch).  Not on the FP16
+    // prompt path (X is the FP16 image there, see below).  Only with no error pending: the kernel's "false" after a launch
+    // is hipGetLastError, so a stale error would make a product that ran fall through and run again (beta 1: added twice).
+    const bool foreign = foreign_blas_arch(hipblaslt_state_ != nullptr);
+    if (((wmma_on && bf16_on && T >= 16) || foreign) && !f16_io_ && ldx == 0 && (beta == 0.0f || beta == 1.0f) &&
+        cudaPeekAtLastError() == cudaSuccess && strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif
@@ -1310,7 +1389,10 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
-    if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    // and, any T, on a card of another architecture than the one hipBLASLt loaded (foreign_blas_arch; the FP16 prompt
+    // path keeps its route).  Only with no error pending (as in bf16: a stale error must not make a product run twice).
+    const bool foreign = foreign_blas_arch(hipblaslt_state_ != nullptr) && !f16_io_;
+    if (((wmma_on && T >= 16) || foreign) && (beta == 0.0f || beta == 1.0f) && cudaPeekAtLastError() == cudaSuccess &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }

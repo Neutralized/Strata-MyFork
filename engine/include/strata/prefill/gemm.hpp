@@ -162,6 +162,11 @@ bool prompt_f16();
 /// default; always off on HIP (its padded / MMQ paths use the scratch on the compute stream without the events).
 bool gemm_dequant_side();
 
+/// HIP: STRATA_HIPBLASLT_DEVICE=N, the device whose architecture hipBLASLt's one per-process solution library is loaded for:
+/// warm_gemm_libraries warms it first, and gemm.cu foreign_blas_arch takes it as the owner (a card of another architecture
+/// runs its dense prompt GEMMs on Strata's WMMA GEMM).  -1 when unset or not a visible device, and everywhere but HIP.
+int hipblaslt_device_asked();
+
 
 
 }  // namespace strata::prefill
