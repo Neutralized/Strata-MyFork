@@ -816,6 +816,18 @@ public:
     /// The budget passed to `pin_cache_complement` is the automatic RAM copy's (the engine chose it because the expert
     /// arena did not fit), not --resident-budget-gib: the line printed when it is cut names no flag.  Set BEFORE it.
     void budget_is_automatic(bool automatic) { budget_automatic_ = automatic; }
+    /// STRATA_SPLIT_PIN_LAST_GIB (opt-in; a layer split with the pageable RAM copy): the experts of layers [lb, le) that no GPU
+    /// holds go first in the copy, hottest first by `rank`, and at most `cap_bytes` of them are registered with the driver in
+    /// slices, with device `dev` (the last stage's card) current: its prompt path DMAs them, and with `decode` its decode PCIe
+    /// share reads them.  A slice the driver refuses ends the registration; with none the copy is pageable as before.  Set
+    /// BEFORE `pin_cache_complement`; ignored when the copy is page-locked whole (`pin`).
+    void set_split_pin_last(int64_t lb, int64_t le, int dev, uint64_t cap_bytes, bool decode) {
+        split_pin_lb_ = lb;
+        split_pin_le_ = le;
+        split_pin_dev_id_ = dev;
+        split_pin_cap_ = cap_bytes;
+        split_pin_decode_ = decode;
+    }
     void close();
 
     bool mapped() const { return base_ != nullptr; }
@@ -1296,6 +1308,15 @@ private:
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     bool budget_automatic_ = false;           ///< budget_is_automatic
+    // set_split_pin_last: the request, and the slices of the copy registered for it ([start, end) offsets, ascending; each
+    // slice's alias on the reading device; the #3431 reservations under the aliases)
+    int64_t split_pin_lb_ = -1, split_pin_le_ = -1;
+    int split_pin_dev_id_ = -1;
+    uint64_t split_pin_cap_ = 0;
+    bool split_pin_decode_ = true;
+    std::vector<uint64_t> split_pin_start_, split_pin_end_;
+    std::vector<const uint8_t*> split_pin_dev_;
+    std::vector<void*> split_pin_claims_;
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
     std::vector<Exchange> staged_;

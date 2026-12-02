@@ -12076,6 +12076,31 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+        // STRATA_SPLIT_PIN_LAST_GIB=N (opt-in, default off): a layer split with the pageable RAM copy registers at most N GiB
+        // (8 at most: two cards ran clean with ~11 GiB page-locked in all, a 33 GiB copy mapped into both blue-screened Windows) of
+        // the copy for the LAST stage's card: the hottest experts of its layers that no GPU holds, so its prompt path DMAs them
+        // and its decode PCIe share reads them.  STRATA_SPLIT_PIN_LAST_DECODE=0 keeps the decode share off (prompts only).
+        if (const char* v = std::getenv("STRATA_SPLIT_PIN_LAST_GIB"); v != nullptr && std::atof(v) > 0.0) {
+            const char* off = !o.resident_cpu_experts ? "it needs the resident RAM mode"
+                            : o.resident_pin ? "the RAM copy is page-locked whole (STRATA_RESIDENT_PIN=1)"
+                            : stages.empty() ? "it needs a layer split" : nullptr;
+            if (off != nullptr) {
+                std::fprintf(stderr, "strata generate: STRATA_SPLIT_PIN_LAST_GIB=%s is not used: %s\n", v, off);
+            } else {
+                // 2026-11-26 (user's one-shot test): STRATA_SPLIT_PIN_LAST_UNCAPPED=1 lifts the 8 GiB cap (up to the whole copy of the
+                // last stage's GPU-less experts, still in 512 MiB slices and cut by the WDDM shared segment); unset keeps 8.
+                const char* uc = std::getenv("STRATA_SPLIT_PIN_LAST_UNCAPPED");
+                const double gib = std::min((uc != nullptr && uc[0] == '1') ? 64.0 : 8.0, std::atof(v));
+                const char* dv = std::getenv("STRATA_SPLIT_PIN_LAST_DECODE");
+                const bool decode = dv == nullptr || dv[0] != '0';
+                const GpuStage& last = *stages.back();
+                src.set_split_pin_last(last.lb, last.le, last.dev, (uint64_t) (gib * 1073741824.0), decode);
+                std::fprintf(stderr, "strata generate: STRATA_SPLIT_PIN_LAST_GIB=%s: up to %.2f GiB of the RAM copy registered for "
+                                     "CUDA%d (layers %lld-%lld)%s, the decode PCIe share %s (STRATA_SPLIT_PIN_LAST_DECODE)\n",
+                             v, gib, last.dev, (long long) last.lb, (long long) (last.le - 1),
+                             gib < std::atof(v) ? " (capped)" : "", decode ? "on" : "off");
+            }
+        }
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -12196,7 +12221,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                  "cache; adaptive swaps %s\n",
                          (double) src.resident_bytes() / 1073741824.0,
-                         src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
+                         src.complement_pinned() ? (src.pinned_bytes() < src.resident_bytes() ? "partly page-locked" : "page-locked")
+                                                 : src.locked_bytes() > 0 ? "locked" : "pageable",
                          (long long) xcache.resident(),
                          o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                 : "off");

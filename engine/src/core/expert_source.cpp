@@ -1693,7 +1693,9 @@ void FileExpertSource::close() {
     io_stop();
     inputs_.clear();
     if (complement_arena_ != nullptr) {
-        if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
+        // STRATA_SPLIT_PIN_LAST_GIB: slices of a malloc'd copy, unregistered one by one; the copy is freed as a pageable one
+        for (const uint64_t at : split_pin_start_) strata::core::unregister_alias_claimed((void*) (complement_host_ + at));
+        if (complement_pinned_ && !complement_registered_ && split_pin_start_.empty()) (void) cudaFreeHost(complement_arena_);
         else {
             if (complement_registered_) (void) cudaHostUnregister(complement_arena_);
             if (complement_locked_ > 0)
@@ -1727,6 +1729,10 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    strata::core::release_alias_claimed(split_pin_claims_);
+    split_pin_start_.clear();
+    split_pin_end_.clear();
+    split_pin_dev_.clear();
     if (!maps_.empty()) {
         for (Map& m : maps_) {
 #if defined(_WIN32)
@@ -4000,6 +4006,97 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #endif
 }
 
+namespace {
+// STRATA_SPLIT_PIN_LAST_GIB: the copy laid out again.  The blobs `head` names (indices into `offsets`, each in the copy, in that
+// order) are packed at its start in slices of at most `slice` bytes that no blob crosses, each starting on an `align` boundary:
+// first the PLANNED slices, while their bytes stay within `cap` (each slice rounded up to whole 4 KiB pages: the slices together
+// stay within `cap`), then SPARE slices with the rest of `head`, which take the budget of a planned slice that is not registered
+// (split_pin_register).  Every other blob of the copy follows in its old order from the next boundary.  The slices' [start,
+// end) go to `slices`, the planned ones first (`planned` of them); returns the copy's new size.  Only the offsets move: the
+// blobs, their count and the bytes per layer are those of the old plan (plus at most `align` per slice of padding).
+uint64_t split_pin_relayout(int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes, std::vector<uint64_t>& offsets,
+                            const std::vector<size_t>& head, uint64_t cap, uint64_t slice, uint64_t align,
+                            std::vector<std::pair<uint64_t, uint64_t>>& slices, size_t& planned) {
+    const uint64_t none = detail::kNoCacheComplement;
+    auto up = [&](uint64_t x) { return (x + align - 1) / align * align; };
+    std::vector<uint64_t> next(offsets.size(), none);
+    // `spent`: the planned slices' bytes plus one 4 KiB page per slice, the most its registration rounds up
+    constexpr uint64_t kPage = 4096;
+    uint64_t at = 0, s0 = 0, spent = kPage;
+    auto place = [&](bool capped) {
+        for (const size_t i : head) {
+            if (i >= offsets.size() || offsets[i] == none || next[i] != none) continue;
+            const uint64_t b = layer_blob_bytes[i / (size_t) n_expert];
+            if (b == 0 || b > slice) continue;
+            const bool new_slice = at > s0 && at + b - s0 > slice;   // the slice is full: the next one starts on a boundary
+            const uint64_t need = b + (new_slice ? kPage : 0);
+            if (capped && (spent > cap || need > cap - spent)) continue;
+            if (new_slice) {
+                slices.emplace_back(s0, at);
+                at = s0 = up(at);
+            }
+            next[i] = at;
+            at += b;
+            spent += need;
+        }
+        if (at > s0) {
+            slices.emplace_back(s0, at);
+            at = s0 = up(at);
+        }
+    };
+    place(true);
+    planned = slices.size();
+    place(false);   // the spares: the rest of the head, colder first-come
+    std::vector<size_t> rest;
+    for (size_t i = 0; i < offsets.size(); ++i)
+        if (offsets[i] != none && next[i] == none) rest.push_back(i);
+    std::sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return offsets[a] < offsets[b]; });
+    at = up(at);
+    for (const size_t i : rest) {
+        next[i] = at;
+        at += layer_blob_bytes[i / (size_t) n_expert];
+    }
+    offsets.swap(next);
+    return at;
+}
+
+// STRATA_SPLIT_PIN_LAST_GIB: which slices to register, in order, each rounded up to whole 4 KiB pages, while the registered total
+// stays within `cap`.  try_one(k, bytes) registers slice k: 0 done, 1 refused by #3431's alias check (skipped: the next slice takes
+// its budget), 2 refused otherwise (the end).  Returns the registered slices in order; `skipped` and `stopped` say what happened.
+template <class Try>
+std::vector<size_t> split_pin_register(const std::vector<std::pair<uint64_t, uint64_t>>& slices, uint64_t cap, Try try_one,
+                                       size_t& skipped, bool& stopped, uint64_t& used) {
+    std::vector<size_t> reg;
+    skipped = 0;
+    stopped = false;
+    used = 0;
+    for (size_t k = 0; k < slices.size(); ++k) {
+        const uint64_t len = (slices[k].second - slices[k].first + 4095) / 4096 * 4096;
+        if (len > cap - used) break;   // the budget is full
+        const int r = try_one(k, len);
+        if (r == 0) {
+            reg.push_back(k);
+            used += len;
+        } else if (r == 1) {
+            ++skipped;
+        } else {
+            stopped = true;
+            break;
+        }
+    }
+    return reg;
+}
+
+// STRATA_SPLIT_PIN_LAST_GIB: the registered slice [start[k], end[k]) that holds all of [off, off + len), or -1 (a skipped slice,
+// a blob outside every slice)
+int64_t split_pin_slice_of(const std::vector<uint64_t>& start, const std::vector<uint64_t>& end, uint64_t off, uint64_t len) {
+    const auto it = std::upper_bound(start.begin(), start.end(), off);
+    if (it == start.begin()) return -1;
+    const size_t k = (size_t) (it - start.begin()) - 1;
+    return off + len <= end[k] ? (int64_t) k : -1;
+}
+}  // namespace
+
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
@@ -4284,6 +4381,13 @@ bool FileExpertSource::pin_cache_complement(
     // 8192-token chunk spent 1.5 s of its 3.9 s on host staging (arena: 0.37 s).  The regions walk each
     // stage's highest slots first, as the borrowing does; the whole copy - complement and regions
     // together - stays within one budget, and experts past it keep the file fallback they had.
+    // STRATA_SPLIT_PIN_LAST_GIB: the experts of the copy no GPU holds (the lend regions below are GPU-resident)
+    const bool split_pin = !pin && split_pin_cap_ > 0 && split_pin_dev_id_ >= 0 && split_pin_lb_ >= 0 && split_pin_le_ > split_pin_lb_;
+    std::vector<uint8_t> split_gpu_less;
+    if (split_pin) {
+        split_gpu_less.assign(offsets.size(), 0);
+        for (size_t i = 0; i < offsets.size(); ++i) split_gpu_less[i] = offsets[i] != kNoComplement;
+    }
     int64_t stage_lent = 0;
     uint64_t stage_lent_bytes = 0;
     if (!stage_lend_regions_.empty()) {
@@ -4323,6 +4427,59 @@ bool FileExpertSource::pin_cache_complement(
         stage_lent_bytes = bytes - before;
     }
 
+    // STRATA_SPLIT_PIN_LAST_GIB: the last stage's GPU-less experts, hottest first (the profile, then the unranked ones in layer
+    // order), at the start of the copy in slices of 512 MiB on 64 KiB boundaries: as many as the cap holds, then spares
+    constexpr uint64_t kSplitPinSlice = 512ull << 20, kSplitPinAlign = 64ull << 10;
+    std::vector<std::pair<uint64_t, uint64_t>> split_slices;
+    size_t split_planned = 0;   // the first split_planned slices fill the cap; the rest are spares (split_pin_relayout)
+    uint64_t split_cap = split_pin ? split_pin_cap_ : 0;
+    uint64_t split_used = 0;    // bytes registered (page-rounded), at most split_cap
+#if defined(_WIN32)
+    if (split_pin) {   // #3725's rule: what the tightest GPU's WDDM shared segment has left, less the reserve for later buffers
+        uint64_t left = std::numeric_limits<uint64_t>::max();
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
+        for (int d = 0; d < devices; ++d) {
+            cudaDeviceProp prop{};
+            uint64_t seg_budget = 0, seg_usage = 0;
+            std::string seg_why;
+            if (cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
+                strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why))
+                left = std::min(left, seg_budget > seg_usage ? seg_budget - seg_usage : 0);
+        }
+        (void) cudaGetLastError();
+        const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
+        const uint64_t reserve = (r != nullptr && *r != '\0' ? std::strtoull(r, nullptr, 10) : 2048ull) << 20;
+        if (left != std::numeric_limits<uint64_t>::max() && (left > reserve ? left - reserve : 0) < split_cap) {
+            split_cap = left > reserve ? left - reserve : 0;
+            std::fprintf(stderr, "FileExpertSource: STRATA_SPLIT_PIN_LAST_GIB: cut to %.2f GiB by the WDDM shared segment (%.2f GiB "
+                                 "left on the tightest GPU, %.2f GiB kept)\n",
+                         (double) split_cap / 1073741824.0, (double) left / 1073741824.0, (double) reserve / 1073741824.0);
+        }
+    }
+#endif
+    if (split_pin && split_cap >= kSplitPinAlign && bytes > 0) {
+        std::vector<size_t> head;
+        std::vector<uint8_t> in_head(offsets.size(), 0);
+        auto take = [&](int64_t l, int64_t e) {
+            if (l < split_pin_lb_ || l >= split_pin_le_ || l >= n_layers_ || e < 0 || e >= n_expert_) return;
+            const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (i < offsets.size() && split_gpu_less[i] && offsets[i] != kNoComplement && !in_head[i]) {
+                in_head[i] = 1;
+                head.push_back(i);
+            }
+        };
+        if (rank != nullptr)
+            for (const auto& pr : *rank) take(pr.first, pr.second);
+        for (int64_t l = split_pin_lb_; l < split_pin_le_ && l < n_layers_; ++l)
+            for (int64_t e = 0; e < n_expert_; ++e) take(l, e);
+        if (!head.empty())
+            bytes = split_pin_relayout(n_expert_, layer_blob_bytes_, offsets, head, split_cap, kSplitPinSlice, kSplitPinAlign,
+                                       split_slices, split_planned);
+    }
+    std::vector<size_t> split_reg;   // the slices registered (indices into split_slices)
+    std::vector<const uint8_t*> split_alias;
+    std::vector<void*> split_claims;
     void* arena = nullptr;
     const uint8_t* host = nullptr;
     const uint8_t* device = nullptr;
@@ -4337,6 +4494,9 @@ bool FileExpertSource::pin_cache_complement(
 #endif
     auto release = [&]() {
         if (arena == nullptr) return;
+        for (const size_t k : split_reg) strata::core::unregister_alias_claimed((void*) (host + split_slices[k].first));
+        split_reg.clear();
+        strata::core::release_alias_claimed(split_claims);
         if (pinned_ok) (void) cudaFreeHost(arena);
         else {
             if (partial_pin > 0) (void) cudaHostUnregister(arena);
@@ -4477,7 +4637,7 @@ bool FileExpertSource::pin_cache_complement(
                 }
 #endif
             } else {
-                arena = std::malloc((size_t) bytes);
+                arena = std::malloc((size_t) bytes + (split_slices.empty() ? 0 : (size_t) kSplitPinAlign));
             }
             if (arena == nullptr) {
                 const int allocation_errno = errno;
@@ -4626,6 +4786,43 @@ bool FileExpertSource::pin_cache_complement(
             }
         }
         host = (const uint8_t*) arena;
+        if (!split_slices.empty() && !pin && arena != nullptr) {
+            // STRATA_SPLIT_PIN_LAST_GIB: the copy from the next 64 KiB boundary (the malloc took that much more), and its slices
+            // registered now, before the copy below touches their pages, each in whole 4 KiB pages (what follows a slice starts on
+            // the next 64 KiB boundary), up to the cap: a slice #3431's alias check refuses is skipped (pageable; the next slice,
+            // then the spares, take its budget), any other refusal ends it
+            host = (const uint8_t*) (((uintptr_t) arena + kSplitPinAlign - 1) / kSplitPinAlign * kSplitPinAlign);
+            std::string why, skip_why;
+            size_t skipped = 0;
+            bool stopped = false;
+            split_reg = split_pin_register(split_slices, split_cap, [&](size_t k, uint64_t len) -> int {
+                const uint8_t* a = nullptr;
+                bool alias_refused = false;
+                std::string w;
+                if (strata::core::register_alias_claimed((void*) (host + split_slices[k].first), len, split_pin_dev_id_, a,
+                                                         split_claims, w, &alias_refused)) {
+                    split_alias.push_back(a);
+                    return 0;
+                }
+                if (alias_refused) {   // #3431: that slice stays pageable, the next one takes its budget
+                    if (skip_why.empty()) skip_why = w;
+                    return 1;
+                }
+                why = w;
+                return 2;
+            }, skipped, stopped, split_used);
+            size_t spares = 0;
+            for (const size_t k : split_reg) spares += k >= split_planned ? 1 : 0;
+            uint64_t planned_bytes = 0;
+            for (size_t k = 0; k < split_planned; ++k) planned_bytes += (split_slices[k].second - split_slices[k].first + 4095) / 4096 * 4096;
+            std::fprintf(stderr, "FileExpertSource: STRATA_SPLIT_PIN_LAST_GIB: %zu of %zu slices registered for device %d (%.2f of %.2f "
+                                 "GiB: the hottest experts of layers %lld-%lld no GPU holds), %zu skipped%s%s%s%s%s\n",
+                         split_reg.size(), split_planned, split_pin_dev_id_, (double) split_used / 1073741824.0,
+                         (double) planned_bytes / 1073741824.0, (long long) split_pin_lb_, (long long) (split_pin_le_ - 1), skipped,
+                         skipped > 0 ? " (GPU alias collision, #3431; the first: " : "", skipped > 0 ? skip_why.c_str() : "",
+                         skipped > 0 ? (spares > 0 ? "; spare slices took their budget)" : ")") : "",
+                         stopped ? "; stopped: " : "", stopped ? why.c_str() : "");
+        }
     }
 
     // Copied layer by layer on a few threads: the page faults of the mapped file are the cost, and they overlap.
@@ -4787,6 +4984,25 @@ bool FileExpertSource::pin_cache_complement(
     complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
+    if (!split_reg.empty()) {
+        // a registered prefix of the copy (pinned() reads complement_pin_limit_), each slice with its own alias (device_alias)
+        split_pin_start_.clear();
+        split_pin_end_.clear();
+        for (const size_t k : split_reg) {
+            split_pin_start_.push_back(split_slices[k].first);
+            split_pin_end_.push_back(split_slices[k].second);
+        }
+        split_pin_dev_ = split_alias;
+        split_pin_claims_.swap(split_claims);
+        complement_pinned_ = true;
+        complement_partial_ = true;
+        // the registered bytes (pinned_bytes()); pinned() tests the slices themselves: a skipped slice is a hole
+        complement_pin_limit_ = split_used;
+        // the FIRST slice's alias only (non-null for the checks that need one): every slice has its own alias, so nothing may
+        // add an offset to it - device_alias resolves per slice, and the exchange paths that would (soft_commit_exchanges,
+        // reserve_exchanges' rotation) refuse while split slices exist
+        complement_device_ = split_pin_dev_.front();
+    }
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
     complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
@@ -4867,8 +5083,9 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     // layers of several block sizes (a GGUF's mixed i-quants): spares of every size, see ExchangeStorage
     bounce = std::max<int64_t>(0, std::min(bounce, n));
     const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
+    // (STRATA_SPLIT_PIN_LAST_GIB's slices: never, as complement_device_ is the first slice's alias only)
     const bool eligible = requested && rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
-                          complement_pinned_ && !complement_partial_ &&
+                          complement_pinned_ && !complement_partial_ && split_pin_start_.empty() &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
@@ -4935,6 +5152,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
 
 bool FileExpertSource::soft_commit_exchanges() {
     if (staged_.empty()) return true;
+    if (!split_pin_start_.empty()) return false;   // STRATA_SPLIT_PIN_LAST_GIB: complement_device_ is one slice's alias only
     if (exchange_storage_.active() || !xstage_pinned_ || xstage_ == nullptr || !complement_pinned_ || complement_device_ == nullptr)
         return false;
     if (xstage_dev_ == nullptr) {
@@ -5304,6 +5522,9 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;
+    if (!split_pin_start_.empty())   // STRATA_SPLIT_PIN_LAST_GIB: inside a registered slice (a skipped one is a hole)
+        return layer >= split_pin_lb_ && layer < split_pin_le_ &&
+               split_pin_slice_of(split_pin_start_, split_pin_end_, complement_offsets_[at_index], layer_blob_bytes_[(size_t) layer]) >= 0;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
            complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
@@ -5316,10 +5537,19 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
         return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
+    if (!split_pin_start_.empty()) {   // STRATA_SPLIT_PIN_LAST_GIB: the slice's own alias (one registration per slice)
+        if (layer < split_pin_lb_ || layer >= split_pin_le_) return nullptr;   // the slices hold the last stage's layers only
+        const uint64_t off = complement_offsets_[index];
+        const int64_t k = split_pin_slice_of(split_pin_start_, split_pin_end_, off, layer_blob_bytes_[(size_t) layer]);
+        return k < 0 ? nullptr : split_pin_dev_[(size_t) k] + (size_t) (off - split_pin_start_[(size_t) k]);
+    }
     return complement_device_ + (size_t) complement_offsets_[index];
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
+    // STRATA_SPLIT_PIN_LAST_GIB: the decode PCIe share on the last stage's layers only (pinned() picks the registered blobs)
+    if (complement_ready_ && !split_pin_start_.empty())
+        return split_pin_decode_ && layer >= split_pin_lb_ && layer < split_pin_le_ && layer < n_layers_;
     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;

@@ -121,6 +121,18 @@ struct PinnedArena {
 /// destructors must not run after it.  Returns the ranges unregistered; 0 elsewhere.
 int unregister_arena_ranges();
 
+/// STRATA_SPLIT_PIN_LAST_GIB: registers [p, p + n) of a pageable host block (Portable | Mapped, as the arena's ranges), with
+/// `read_dev` current, and on Windows HIP reserves the range's GPU alias on every visible device (#3431, deduplicated); a range
+/// whose alias covers memory in use is unregistered again and refused.  On success `alias` is the range's address for kernels
+/// on `read_dev`.  False on any failure, with nothing registered and no CUDA error left set; `alias_refused` (optional) is set
+/// when the only reason was #3431's check (a GPU alias over memory in use), so the caller may go on with another range.  Undo
+/// with unregister_alias_claimed.
+bool register_alias_claimed(void* p, uint64_t n, int read_dev, const uint8_t*& alias, std::vector<void*>& claims,
+                            std::string& why, bool* alias_refused = nullptr);
+/// Unregisters a range register_alias_claimed took (`claims` are freed only by release_alias_claimed, after every range).
+void unregister_alias_claimed(void* p);
+void release_alias_claimed(std::vector<void*>& claims);
+
 struct LoadStats {
     double seconds = 0.0;
     // Loader fix: the two halves of `seconds`, both SUMMED OVER THE READER THREADS rather than wall clock, so

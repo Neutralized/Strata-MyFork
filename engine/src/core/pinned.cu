@@ -1023,6 +1023,67 @@ int unregister_arena_ranges() {
 #endif
 }
 
+bool register_alias_claimed(void* p, uint64_t n, int read_dev, const uint8_t*& alias, std::vector<void*>& claims,
+                            std::string& why, bool* alias_refused) {
+    alias = nullptr;
+    if (alias_refused != nullptr) *alias_refused = false;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); why = "no current device"; return false; }
+    auto back = [&](const char* w) {
+        (void) cudaSetDevice(cur);
+        (void) cudaGetLastError();
+        if (w != nullptr && why.empty()) why = w;
+        return false;
+    };
+    if (cudaSetDevice(read_dev) != cudaSuccess) return back("the reading device cannot be made current");
+    if (pin_register(p, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess)
+        return back("the driver refused to register it");
+    // #3431's reservations for this range; handed to `claims` only once the range is kept (after the last check below)
+    std::vector<void*> got;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    // #3431 on every device: HIP maps a registered range into each device (one alias per device, ROCm clr ihipHostRegister);
+    // the same alias twice is claimed once
+    int nd = 0;
+    if (cudaGetDeviceCount(&nd) != cudaSuccess) nd = 0;
+    std::vector<void*> seen;
+    for (int d = 0; d < nd; ++d) {
+        void* a = nullptr;
+        if (cudaSetDevice(d) != cudaSuccess || cudaHostGetDevicePointer(&a, p, 0) != cudaSuccess || a == nullptr || a == p) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (std::find(seen.begin(), seen.end(), a) != seen.end()) continue;
+        seen.push_back(a);
+        if (!claim_alias(p, n, got, why)) {
+            (void) cudaSetDevice(read_dev);
+            (void) pin_unregister(p);       // the range first, then the reservations under its aliases (release_alias_claims)
+            release_alias_claims(got);
+            if (alias_refused != nullptr) *alias_refused = true;
+            return back(nullptr);
+        }
+    }
+#endif
+    void* a = nullptr;
+    if (cudaSetDevice(read_dev) != cudaSuccess || cudaHostGetDevicePointer(&a, p, 0) != cudaSuccess || a == nullptr) {
+        (void) cudaGetLastError();
+        (void) pin_unregister(p);
+        release_alias_claims(got);
+        return back("no device alias on the reading device");
+    }
+    claims.insert(claims.end(), got.begin(), got.end());
+    alias = (const uint8_t*) a;
+    (void) cudaSetDevice(cur);
+    (void) cudaGetLastError();
+    return true;
+}
+
+void unregister_alias_claimed(void* p) {
+    (void) pin_unregister(p);
+    (void) cudaGetLastError();
+}
+
+void release_alias_claimed(std::vector<void*>& claims) { release_alias_claims(claims); }
+
 PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, uniform_bounds(bytes, slice)) {
     if (slice_bytes) slice_bytes = slice;   // sliced registration: record the uniform size
 }
