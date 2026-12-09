@@ -2201,7 +2201,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
-                if (!q8_attn) quant_in(xm, (int) N);
+                // STRATA_DENSE_BF16: BF16 qkv and gate read xm itself, so no q8_1 image when neither needs one
+                if (wqkv->native_type == 30 && wg->native_type == 30) { if (!q8_attn) il_ready = false; }
+                else if (!q8_attn) quant_in(xm, (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
 #else
@@ -2352,11 +2354,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
+                                    (g_qfuse() && wout->native_type != 30) ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it.
+                // STRATA_DENSE_BF16: a BF16 ssm_out reads y_ itself, no q8_1 image
+                if (wout->native_type == 30) il_ready = false;
+                else if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
 #ifdef STRATA_WITH_LOOP
@@ -2418,7 +2423,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e == nullptr || std::atoi(e) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
-                if (!q8_attn) quant_in(xm, (int) N);
+                // STRATA_DENSE_BF16: BF16 q, k and v read xm itself, so no q8_1 image when none of them needs one
+                if (wq->native_type == 30 && wk->native_type == 30 && wv->native_type == 30) { if (!q8_attn) il_ready = false; }
+                else if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
 #ifdef STRATA_WITH_LOOP
@@ -2982,7 +2989,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (wo->native_type == 30) il_ready = false;   // STRATA_DENSE_BF16: a BF16 attn_output reads attn32_ itself
+                else quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N, attn32_ + (size_t) tb * NH * HD);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
