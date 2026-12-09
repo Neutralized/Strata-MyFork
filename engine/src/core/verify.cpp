@@ -2119,7 +2119,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
-        auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+        // STRATA_DENSE_BF16 (native_type 30): the pack's BF16 copy, read on the FP32 activation rows `xf` (row stride n_in) -
+        // every row bitwise its own single-row bf16_gemv_fp32_mmvf, as the native MMVQ columns are theirs
+        auto mm_bf16 = [&](const WeightRef* w, const float* xf, float* out, int n_in, int n_out, void* st) {
+            bf16_gemv_fp32_mmvf_multi(xf, n_in, (const uint16_t*) w->native_data, out, n_out, n_in, n_out, n, st);
+        };
+        auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out, const float* xf) {
+            if (w->native_type == 30) { mm_bf16(w, xf, out, n_in, n_out, cs); return; }
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
@@ -2210,9 +2216,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
-                    mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
-                    if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
-                                                              (int) N, (int) ZV, n, side2_);
+                    mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C, xm);
+                    if (wg->native_type == 30) mm_bf16(wg, xm, z_ + (size_t) tb * ZV, (int) N, (int) ZV, side2_);   // STRATA_DENSE_BF16
+                    else if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
+                                                                   (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
@@ -2226,8 +2233,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
                     fork(1);
-                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
-                                df_side_[1]);
+                    if (wg->native_type == 30) mm_bf16(wg, xm, z_ + (size_t) tb * ZV, (int) N, (int) ZV, df_side_[1]);   // STRATA_DENSE_BF16
+                    else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
+                                     df_side_[1]);
                 }
 #ifdef STRATA_WITH_LOOP
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
@@ -2238,10 +2246,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C, xm);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C, xm);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
@@ -2292,10 +2300,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV, xm);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV, xm);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
@@ -2350,7 +2358,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
                 if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
-                mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
@@ -2420,8 +2428,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 if (qbr) {
                     fork(0);
-                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                (int) (NH * 2 * HD), n, df_side_[0]);
+                    if (wq->native_type == 30) mm_bf16(wq, xm, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), df_side_[0]);   // STRATA_DENSE_BF16
+                    else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                     (int) (NH * 2 * HD), n, df_side_[0]);
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
@@ -2638,7 +2647,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool q_il = side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), xm);
+                    else if (wq->native_type == 30) mm_bf16(wq, xm, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), ns);   // STRATA_DENSE_BF16
                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -2697,8 +2707,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), xm);
+                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), xm);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
@@ -2973,7 +2983,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
-                mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N, attn32_ + (size_t) tb * NH * HD);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,

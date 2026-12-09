@@ -231,9 +231,12 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
+    // STRATA_DENSE_BF16 (native type 30): a projection the file keeps BF16 is read as BF16 on the FP32 rows
+    // (bf16_gemv_fp32_mmvf_multi); its siblings keep their MMVQ, without the IL / pair forms (they assume both are native)
+    const bool bf_g = nw.gate_type == 30, bf_u = nw.up_type == 30, bf_d = nw.down_type == 30;
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
-    if (!x_q8_1) {
+    if (!x_q8_1 && !(bf_g && bf_u)) {
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
@@ -243,7 +246,12 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
-    if (use_gu_il) {
+    if (bf_g || bf_u || bf_d) {   // STRATA_DENSE_BF16
+        if (bf_g) bf16_gemv_fp32_mmvf_multi(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_embd, n_ff, n_tok, stream);
+        else native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        if (bf_u) bf16_gemv_fp32_mmvf_multi(x, n_embd, (const uint16_t*) nw.up_data, up, n_ff, n_embd, n_ff, n_tok, stream);
+        else native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else if (use_gu_il) {
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
@@ -262,6 +270,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
 #endif
     const int n = (int) (n_ff * n_tok);
+    if (bf_d) {   // STRATA_DENSE_BF16: SwiGLU in FP32 (the products stay in `gate`, where the down LoRA reads them too),
+                  // then the BF16 down projection on those rows
+        native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+        bf16_gemv_fp32_mmvf_multi(gate, n_ff, (const uint16_t*) nw.down_data, out, n_embd, n_ff, n_embd, n_tok, stream);
+    } else {
 #ifdef STRATA_WITH_LOOP
     if (fused_swiglu_q81_enabled() && !has_down_lora) {
 #else
@@ -278,6 +291,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     } else {
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     }
+    }   // !bf_d
 #ifdef STRATA_WITH_LOOP
     if (has_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);

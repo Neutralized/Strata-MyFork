@@ -481,6 +481,31 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 namespace {
 // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
 bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+
+// STRATA_DENSE_BF16 (native type 30: a projection the file keeps BF16, read from the pack's copy): rows [row0, row0 + rows) of
+// the row-major BF16 matrix as FP16 for the prompt path's GEMM, round to nearest even - exact in the FP16 normal range.  A
+// finite value past +-65504 saturates there (no weight is near it); inf and NaN stay what they are.  Only dequant_f16 and
+// dequant_f16_ld take type 30: geometry() does not know it, so dequant_bf16_supported / dequant_bf16 / dequant_f32 are as before.
+__global__ void bf16_rows_to_f16_kernel(const uint16_t* __restrict__ in, int64_t rows, int64_t cols, int64_t ld,
+                                        uint16_t* __restrict__ out) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cols) return;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        float f = __uint_as_float((uint32_t) in[r * cols + c] << 16);
+        if (f > 65504.0f && f <= 3.40282347e+38f) f = 65504.0f;
+        else if (f < -65504.0f && f >= -3.40282347e+38f) f = -65504.0f;
+        out[r * ld + c] = __half_as_ushort(__float2half_rn(f));
+    }
+}
+void bf16_rows_to_f16(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int64_t ld, uint16_t* out, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if (ld <= 0) ld = cols;
+    const dim3 grid((unsigned) ((cols + 255) / 256), (unsigned) (rows < 65535 ? rows : 65535));
+    bf16_rows_to_f16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>((const uint16_t*) blocks + (size_t) row0 * (size_t) cols,
+                                                                      rows, cols, ld, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "dequant (BF16 -> FP16) launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
 }  // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
@@ -490,6 +515,10 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
 
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
+    if (ggml_type == 30) {   // STRATA_DENSE_BF16
+        bf16_rows_to_f16(blocks, row0, rows, cols, cols, out, stream);
+        return;
+    }
     if (iq_only(ggml_type)) {
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
@@ -500,6 +529,11 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 
 bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, int64_t ld,
                     uint16_t* out, void* stream) {
+    if (ggml_type == 30) {   // STRATA_DENSE_BF16
+        if (rows <= 0 || cols <= 0 || ld < cols || ld % 8 != 0) return false;
+        bf16_rows_to_f16(blocks, row0, rows, cols, ld, out, stream);
+        return true;
+    }
     int be = 0, bb = 0;
     if (iq_only(ggml_type) || !geometry(ggml_type, be, bb) || cols % be != 0 || rows <= 0 || ld < cols || ld % 8 != 0)
         return false;

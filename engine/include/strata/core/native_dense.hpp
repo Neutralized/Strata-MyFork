@@ -9,6 +9,10 @@ namespace strata::core {
 class WeightTable;
 struct WeightRef;
 
+/// A BF16 matrix (`n` values, a multiple of 32) as Q8_0 blocks with ggml's reference rounding - the conversion #4741 applies
+/// to a BF16 projection, also used for a BF16 `output.weight` (NativeHead::load).
+std::vector<uint8_t> q8_0_from_bf16(const uint16_t* x, uint64_t n);
+
 // Experimental GDN/QSA/shared-expert projection overrides. Upload unchanged native GGUF
 // blocks once, then attach them to the matching canonical WeightRef. Unsupported
 // types retain their canonical paths. Owns one Q8_1 scratch vector shared by all

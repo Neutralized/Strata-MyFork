@@ -5481,6 +5481,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_BF16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 215,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "fork: a #4741 projection that the GGUF keeps BF16 (GDN attn_qkv/attn_gate/ssm_out, QSA attn_q/k/v/output, shared-expert gate/up/down) is read as BF16 from the pack's arena copy (native type 30) in the verify windows and converted to FP16 for the prompt GEMMs, instead of a Q8_0 copy; unset/0 = Q8_0 as before",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_F32",
    "backends": [
     "cuda"

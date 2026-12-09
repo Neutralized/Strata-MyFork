@@ -207,6 +207,14 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
            ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
+// STRATA_DENSE_BF16=1: such a projection is read as BF16 instead - native_data points at the pack's own BF16 copy in the
+// weight arena (native_type 30: nothing is uploaded, no Q8_0 copy is made).  The verify window reads it with
+// bf16_gemv_fp32_mmvf_multi on the FP32 activations, the shared expert likewise, and the prompt path's GEMM takes it
+// converted to FP16 (dequant_f16).  Unset or 0: served as Q8_0, as before.
+bool dense_bf16_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_DENSE_BF16"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -216,8 +224,12 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    const void* borrowed = nullptr;   // STRATA_DENSE_BF16: the arena's BF16 copy (not owned here, never freed here)
 };
 }
+
+// The #4741 rounding for other callers (the native head): the same function, the same bytes
+std::vector<uint8_t> q8_0_from_bf16(const uint16_t* x, uint64_t n) { return q8_0_of_bf16(x, n); }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
@@ -280,7 +292,8 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 }
                 const auto& ref = found->second;
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741
-                    total += alloc_bytes((uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1);
+                    // STRATA_DENSE_BF16=1: `load` allocates nothing for it (the arena's BF16 copy, priced by pool_bytes)
+                    if (!dense_bf16_on()) total += alloc_bytes((uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1);
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -368,6 +381,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+        uint64_t bf16_count = 0, bf16_bytes = 0;   // STRATA_DENSE_BF16: the projections read from the arena's BF16 copy
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -448,6 +462,19 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
+                    if (dense_bf16_on()) {   // STRATA_DENSE_BF16=1: read as BF16 from the arena's copy, nothing uploaded
+                        if (ref.data == nullptr || !ref.resident || ref.elements != ref.ne0 * ref.ne1 ||
+                            ref.bytes != (uint64_t) ref.elements * 2) {
+                            err = "native dense (STRATA_DENSE_BF16): " + tensor.name +
+                                  " has no resident BF16 copy in the weight arena";
+                            return false;
+                        }
+                        max_in = (std::max)(max_in, (int) ref.ne0);   // sizes the shared q8_1 scratch (0 would refuse it)
+                        ++bf16_count;
+                        bf16_bytes += ref.bytes;
+                        pending.push_back(Pending{&ref, 30, ref.bytes, DevicePtr(), DevicePtr(), false, ref.data});
+                        continue;
+                    }
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
                     const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
                     void* allocation = nullptr;
@@ -637,10 +664,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
         for (auto& item : pending) {
-            item.ref->native_data = item.data.get();
+            item.ref->native_data = item.borrowed != nullptr ? item.borrowed : item.data.get();
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
             item.ref->native_q8_1 = scratch.get();
+            if (item.borrowed != nullptr) continue;   // STRATA_DENSE_BF16: the arena owns it (release() must not free it)
             if (item.inplace_packed) {
                 strata::kernels::native_q8_0_packed_register(item.data.get(), item.data.get(), (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
@@ -663,6 +691,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (inplace_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_INPLACE=1 packed %zu Q8_0 matrices in-place (%.1f MiB, +0.0 MiB VRAM)\n",
                          inplace_count, inplace_bytes / 1048576.0);
+        if (bf16_count) {
+            int dev = -1;
+            if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
+            std::fprintf(stderr, "native dense: STRATA_DENSE_BF16=1: CUDA%d reads %llu projections as BF16 from the pack's copy "
+                                 "(%.1f MiB, no Q8_0 copies made)\n",
+                         dev, (unsigned long long) bf16_count, bf16_bytes / 1048576.0);
+            if (strata::core::manifest::enabled())
+                strata::core::manifest::instance().tensors("dense_bf16_pack_copy", "BF16", bf16_count, bf16_bytes);
+        }
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
         layer_bytes_ = std::move(per_layer);
