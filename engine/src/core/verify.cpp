@@ -2057,6 +2057,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             pending = false;
         }
+        // STRATA_DENSE_BF16: when every projection that reads this layer's attention input is BF16, nothing reads its q8_1 image,
+        // so the hyper-connection read does not write one (gfx12 has STRATA_QFUSE_HC on by default)
+        const auto bf16_proj = [&](const char* suffix) {
+            const WeightRef* w = v.get(suffix);
+            return w != nullptr && w->native_data != nullptr && w->native_type == 30;
+        };
+        const bool attn_in_bf16 = is_qsa_layer(g, l) ? bf16_proj("attn_q.weight") && bf16_proj("attn_k.weight") && bf16_proj("attn_v.weight")
+                                                     : bf16_proj("attn_qkv.weight") && bf16_proj("attn_gate.weight");
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
@@ -2071,7 +2079,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                if (qcnt_ != nullptr && !(half == 0 && attn_in_bf16)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
