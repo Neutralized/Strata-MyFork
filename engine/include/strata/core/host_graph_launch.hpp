@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <thread>
 #include <utility>
@@ -22,6 +23,10 @@ public:
             worker_ = std::thread([this, graph, device] {
                 auto error = cudaSetDevice(device);
                 if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
+                // Niko1221/Strata#9144 (rituos): HIP/WDDM keeps the tail of the graph in a partly filled command buffer until
+                // the stream is flushed; the caller's query() right after the hand-off does nothing while the launch is pending,
+                // so submit it here.  STRATA_HGL_FLUSH=0 turns it off.
+                if (error == cudaSuccess && flush_after_launch()) (void) cudaStreamQuery(stream_);
                 error_ = error;
                 pending_.store(false, std::memory_order_release);
             });
@@ -53,6 +58,10 @@ public:
     }
 
 private:
+    static bool flush_after_launch() {
+        static const bool on = [] { const char* v = std::getenv("STRATA_HGL_FLUSH"); return v == nullptr || v[0] != '0'; }();
+        return on;
+    }
     cudaStream_t stream_;
     std::function<void()> release_waits_;
     std::atomic<bool> pending_{false};
