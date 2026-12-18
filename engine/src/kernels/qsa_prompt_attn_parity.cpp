@@ -362,8 +362,10 @@ int main(int argc, char** argv) {
         }
 #if defined(_WIN32)
         _putenv_s("STRATA_HIP_WMMA", "1");
+        _putenv_s("STRATA_HIP_WMMA_FP16", "1");   // fp16 K/V through the same kernel (KVM 0)
 #else
         setenv("STRATA_HIP_WMMA", "1", 1);
+        setenv("STRATA_HIP_WMMA_FP16", "1", 1);
 #endif
     }
 #endif
@@ -372,13 +374,17 @@ int main(int argc, char** argv) {
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
     fails += run(1, ctx, nq, reps);
+    fails += run(0, ctx, nq, reps);   // FP16 KV (on AMD: the matrix-core kernel's KVM 0, STRATA_HIP_WMMA_FP16=1 set above)
 #if !defined(__HIP_PLATFORM_AMD__)
-    fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
 #endif
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+#if defined(__HIP_PLATFORM_AMD__)
+    fails += run(0, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run(0, 2100, std::min<int64_t>(nq, 256), reps);
+#endif
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }
