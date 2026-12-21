@@ -9,6 +9,7 @@ GGUF's vocabulary are skipped without it (STRATA_NANO_GGUF names another path).
 """
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -33,6 +34,93 @@ def tokenizer():
         import strata_tokenizer as ST
         _TOK.append(ST.Tokenizer.from_gguf(GGUF))
     return _TOK[0]
+
+
+def _has_tools_or_calls(req) -> bool:
+    return bool(req.get("tools")) or any(isinstance(m, dict) and m.get("tool_calls") for m in req.get("messages") or [])
+
+
+def _runs(ids):
+    """ids -> [control id | [text ids]], in order."""
+    out = []
+    for t in ids:
+        if t < ND.N_SPECIAL:
+            out.append(t)
+        elif out and isinstance(out[-1], list):
+            out[-1].append(t)
+        else:
+            out.append([t])
+    return out
+
+
+def _text(tk, ids) -> str:
+    return b"".join(tk.token_bytes(i) for i in ids).decode("utf-8")
+
+
+def mistral_view_of_upstream(tk, req, up_ids):
+    """Upstream's ids for `req` with only the pieces Mistral's tokenizer writes differently re-encoded, each after checking that
+    upstream's piece says the same thing:
+
+    * [AVAILABLE_TOOLS]: upstream dumps the request's array (keys sorted, compact); Mistral {"type", "function": {"name",
+      "description", "parameters"}} in the client's key order with ", " / ": " (checked against the request's tools, parsed);
+    * each [ARGS]: upstream writes a call's arguments as sent (a string as is, an object compact and sorted, null as null);
+      Mistral parses and dumps them again, missing or null as {} (checked: upstream's piece parses to the request's value);
+    * systems: upstream joins all system / developer turns into one block at the start; Mistral writes each where it stands
+      (here: at the start or at the end of the conversation, the only places the fixture has them);
+    * a message whose content is several text parts: upstream joins them with a newline, Mistral with nothing."""
+    msgs = [m for m in req["messages"] if isinstance(m, dict)]
+    runs = _runs(up_ids)
+    # systems
+    kinds = [ND._kind(m.get("role") if isinstance(m.get("role"), str) else "user") if "role" in m else "user" for m in msgs]
+    lead = 0
+    while lead < len(msgs) and kinds[lead] == "system":
+        lead += 1
+    tail = len(msgs)
+    while tail > lead and kinds[tail - 1] == "system":
+        tail -= 1
+    assert "system" not in kinds[lead:tail], "a system turn mid-conversation: extend mistral_view_of_upstream"
+    sys_texts = [ND.message_text(m.get("content")) for m, k in zip(msgs, kinds) if k == "system"]
+    lead_blocks, tail_blocks = [], []
+    for k, m in enumerate(msgs):
+        text = ND.message_text(m.get("content"))
+        if kinds[k] == "system" and text:
+            (lead_blocks if k < lead else tail_blocks).extend([ND.ID_SYS, tk.encode_plain(text), ND.ID_SYS_END])
+    if any(sys_texts):
+        assert runs[:2] == [ND.ID_BOS, ND.ID_SYS] and runs[3] == ND.ID_SYS_END
+        assert _text(tk, runs[2]) == "\n\n".join(t for t in sys_texts if t)
+        runs = [ND.ID_BOS, *lead_blocks, *runs[4:]]
+    end = len(runs) - 2 if runs[-2:] == [ND.ID_THINK, ND.ID_THINK_END] and ND.request_effort(req, "low") == "none" else len(runs)
+    runs = runs[:end] + tail_blocks + runs[end:]
+    # the tools
+    if ND.ID_AVAIL_TOOLS in runs:
+        k = runs.index(ND.ID_AVAIL_TOOLS)
+        assert json.loads(_text(tk, runs[k + 1])) == req["tools"]
+        mistral = [{"type": "function", "function": {"name": t["function"]["name"], "description": t["function"]["description"],
+                                                     "parameters": t["function"]["parameters"]}} for t in req["tools"]]
+        assert json.loads(ND.mistral_tools(req["tools"])) == mistral
+        runs[k + 1] = tk.encode_plain(json.dumps(mistral, ensure_ascii=False))
+    # the arguments, in the order of the calls
+    calls = []
+    for m in msgs:
+        for c in m.get("tool_calls") or []:
+            fn = c["function"] if isinstance(c.get("function"), dict) else c
+            if isinstance(fn.get("name"), str) and fn["name"]:
+                calls.append(fn.get("arguments", "{}") if "arguments" in fn else "{}")
+    at = [k for k, r in enumerate(runs) if r == ND.ID_ARGS]
+    assert len(at) == len(calls)
+    for k, a in zip(at, calls):
+        assert json.loads(_text(tk, runs[k + 1])) == (json.loads(a) if isinstance(a, str) else a)
+        value = {} if a is None else json.loads(a) if isinstance(a, str) else a
+        runs[k + 1] = tk.encode_plain(json.dumps(value, ensure_ascii=False))
+    # several text parts in one message
+    for m in msgs:
+        parts = [p["text"] for p in m.get("content") if isinstance(p, dict) and p.get("type") == "text"] \
+            if isinstance(m.get("content"), list) else []
+        if len(parts) > 1:
+            hits = [k for k, r in enumerate(runs) if isinstance(r, list) and _text(tk, r) == "\n".join(parts)]
+            assert len(hits) == 1
+            runs[hits[0]] = tk.encode_plain("".join(parts))
+    return [t for r in runs for t in (r if isinstance(r, list) else [r])]
 
 
 class Pictures(unittest.TestCase):
@@ -71,11 +159,27 @@ class UpstreamIds(unittest.TestCase):
         self.assertEqual(bad, [], f"{len(bad)} of {len(cases)} texts differ from upstream")
 
     def test_chat_request_ids(self):
+        """Upstream's ids, exactly, for every request without tools or calls.  A request with them differs from upstream on
+        purpose, and only where Mistral's tokenizer writes it differently (mistral_view_of_upstream): the tools and the
+        arguments in mistral_common's JSON, each system turn its own block where it stands, the text parts of one message
+        joined with nothing.  The ids upstream wrote for everything else are kept and must match ours."""
         tk = tokenizer()
         cases = json.loads((FIX / "chat_up_ids.json").read_text(encoding="utf-8"))
-        # (a picture is one [IMG] in ours; upstream feeds its rows beside the ids, so its list has none)
-        bad = [c["name"] for c in cases if [t for t in ND.encode_request(tk, c["request"]) if t != ND.ID_IMG] != c["up_ids"]]
-        self.assertEqual(bad, [], f"{len(bad)} of {len(cases)} requests differ from upstream")
+        exact = changed = 0
+        for c in cases:
+            req = c["request"]
+            # upstream's server default effort is low (--reasoning); ours is the model's own, high (test_default_effort)
+            # (a picture is one [IMG] in ours; upstream feeds its rows beside the ids, so its list has none)
+            ours = [t for t in ND.encode_request(tk, req, "low") if t != ND.ID_IMG]
+            if not _has_tools_or_calls(req):
+                self.assertEqual(ours, c["up_ids"], c["name"])
+                exact += 1
+                continue
+            want = mistral_view_of_upstream(tk, req, c["up_ids"])
+            self.assertNotEqual(want, c["up_ids"], c["name"])       # each such case does change
+            self.assertEqual(ours, want, c["name"])
+            changed += 1
+        self.assertEqual((exact, changed), (21, 19))
 
     def test_round_trip_bytes(self):
         tk = tokenizer()
@@ -170,6 +274,230 @@ class Output(unittest.TestCase):
         self.assertEqual(ND.force_text("<tool_call>\n<function=bash>\n"), "[TOOL_CALLS]bash[ARGS]")
         self.assertEqual(ND.force_text("<tool_call>\n"), "[TOOL_CALLS]")
 
+
+
+class MistralReference(unittest.TestCase):
+    """mistral_common 2.0's own expected prompts (fixtures/nano/mistral_v15_cases.json, Apache-2.0): the requests rebuilt from
+    its recipes give the same text, control tokens written as their names (the GGUF's token text for them), the rest
+    through the tokenizer's bytes."""
+    MARKER = re.compile(r"<s>|</s>|\[/?(?:INST|AVAILABLE_TOOLS|TOOL_RESULTS|SYSTEM_PROMPT|THINK|MODEL_SETTINGS)\]|\[TOOL_CALLS\]"
+                        r"|\[ARGS\]|\[IMG(?:_BREAK|_END)?\]")
+
+    def test_v15_cases(self):
+        tk = tokenizer()
+        doc = json.loads((FIX / "mistral_v15_cases.json").read_text(encoding="utf-8"))
+        self.assertIn("Apache License", doc["source"])
+        done = []
+        for c in doc["cases"]:
+            with self.subTest(c["case_id"]):
+                ids = ND.encode_request(tk, c["request"])
+                if "picture_grids" in c:
+                    self.assertEqual(ND.request_pictures(c["request"]), len(c["picture_grids"]))
+                    ids = ND.expand_pictures(ids, [tuple(g) for g in c["picture_grids"]])
+                want = c["decoded_text"]
+                if "settings_swap" in c:
+                    old, new = c["settings_swap"]
+                    self.assertEqual(want.count(old), 1)
+                    want = want.replace(old, new)
+                self.assertEqual(_text(tk, ids), want)
+                # and every marker of the text is a control token of ours (text that spells one would read the same)
+                self.assertEqual([_text(tk, [t]) for t in ids if t < ND.N_SPECIAL], self.MARKER.findall(want))
+                done.append(c["case_id"])
+        self.assertEqual(len(done), 12)
+
+
+class Chat(unittest.TestCase):
+    """The prompt's layout, as mistral_common's InstructTokenizerV15 + InstructRequestNormalizerV15 build it (one id per
+    character, no GGUF needed)."""
+    Tok = Pictures.Tok
+
+    def text(self, ids):
+        names = {ND.ID_BOS: "<s>", ND.ID_EOS: "</s>", ND.ID_INST: "[INST]", ND.ID_INST_END: "[/INST]", ND.ID_SYS: "[SYS]",
+                 ND.ID_SYS_END: "[/SYS]", ND.ID_AVAIL_TOOLS: "[TOOLS]", ND.ID_AVAIL_TOOLS_END: "[/TOOLS]",
+                 ND.ID_SETTINGS: "[SET]", ND.ID_SETTINGS_END: "[/SET]", ND.ID_THINK: "[THINK]", ND.ID_THINK_END: "[/THINK]",
+                 ND.ID_TOOL_CALLS: "[CALL]", ND.ID_ARGS: "[ARGS]", ND.ID_TOOL_RESULTS: "[RES]", ND.ID_TOOL_RESULTS_END: "[/RES]"}
+        return "".join(names[t] if t < 1000 else chr(t - 1000) for t in ids)
+
+    def render(self, messages, effort="high", **req):
+        return self.text(ND.encode_request(self.Tok(), {"messages": messages, "reasoning_effort": effort, **req}))
+
+    def test_default_effort(self):
+        # tekken.json of NemoChonk-Nano: model_settings_builder.reasoning_effort default "high" (values low | high | max)
+        self.assertEqual(ND.DEFAULT_EFFORT, "high")
+        self.assertEqual(self.text(ND.encode_request(self.Tok(), {"messages": [{"role": "user", "content": "u"}]})),
+                         '<s>[SET]{"reasoning_effort": "high"}[/SET][INST]u[/INST]')
+
+    def test_systems_stay_where_they_are(self):
+        """Each system / developer turn is its own block where it stands (_aggregate_system_messages, encode_system_message); the
+        tools and settings come before the first user turn; a system turn between two user turns keeps them apart."""
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        got = self.render([{"role": "user", "content": "u1"}, {"role": "system", "content": "s1"},
+                           {"role": "developer", "content": "s2"}, {"role": "user", "content": "u2"},
+                           {"role": "system", "content": ""}], tools=tools)
+        self.assertEqual(got, '<s>[TOOLS][{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}]'
+                              '[/TOOLS][SET]{"reasoning_effort": "high"}[/SET][INST]u1[/INST][SYS]s1[/SYS][SYS]s2[/SYS]'
+                              '[INST]u2[/INST]')
+        self.assertEqual(self.render([{"role": "system", "content": "a"}, {"role": "system", "content": "b"},
+                                      {"role": "user", "content": "u"}], "none"),
+                         "<s>[SYS]a[/SYS][SYS]b[/SYS][INST]u[/INST][THINK][/THINK]")
+
+    def test_text_parts_and_merges(self):
+        """Text parts of one message are joined with nothing (_chunk_join_str ""), consecutive messages of one role with a
+        blank line, empty text left out."""
+        got = self.render([{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": ""},
+                                                        {"type": "text", "text": "b"}]},
+                           {"role": "user", "content": ""}, {"role": "user", "content": "c"}])
+        self.assertEqual(got, '<s>[SET]{"reasoning_effort": "high"}[/SET][INST]ab\n\nc[/INST]')
+
+    def test_assistant_thinking_where_it_stands(self):
+        """Consecutive assistant turns: each one's thinking (the reasoning field, then thinking parts) stays before its own
+        text (AssistantMessage.from_openai puts it first; _aggregate_content_chunks_impl keeps chunks in order), the calls
+        of both follow."""
+        call = lambda n: {"id": n, "type": "function", "function": {"name": n, "arguments": "{}"}}
+        got = self.render([{"role": "user", "content": "u"},
+                           {"role": "assistant", "content": "t1", "reasoning": "r1", "tool_calls": [call("a")]},
+                           {"role": "assistant", "content": "t2"},
+                           {"role": "assistant", "content": [{"type": "thinking", "thinking": "r3"}, {"type": "text", "text": "t3"}],
+                            "tool_calls": [call("b")]}])
+        self.assertEqual(got, '<s>[SET]{"reasoning_effort": "high"}[/SET][INST]u[/INST][THINK]r1[/THINK]t1\n\nt2'
+                              '[THINK]r3[/THINK]t3[CALL]a[ARGS]{}[CALL]b[ARGS]{}</s>')
+
+    def test_arguments(self):
+        """InstructRequestNormalizer._normalize_json_content + _prepare_function_call: parsed and dumped again; text that is not
+        JSON becomes a JSON string; missing, null or empty is {}."""
+        self.assertEqual(ND.mistral_args('{"a":1,"b":[1,2.0],"č":"ž"}'), '{"a": 1, "b": [1, 2.0], "č": "ž"}')
+        self.assertEqual(ND.mistral_args({"a": {"b": None}}), '{"a": {"b": null}}')
+        self.assertEqual(ND.mistral_args('{"a": "x'), '"{\\"a\\": \\"x"')
+        for empty in (None, "", "{}"):
+            self.assertEqual(ND.mistral_args(empty), "{}")
+
+    def test_tool_result_order(self):
+        """_inplace_sort_tool_messages: by the position of the answered call among the calls since the last run of results,
+        then as sent; a result answering no such call goes last."""
+        def ask(results, calls=("c1", "c2", "c3")):
+            msgs = [{"role": "user", "content": "u"},
+                    {"role": "assistant", "tool_calls": [{"id": c, "type": "function", "function": {"name": c, "arguments": "{}"}}
+                                                         for c in calls]},
+                    *[{"role": "tool", "tool_call_id": r, "content": r} for r in results]]
+            return self.render(msgs).split("</s>")[1]
+        self.assertEqual(ask(["c3", "c1", "c2"]), "[RES]c1[/RES][RES]c2[/RES][RES]c3[/RES]")
+        self.assertEqual(ask(["zz", "c2", "c1"]), "[RES]c1[/RES][RES]c2[/RES][RES]zz[/RES]")       # incomplete, unknown id
+        self.assertEqual(ask(["c2", "c1"]), "[RES]c1[/RES][RES]c2[/RES]")                         # a call left unanswered
+        # calls of two assistant turns before the results (a user turn between them does not reset them)
+        two = [{"role": "user", "content": "u"},
+               {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "a", "arguments": "{}"}}]},
+               {"role": "user", "content": "v"},
+               {"role": "assistant", "tool_calls": [{"id": "b", "type": "function", "function": {"name": "b", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "b", "content": "B"}, {"role": "tool", "tool_call_id": "a", "content": "A"}]
+        self.assertTrue(self.render(two).endswith("[RES]A[/RES][RES]B[/RES]"))
+
+
+class ClientIndependence(unittest.TestCase):
+    """One conversation as different coding CLIs send it gives one prompt: Pi (compact JSON arguments, OpenAI tools), spaced or
+    pretty-printed or parsed arguments, vLLM's `reasoning`, text in parts, results in another order, and the server's own
+    routes (OpenAI changed by the server, Anthropic Messages, OpenAI Responses) through messages_from_internal."""
+    SYSTEM = "You are a coding agent."
+    ASK = "List the files and read README.md"
+    THINK = "I should list, then read."
+    LATE = "Hook context: the repo is clean."
+    ARGS = ({"command": "ls -la", "timeout": 30}, {"path": "README.md", "limit": 50, "ratio": 0.5, "note": "ünï 中文"})
+    SCHEMAS = ({"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["command"]},
+               {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}, "ratio": {"type": "number"},
+                                                 "note": {"type": "string"}}})
+    NAMES = ("bash", "read_file")
+    DESCS = ("Run a shell command.", "Read a file — UTF-8.")
+    RESULTS = ("README.md\nsrc/", "# Title\nbody")
+
+    @classmethod
+    def setUpClass(cls):
+        from serve import frontend
+        frontend.use_family("nano")
+
+    @classmethod
+    def tearDownClass(cls):
+        from serve import frontend
+        frontend.use_family(None)
+
+    def openai(self, dump=lambda a: json.dumps(a, separators=(",", ":"), ensure_ascii=False), reasoning_key="reasoning_content",
+               reverse=False, ask=None):
+        results = [{"role": "tool", "tool_call_id": f"call_{k}", "content": self.RESULTS[k]} for k in (0, 1)]
+        return {"messages": [
+            {"role": "system", "content": self.SYSTEM},
+            {"role": "user", "content": ask or self.ASK},
+            {"role": "assistant", "content": "", reasoning_key: self.THINK,
+             "tool_calls": [{"id": f"call_{k}", "type": "function", "function": {"name": self.NAMES[k], "arguments": dump(self.ARGS[k])}}
+                            for k in (0, 1)]},
+            *(results[::-1] if reverse else results),
+            {"role": "system", "content": self.LATE},
+            {"role": "user", "content": "thanks"}],
+            "tools": [{"type": "function", "function": {"name": self.NAMES[k], "description": self.DESCS[k], "parameters": self.SCHEMAS[k],
+                                                        **({"strict": False} if k else {})}} for k in (0, 1)],
+            "reasoning_effort": "high"}
+
+    def anthropic(self, reverse=False):
+        results = [{"type": "tool_result", "tool_use_id": f"toolu_{k}", "content": self.RESULTS[k]} for k in (0, 1)]
+        return {"system": self.SYSTEM, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": self.ASK}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": self.THINK, "signature": "x"},
+                                              *[{"type": "tool_use", "id": f"toolu_{k}", "name": self.NAMES[k], "input": self.ARGS[k]}
+                                                for k in (0, 1)]]},
+            {"role": "user", "content": results[::-1] if reverse else results},
+            {"role": "system", "content": self.LATE},
+            {"role": "user", "content": "thanks"}],
+            "tools": [{"name": self.NAMES[k], "description": self.DESCS[k], "input_schema": self.SCHEMAS[k]} for k in (0, 1)],
+            "output_config": {"effort": "high"}}
+
+    def responses(self, reverse=False):
+        outputs = [{"type": "function_call_output", "call_id": f"fc_{k}", "output": self.RESULTS[k]} for k in (0, 1)]
+        return {"instructions": self.SYSTEM, "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": self.ASK}]},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": self.THINK}]},
+            *[{"type": "function_call", "call_id": f"fc_{k}", "name": self.NAMES[k], "arguments": json.dumps(self.ARGS[k], indent=2)}
+              for k in (0, 1)],
+            *(outputs[::-1] if reverse else outputs),
+            {"type": "message", "role": "developer", "content": self.LATE},
+            {"type": "message", "role": "user", "content": "thanks"}],
+            "tools": [{"type": "function", "name": self.NAMES[k], "description": self.DESCS[k], "parameters": self.SCHEMAS[k]}
+                      for k in (0, 1)],
+            "reasoning": {"effort": "high"}}
+
+    def internal(self, tk, messages, tools, effort="high"):
+        msgs, tools_json = ND.messages_from_internal(messages, tools)
+        return ND.encode(tk, msgs, effort, tools_json)
+
+    def test_one_prompt(self):
+        tk = tokenizer()
+        from serve import frontend, responses
+        pi = ND.encode_request(tk, self.openai())
+        variants = {
+            "spaced": ND.encode_request(tk, self.openai(dump=lambda a: json.dumps(a, ensure_ascii=False))),
+            "pretty": ND.encode_request(tk, self.openai(dump=lambda a: json.dumps(a, indent=2))),
+            "parsed": ND.encode_request(tk, self.openai(dump=lambda a: a)),
+            "reasoning": ND.encode_request(tk, self.openai(reasoning_key="reasoning")),
+            "reversed": ND.encode_request(tk, self.openai(reverse=True)),
+            "parts": ND.encode_request(tk, self.openai(ask=[{"type": "text", "text": self.ASK[:9]}, {"type": "text", "text": self.ASK[9:]}])),
+        }
+        for name, req in (("openai route", self.openai()), ("openai route, reversed", self.openai(reverse=True)),
+                          ("openai route, reasoning", self.openai(reasoning_key="reasoning"))):
+            messages, tools, kwargs = frontend.openai_to_messages(req)
+            self.assertEqual(kwargs, {"reasoning_effort": "high"})
+            variants[name] = self.internal(tk, messages, tools)
+        for name, req in (("anthropic", self.anthropic()), ("anthropic, reversed", self.anthropic(reverse=True))):
+            messages, tools, kwargs = frontend.anthropic_to_messages(req)
+            self.assertEqual(kwargs, {"reasoning_effort": "high"})
+            variants[name] = self.internal(tk, messages, tools)
+        for name, req in (("responses", self.responses()), ("responses, reversed", self.responses(reverse=True))):
+            tools, _, _ = responses.request_tools(req)
+            variants[name] = self.internal(tk, responses.input_messages(req), tools)
+        self.assertEqual({name: ids == pi for name, ids in variants.items()}, {name: True for name in variants})
+        text = _text(tk, pi)
+        self.assertIn('[TOOL_CALLS]bash[ARGS]{"command": "ls -la", "timeout": 30}[TOOL_CALLS]read_file[ARGS]{"path": "README.md", '
+                      '"limit": 50, "ratio": 0.5, "note": "ünï 中文"}</s>', text)
+        self.assertIn('[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "bash", "description": "Run a shell command.", '
+                      '"parameters": {"type": "object", "properties": {"command": {"type": "string"}, ', text)
+        self.assertTrue(text.startswith("<s>[SYSTEM_PROMPT]You are a coding agent.[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"))
+        self.assertTrue(text.endswith("[TOOL_RESULTS]README.md\nsrc/[/TOOL_RESULTS][TOOL_RESULTS]# Title\nbody[/TOOL_RESULTS]"
+                                      "[SYSTEM_PROMPT]Hook context: the repo is clean.[/SYSTEM_PROMPT][INST]thanks[/INST]"))
 
 
 class OwnTokens(unittest.TestCase):

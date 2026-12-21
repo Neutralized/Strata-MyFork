@@ -1,0 +1,684 @@
+{
+ "source": "mistral-common (https://github.com/mistralai/mistral-common), tests/data/expected/chat-v15-*/expected.json (field decoded_text, verbatim) and the recipes in tests/integration/chat_recipes.py + chat_v15_cases.py, rebuilt here as OpenAI chat requests.  mistral-common is licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0); the expected texts are copied unmodified.",
+ "notes": [
+  "settings_swap [old, new]: Mistral's case was built with reasoning_effort none, which NemoChonk-Nano's tekken.json does not allow (low | high | max) and which this server writes as no [MODEL_SETTINGS] plus a closing [THINK][/THINK] (upstream's extension); the request sends high instead and the test replaces old with new in decoded_text once.  Nothing else in mistral_common's prompt depends on the effort (InstructTokenizerV15._encode_settings).",
+  "picture_grids: the [IMG] rows mistral_common wrote for the 4x4 red PNG (one [IMG], then [IMG_END]); the picture reader gives these sizes in the server, the test hands them to expand_pictures.",
+  "the text is compared, not the ids: the pinned test tokenizer's vocabulary differs from NemoChonk-Nano's."
+ ],
+ "cases": [
+  {
+   "case_id": "chat-v15-default-high",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=high, include_tools=False)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-policy-high-both",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=high, include_tools=True)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "high",
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "math_interpreter",
+       "description": "Get the value of an arithmetic expression.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "expression": {
+          "type": "string",
+          "description": "Math expression."
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"math_interpreter\", \"description\": \"Get the value of an arithmetic expression.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"type\": \"string\", \"description\": \"Math expression.\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-default-low",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=low, include_tools=False)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-default-max",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=max, include_tools=False)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-default-max-low",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=low, include_tools=False)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-default-max-high",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=high, include_tools=False)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-default-max-max",
+   "recipe": "chat_v15_cases._settings_recipe(reasoning_effort=max, include_tools=False)",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]"
+  },
+  {
+   "case_id": "chat-v15-reversed-results",
+   "recipe": "chat_recipes.REVERSED_TOOL_RESULTS",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "S"
+     },
+     {
+      "role": "user",
+      "content": "U1"
+     },
+     {
+      "role": "assistant",
+      "content": "A1",
+      "tool_calls": [
+       {
+        "id": "123456789",
+        "type": "function",
+        "function": {
+         "name": "F1",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "999999999",
+        "type": "function",
+        "function": {
+         "name": "F2",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "R2",
+      "tool_call_id": "999999999"
+     },
+     {
+      "role": "tool",
+      "content": "R1",
+      "tool_call_id": "123456789"
+     },
+     {
+      "role": "assistant",
+      "content": "A2"
+     },
+     {
+      "role": "user",
+      "content": "U2"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "math_interpreter",
+       "description": "Get the value of an arithmetic expression.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "expression": {
+          "type": "string",
+          "description": "Math expression."
+         }
+        }
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"math_interpreter\", \"description\": \"Get the value of an arithmetic expression.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"type\": \"string\", \"description\": \"Math expression.\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]",
+   "settings_swap": [
+    "{\"reasoning_effort\": \"none\"}",
+    "{\"reasoning_effort\": \"high\"}"
+   ]
+  },
+  {
+   "case_id": "chat-v15-call-id-x",
+   "recipe": "chat_recipes.CALL_ID_X",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a"
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "id": "x",
+        "type": "function",
+        "function": {
+         "name": "f",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "b",
+      "tool_call_id": "x"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]a[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]b[/TOOL_RESULTS]",
+   "settings_swap": [
+    "{\"reasoning_effort\": \"none\"}",
+    "{\"reasoning_effort\": \"high\"}"
+   ]
+  },
+  {
+   "case_id": "chat-v15-call-id-slash",
+   "recipe": "chat_recipes.CALL_ID_SLASH",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a"
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "id": "call/id-1",
+        "type": "function",
+        "function": {
+         "name": "f",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "b",
+      "tool_call_id": "call/id-1"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]a[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]b[/TOOL_RESULTS]",
+   "settings_swap": [
+    "{\"reasoning_effort\": \"none\"}",
+    "{\"reasoning_effort\": \"high\"}"
+   ]
+  },
+  {
+   "case_id": "chat-v15-tool-image-url",
+   "recipe": "chat_v15_cases._TOOL_IMAGE_URL",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Use the tool"
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "id": "test12345",
+        "type": "function",
+        "function": {
+         "name": "fn",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "test12345",
+      "content": [
+       {
+        "type": "text",
+        "text": "result"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw/x0F8jngAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "fn",
+       "description": "test",
+       "parameters": {}
+      }
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"fn\", \"description\": \"test\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]Use the tool[/INST][TOOL_CALLS]fn[ARGS]{}</s>[TOOL_RESULTS][IMG][IMG_END]result[/TOOL_RESULTS]",
+   "settings_swap": [
+    "{\"reasoning_effort\": \"none\"}",
+    "{\"reasoning_effort\": \"high\"}"
+   ],
+   "picture_grids": [
+    [
+     1,
+     1
+    ]
+   ]
+  },
+  {
+   "case_id": "chat-v15-user-image-url",
+   "recipe": "chat_v15_cases._USER_IMAGE_URL",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Here is content"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw/x0F8jngAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "decoded_text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST][IMG][IMG_END]Here is content[/INST]",
+   "settings_swap": [
+    "{\"reasoning_effort\": \"none\"}",
+    "{\"reasoning_effort\": \"high\"}"
+   ],
+   "picture_grids": [
+    [
+     1,
+     1
+    ]
+   ]
+  }
+ ]
+}

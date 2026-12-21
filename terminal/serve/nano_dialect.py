@@ -1,17 +1,19 @@
-"""NemoChonk-Nano (Mistral Tekken v15) in serve: the prompt the upstream engine builds, and its output read back as OpenAI fields.
+"""NemoChonk-Nano (Mistral Tekken v15) in serve: the prompt Mistral's own tokenizer builds, and its output read back as OpenAI fields.
 
-The ground truth is the unmodified upstream NemoChonk engine (src-nemochonk-base engine/src/nemochonk/):
-
-* the prompt: nc_tekken.hpp encode_chat_v15_messages (557-660) and normalize_v15_messages; the request read as
-  nc_http_server.hpp 821-886 reads it (system/developer turns gathered into one [SYSTEM_PROMPT] block, consecutive user or
-  assistant turns joined with a blank line, a tool call's arguments as the client sent them, the request's `tools` array as
-  its JSON dump, `reasoning_effort` with `chat_template_kwargs` over it);
+* the prompt: mistral_common 2.0 InstructTokenizerV15 with InstructRequestNormalizerV15 (the format the model was trained on),
+  whatever client sent the request: every system / developer turn its own [SYSTEM_PROMPT] block where it stands, the tools and
+  the model settings before the first user turn, consecutive user or assistant turns joined with a blank line (the text parts
+  of one message with nothing), an assistant's thinking where it stands, the tools and a call's arguments written as
+  mistral_common writes them (mistral_json), a run of tool results in the order of the calls it answers;
+* the request read as the unmodified upstream NemoChonk server reads it otherwise (src-nemochonk-base nc_http_server.hpp
+  821-886: `reasoning_effort` with `chat_template_kwargs` over it, "xhigh" written "max", effort "none" as no thinking);
 * the output: nc_http_server.hpp 1105-1180 (token by token: [THINK] .. [/THINK] is reasoning, [TOOL_CALLS]NAME[ARGS]{json} a
   call, other control tokens are dropped, </s> ends the turn).
 
 The prompt is built as token ids, not as text: every piece between two control tokens is encoded on its own with no
-special-token matching (a "[INST]" a user writes is text), exactly as upstream.  State kept here: the tokenizer it is handed
-(tools/strata_tokenizer.py, pre "tekken-num3") and the exact tokens of the latest replies (remember_turn / written_ids).
+special-token matching (a "[INST]" a user writes is text), as both mistral_common and upstream do.  State kept here: the
+tokenizer it is handed (tools/strata_tokenizer.py, pre "tekken-num3") and the exact tokens of the latest replies
+(remember_turn / written_ids).
 """
 from __future__ import annotations
 
@@ -56,7 +58,7 @@ MARKER_IDS = {THINK: ID_THINK, THINK_END: ID_THINK_END, TOOL_CALLS: ID_TOOL_CALL
 #: the levels the model card names (the GGUF's template: low | high | max); "xhigh" is upstream's spelling of max (it writes "max"),
 #: "none" is no thinking ([THINK][/THINK] at the end of the prompt).  /props reports these (Pi narrows its thinking levels to them).
 EFFORT_LEVELS = ("low", "high", "xhigh")
-DEFAULT_EFFORT = "low"      # upstream's --reasoning default
+DEFAULT_EFFORT = "high"     # the model's own default (tekken.json model_settings_builder; upstream's --reasoning default is low)
 
 
 def effort_kwargs(value) -> dict:
@@ -150,6 +152,78 @@ def up_json(v) -> str:
     return _dump_str(str(v))
 
 
+# ------------------------------------------------------------------ JSON as Mistral's tokenizer writes it (mistral_common 2.0)
+def mistral_json(v) -> str:
+    """mistral_common's json.dumps(..., ensure_ascii=False): ", " and ": " between items, keys in the order given (a schema's
+    property order is meant as the order to fill them in), non-ASCII text as is."""
+    return json.dumps(v, ensure_ascii=False)
+
+
+def mistral_args(a) -> str:
+    """A call's arguments as InstructTokenizerV13 writes them: parsed (any spelling a client used) and dumped again; text that
+    is not JSON is written as a JSON string, as _parse_json_content leaves it.  Missing arguments are "{}" (upstream)."""
+    if a is None or a == "":
+        return "{}"
+    if isinstance(a, str):
+        try:
+            a = json.loads(a)
+        except (ValueError, RecursionError):
+            pass
+    return mistral_json(a)
+
+
+def mistral_tools(tools) -> str:
+    """The [AVAILABLE_TOOLS] JSON as mistral_common writes it: [{"type": "function", "function": {"name", "description",
+    "parameters"}}] (Tool.model_dump without `strict`; description "" when absent).  A tool comes in the OpenAI shape, flat
+    ({"name", "description", "parameters"}) or Anthropic's ({"input_schema"}); one without a name is left out."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t["function"] if isinstance(t.get("function"), dict) else t
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        desc = fn.get("description")
+        params = fn.get("parameters", fn.get("input_schema"))
+        out.append({"type": "function", "function": {"name": name, "description": desc if isinstance(desc, str) else "",
+                                                     "parameters": params if isinstance(params, dict) else {}}})
+    return mistral_json(out) if out else ""
+
+
+def _kind(role) -> str:
+    """A message's role as Mistral's format has it: system (developer too), assistant, tool, or else user."""
+    return "system" if role in ("system", "developer") else role if role in ("assistant", "tool") else "user"
+
+
+def sort_tool_results(msgs: list[dict], call_key: str, result_key: str) -> None:
+    """mistral_common's InstructRequestNormalizerV13/V15 order of tool results, in place: each run of tool messages is
+    sorted by the position of the call it answers among the calls of the assistant turns since the run before it, then
+    by its own position; a result whose id matches none of them goes after the matched ones, in the order sent
+    (_inplace_sort_tool_messages, and _aggregate_messages for which calls count).  `call_key` holds a call's id,
+    `result_key` a result's."""
+    latest: list = []
+    i = 0
+    while i < len(msgs):
+        kind = _kind(msgs[i].get("role"))
+        j = i + 1
+        while j < len(msgs) and _kind(msgs[j].get("role")) == kind:
+            j += 1
+        if kind == "assistant":
+            for m in msgs[i:j]:
+                for c in m.get("tool_calls") or []:
+                    cid = c.get(call_key) if isinstance(c, dict) else None
+                    latest.append(cid if isinstance(cid, str) else "null")
+        elif kind == "tool":
+            ids = [m.get(result_key) if isinstance(m.get(result_key), str) else None for m in msgs[i:j]]
+            call_pos = {cid: n for n, cid in enumerate(latest)}
+            result_pos = {rid: n for n, rid in enumerate(ids)}
+            order = sorted(range(j - i), key=lambda k: (call_pos.get(ids[k] or "null", math.inf), result_pos[ids[k]]))
+            msgs[i:j] = [msgs[i + k] for k in order]
+            latest = []
+        i = j
+
+
 PICTURE_PARTS = ("image_url", "input_image", "image")
 
 
@@ -158,25 +232,52 @@ def pictures_in(content) -> int:
     return sum(1 for p in content if isinstance(p, dict) and p.get("type") in PICTURE_PARTS) if isinstance(content, list) else 0
 
 
-def message_text(content) -> str:
-    """A message's content as upstream reads it (extract_message_text): a string as is; a list's text parts (type text /
-    input_text / none) joined with a newline; anything else is "" (pictures: pictures_in)."""
+def message_chunks(content, thinking: bool = False) -> list[tuple[str, str]]:
+    """A message's content as mistral_common reads it, in order: ("text", s) for each text part (type text / input_text / none)
+    and, when `thinking` (an assistant turn), ("think", s) for each thinking part ({"type": "thinking", "thinking": s}); a
+    string is one text part, anything else none (pictures: pictures_in)."""
     if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    out = ""
-    for part in content:
+        return [("text", content)]
+    out = []
+    for part in content if isinstance(content, list) else ():
         if not isinstance(part, dict):
             continue
         tp = part.get("type")
         tp = tp if isinstance(tp, str) else ""
-        if tp in ("", "text", "input_text"):
-            txt = part.get("text")
-            if isinstance(txt, str):
-                if out:
-                    out += "\n"
-                out += txt
+        if tp in ("", "text", "input_text") and isinstance(part.get("text"), str):
+            out.append(("text", part["text"]))
+        elif thinking and tp == "thinking" and isinstance(part.get("thinking"), str):
+            out.append(("think", part["thinking"]))
+    return out
+
+
+def message_text(content) -> str:
+    """A message's text: its text parts joined with nothing between them, as InstructRequestNormalizerV15 joins the text chunks
+    of one message (_chunk_join_str "")."""
+    return "".join(s for kind, s in message_chunks(content) if kind == "text")
+
+
+def aggregate_chunks(groups: list[list[tuple[str, str]]]) -> list[tuple[str, str]]:
+    """mistral_common's _aggregate_content_chunks_impl for V15: the chunks of consecutive messages of one role as one turn.
+    Empty text is left out; text of one message is joined with nothing, text of the next message with a blank line; a
+    thinking chunk stands where it is and ends the text before it."""
+    out: list[tuple[str, str]] = []
+    cur: list[str] = []
+    for chunks in groups:
+        new_message = bool(cur)
+        for kind, text in chunks:
+            if kind == "text":
+                if not text:
+                    continue
+                cur.append(("\n\n" if new_message else "") + text if cur else text)
+                new_message = False
+            else:
+                if cur:
+                    out.append(("text", "".join(cur)))
+                    cur = []
+                out.append((kind, text))
+    if cur:
+        out.append(("text", "".join(cur)))
     return out
 
 
@@ -186,47 +287,63 @@ def _str(v) -> str:
 
 
 def _tool_call(c) -> dict | None:
-    """One tool call of a client's history as upstream reads it: {"name", "arguments" (text)} or None (no name)."""
+    """One tool call of a client's history: {"name", "arguments" (as mistral_args writes them), "_id"} or None (no name)."""
     if not isinstance(c, dict):
         return None
     src = c["function"] if isinstance(c.get("function"), dict) else c
     name = _str(src.get("name"))
-    args = ""
-    if "arguments" in src:
-        a = src["arguments"]
-        args = a if isinstance(a, str) else up_json(a)
-    if not args:
-        args = "{}"
-    return {"name": name, "arguments": args} if name else None
+    args = mistral_args(src.get("arguments"))
+    return {"name": name, "arguments": args, "_id": c.get("id")} if name else None
+
+
+def _message(role: str, content, reasoning: str, calls: list[dict]) -> dict:
+    """One message of a client's history in the form encode() reads.  An assistant's `chunks` are its thinking and text in
+    order: the reasoning field first, as mistral_common's AssistantMessage.from_openai puts it, then its content's parts;
+    `reasoning_content` and `content` are their thinking and text joined (what a reply is remembered under, written_ids)."""
+    msg = {"role": role, "content": message_text(content), "pictures": pictures_in(content), "reasoning_content": reasoning,
+           "tool_calls": calls}
+    if role == "assistant":
+        chunks = ([("think", reasoning)] if reasoning else []) + message_chunks(content, thinking=True)
+        msg["chunks"] = chunks
+        msg["reasoning_content"] = "".join(t for kind, t in chunks if kind == "think")
+    return msg
 
 
 def messages_from_request(req: dict) -> tuple[list[dict], str]:
-    """An OpenAI chat request -> (upstream's ChatMessage list, tools JSON), as nc_http_server.hpp 821-852 reads it."""
+    """An OpenAI chat request -> (the message list encode() reads, tools JSON), read as mistral_common 2.0 reads it: the
+    tools and a call's arguments as Mistral's tokenizer writes them (mistral_tools, mistral_args), tool results in the order
+    of their calls (sort_tool_results), an assistant's reasoning from `reasoning_content` or `reasoning` (vLLM's name) as
+    AssistantMessage.from_openai reads it.  `tool_choice: "none"` leaves the tools out (upstream, nc_http_server.hpp)."""
     msgs = []
     for m in req.get("messages") or []:
         if not isinstance(m, dict):
             continue
         role = (m["role"] if isinstance(m["role"], str) else "user") if "role" in m else ""
-        msg = {"role": role, "content": message_text(m["content"]) if "content" in m else "",
-               "pictures": pictures_in(m.get("content")),
-               "reasoning_content": _str(m.get("reasoning_content")), "tool_calls": []}
-        if isinstance(m.get("tool_calls"), list):
-            msg["tool_calls"] = [tc for tc in (_tool_call(c) for c in m["tool_calls"]) if tc is not None]
+        calls = [tc for tc in (_tool_call(c) for c in m["tool_calls"]) if tc is not None] \
+            if isinstance(m.get("tool_calls"), list) else []
+        msg = _message(role, m.get("content"), _str(m.get("reasoning_content")) or _str(m.get("reasoning")), calls)
+        if role == "tool":
+            msg["_call_id"] = m.get("tool_call_id")
         msgs.append(msg)
+    sort_tool_results(msgs, "_id", "_call_id")
+    for m in msgs:
+        m.pop("_call_id", None)
+        for c in m["tool_calls"]:
+            c.pop("_id", None)
     tools_json = ""
     tc = req.get("tool_choice")
     if not (isinstance(tc, str) and tc == "none"):
         tools = req.get("tools")
         if isinstance(tools, list) and tools:
-            tools_json = up_json(tools)
+            tools_json = mistral_tools(tools)
     return msgs, tools_json
 
 
 def messages_from_internal(messages: list[dict], tools: list[dict] | None) -> tuple[list[dict], str]:
     """The server's own message form (serve/frontend.py: the Anthropic and Responses routes, or a request the server changed) ->
-    upstream's ChatMessage list and tools JSON.  The tools are written back in the OpenAI shape ({"type": "function",
-    "function": ...}) and a call's arguments (a mapping here) as their JSON: the closest this form can come to the request
-    upstream would have been sent."""
+    the message list encode() reads and the tools JSON, both written as for an OpenAI request (mistral_tools, mistral_args).
+    The routes have already put tool results into the order of their calls (sort_tool_results, through frontend.py
+    _order_chat_tool_results and responses.py _order_tool_results) and keep system turns where they are."""
     msgs = []
     for m in messages or []:
         if not isinstance(m, dict):
@@ -235,24 +352,21 @@ def messages_from_internal(messages: list[dict], tools: list[dict] | None) -> tu
         for c in m.get("tool_calls") or []:
             got = _tool_call(c)
             if got is not None:
+                got.pop("_id", None)
                 calls.append(got)
-        msgs.append({"role": _str(m.get("role")), "content": message_text(m.get("content")),
-                     "pictures": pictures_in(m.get("content")),
-                     "reasoning_content": _str(m.get("reasoning_content")), "tool_calls": calls})
-    tools_json = up_json([t if t.get("type") == "function" and isinstance(t.get("function"), dict)
-                          else {"type": "function", "function": t} for t in tools if isinstance(t, dict)]) if tools else ""
+        msgs.append(_message(_str(m.get("role")), m.get("content"), _str(m.get("reasoning_content")), calls))
+    tools_json = mistral_tools(tools)
     return msgs, tools_json
 
 
 def normalize(messages: list[dict]) -> list[dict]:
-    """nc_tekken.hpp normalize_v15_messages: system / developer turns left out (they are the system prompt), every other role
-    but assistant and tool is a user turn, consecutive user turns and consecutive assistant turns become one (text joined with a
-    blank line; an assistant's reasoning too, and its calls kept in order)."""
+    """InstructRequestNormalizerV15._aggregate_messages: every system / developer turn stays where it is, on its own (each is
+    its own [SYSTEM_PROMPT] block); every other role but assistant and tool is a user turn; consecutive user turns and
+    consecutive assistant turns become one (aggregate_chunks: text of two messages joined with a blank line, an assistant's
+    thinking where it stands, its calls kept in order); tool results stay one turn each."""
     norm: list[dict] = []
     for m in messages:
-        if m["role"] in ("system", "developer"):
-            continue
-        role = "assistant" if m["role"] == "assistant" else "tool" if m["role"] == "tool" else "user"
+        role = _kind(m["role"])
         if norm and norm[-1]["role"] == role and role in ("user", "assistant"):
             prev = norm[-1]
             prev["pictures"] = prev.get("pictures", 0) + m.get("pictures", 0)
@@ -265,9 +379,10 @@ def normalize(messages: list[dict]) -> list[dict]:
                     if prev["reasoning_content"]:
                         prev["reasoning_content"] += "\n\n"
                     prev["reasoning_content"] += m["reasoning_content"]
+                prev["groups"].append(m.get("chunks", []))
                 prev["tool_calls"] = prev["tool_calls"] + list(m["tool_calls"])
         else:
-            norm.append({**m, "role": role, "tool_calls": list(m["tool_calls"])})
+            norm.append({**m, "role": role, "tool_calls": list(m["tool_calls"]), "groups": [m.get("chunks", [])]})
     return norm
 
 
@@ -332,50 +447,47 @@ def written_ids(m: dict) -> list[int] | None:
 
 
 def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: str = "") -> list[int]:
-    """nc_tekken.hpp encode_chat_v15_messages: the prompt ids for upstream's ChatMessage list.
+    """The prompt ids of InstructTokenizerV15.encode_instruct for a message list (messages_from_request / _internal):
 
-    <s> [SYSTEM_PROMPT]all system turns[/SYSTEM_PROMPT] [AVAILABLE_TOOLS]tools[/AVAILABLE_TOOLS]
-    [MODEL_SETTINGS]{"reasoning_effort": "E"}[/MODEL_SETTINGS] then per turn: user [INST]..[/INST]; assistant
-    [THINK]reasoning[/THINK] text [TOOL_CALLS]name[ARGS]args ... </s>; tool [TOOL_RESULTS]..[/TOOL_RESULTS]; effort "none" (no
-    [MODEL_SETTINGS]) ends a prompt whose last turn is not the assistant's with [THINK][/THINK].
+    <s>, then per turn: system [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] where it stands; user [INST]..[/INST], the first one after
+    [AVAILABLE_TOOLS]tools[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "E"}[/MODEL_SETTINGS]; assistant its
+    thinking ([THINK]..[/THINK]) and text in order, then [TOOL_CALLS]name[ARGS]args per call, then </s>; tool
+    [TOOL_RESULTS]..[/TOOL_RESULTS].  Effort "xhigh" is written "max" (upstream's spelling of it); "none" (upstream's
+    extension: the model's own settings have no such value) writes no [MODEL_SETTINGS] and ends a prompt whose last turn is
+    not the assistant's with [THINK][/THINK].  An empty system turn writes nothing.
 
     A turn's pictures come first in it, before its text (upstream puts them right after [INST]), each as one [IMG] here;
     expand_pictures writes their token grids once the picture reader has given their sizes."""
     enc = tok.encode_plain
     ids = [ID_BOS] if getattr(tok, "add_bos", True) else []
-    sys_text = ""
-    for m in messages:
-        if m["role"] in ("system", "developer"):
-            if sys_text:
-                sys_text += "\n\n"
-            sys_text += m["content"]
-    if sys_text:
-        ids += [ID_SYS, *enc(sys_text), ID_SYS_END]
+    head = []
     if tools_json:
-        ids += [ID_AVAIL_TOOLS, *enc(tools_json), ID_AVAIL_TOOLS_END]
+        head += [ID_AVAIL_TOOLS, *enc(tools_json), ID_AVAIL_TOOLS_END]
     if effort and effort != "none":
         eff = "max" if effort == "xhigh" else effort
-        ids += [ID_SETTINGS, *enc('{"reasoning_effort": ' + _dump_str(eff) + "}"), ID_SETTINGS_END]
+        head += [ID_SETTINGS, *enc('{"reasoning_effort": ' + _dump_str(eff) + "}"), ID_SETTINGS_END]
     norm = normalize(messages)
     for m in norm:
         pics = [ID_IMG] * m.get("pictures", 0)
-        if m["role"] == "assistant":
+        if m["role"] == "system":                   # a system turn's pictures are not read (mistral_common refuses them)
+            if m["content"]:
+                ids += [ID_SYS, *enc(m["content"]), ID_SYS_END]
+        elif m["role"] == "assistant":
             wrote = written_ids(m)
             if wrote is not None:
                 ids += [*wrote, ID_EOS]
                 continue
             ids += pics
-            if m["reasoning_content"]:
-                ids += [ID_THINK, *enc(m["reasoning_content"]), ID_THINK_END]
-            if m["content"]:
-                ids += enc(m["content"])
+            for kind, text in aggregate_chunks(m["groups"]):
+                ids += [ID_THINK, *enc(text), ID_THINK_END] if kind == "think" else enc(text)
             for tc in m["tool_calls"]:
                 ids += [ID_TOOL_CALLS, *enc(tc["name"]), ID_ARGS, *enc(tc["arguments"])]
             ids.append(ID_EOS)
         elif m["role"] == "tool":
             ids += [ID_TOOL_RESULTS, *pics, *enc(m["content"]), ID_TOOL_RESULTS_END]
         else:
-            ids += [ID_INST, *pics, *enc(m["content"]), ID_INST_END]
+            ids += [*head, ID_INST, *pics, *enc(m["content"]), ID_INST_END]
+            head = []
     if effort == "none" and norm and norm[-1]["role"] != "assistant":
         ids += [ID_THINK, ID_THINK_END]
     return ids

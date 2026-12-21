@@ -566,7 +566,10 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
-    merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
+    merging them into the first one would change the prompt's start and cost the conversation cache every turn.
+    NemoChonk-Nano's format takes a system turn anywhere, each its own [SYSTEM_PROMPT] block (serve/nano_dialect.py): kept."""
+    if _FAMILY == "nano":
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -728,8 +731,11 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     received order. IDs are private to this conversion and never reach the template.
     """
     _name_tool_results(messages)
+    if _FAMILY == "nano":                       # NemoChonk-Nano: Mistral's own order of results (serve/nano_dialect.py)
+        from serve import nano_dialect
+        nano_dialect.sort_tool_results(messages, "_call_id", "_call_id")
     i = 0
-    while i < len(messages):
+    while i < len(messages) and _FAMILY != "nano":
         if messages[i]["role"] != "tool":
             i += 1
             continue
@@ -766,6 +772,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        elif _FAMILY == "nano" and isinstance(m.get("reasoning"), str) and m["reasoning"]:
+            out["reasoning_content"] = m["reasoning"]      # vLLM's name, as mistral_common reads it (serve/nano_dialect.py)
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
