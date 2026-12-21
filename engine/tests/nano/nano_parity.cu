@@ -1099,6 +1099,69 @@ void test_dsa_prompt() {
     std::fflush(stdout);
 }
 
+// decode windows at capacity 262,144: scores bit for bit the prompt kernel's 8-row ones for every T, the selection bit for bit the
+// radix top-k's on those scores, the keys against nano_dsa_indexer_topk_dev's; then the time of each part
+void test_dsa_window() {
+    std::printf("== DSA decode windows vs nano_dsa_indexer_topk_dev, capacity 262144\n");
+    const int cap = 262144, W = kIdxTopK;
+    uint16_t *ik = rbf((size_t) cap * 128, 0, 1), *kc = rbf((size_t) cap * 256, 0, 1), *vc = rbf((size_t) cap * 256, 0, 1);
+    float *so = dalloc<float>((size_t) 8 * cap), *sn = dalloc<float>((size_t) 8 * cap);
+    int32_t *io = dalloc<int32_t>((size_t) 8 * W), *in = dalloc<int32_t>((size_t) 8 * W), *pos = dalloc<int32_t>(1);
+    uint16_t *qi = rbf((size_t) 8 * 512, 0, 1), *w1 = rbf((size_t) 8 * 4, 1, 0.5f), *w2 = rbf((size_t) 8 * 4, 0, 1);
+    uint16_t *q = rbf((size_t) 8 * kDsaQ, 0, 1), *o = dalloc<uint16_t>((size_t) 8 * kDsaQ);
+    float *po = dalloc<float>((size_t) 8 * 16 * 32 * 256), *pm = dalloc<float>((size_t) 8 * 16 * 32 * 2);
+    auto at = [&](int p) { CK(cudaStreamSynchronize(g_st)); CK(cudaMemcpy(pos, &p, 4, cudaMemcpyHostToDevice)); };
+    if (!nk::nano_dsa_window((bf*) qi, (bf*) w1, (bf*) ik, sn, in, pos, 1, cap, W, g_st)) { std::printf("not taken: skipped\n"); return; }
+    size_t sd = 0, ld = 0, kd = 0, n = 0, keys = 0;
+    int cases = 0;
+    int32_t* ir = dalloc<int32_t>((size_t) 8 * W);
+    for (int p : {0, 1, 500, 2040, 2047, 2048, 3001, 8191, 8192, 50003, 150000, 262136}) for (uint16_t* w : {w1, w2}) {
+        CK(cudaMemset(so, 0, (size_t) 8 * cap * 4));
+        nk::nano_dsa_scores_wmma((bf*) qi, (bf*) w, (bf*) ik, so, cap, p, 8, g_st);
+        for (int T = 1; T <= 8; ++T) {
+            at(p);
+            CK(cudaMemset(sn, 0, (size_t) 8 * cap * 4));
+            nk::nano_dsa_window((bf*) qi, (bf*) w, (bf*) ik, sn, in, pos, T, cap, W, g_st);
+            sd += cmp_raw(so, sn, (size_t) T * cap).diff;   // unwritten cells are 0 on both sides
+            nk::nano_dsa_select_dev(sn, ir, pos, T, cap, W, g_st);
+            ld += cmp_raw(ir, in, (size_t) T * W).diff;
+            nk::nano_dsa_window((bf*) qi, (bf*) w, (bf*) ik, sn, ir, pos, T, cap, W, g_st, 4);
+            ld += cmp_raw(ir, in, (size_t) T * W).diff;
+            nk::nano_dsa_indexer_topk_dev((bf*) qi, (bf*) w, (bf*) ik, sn, io, pos, T, cap, 4, 128, W, g_st);
+            auto a = host(io, (size_t) T * W), b = host(in, (size_t) T * W);
+            for (int t = 0; t < T; ++t) {
+                std::vector<int32_t> d;
+                std::set_difference(a.begin() + (size_t) t * W, a.begin() + (size_t) (t + 1) * W, b.begin() + (size_t) t * W, b.begin() + (size_t) (t + 1) * W,
+                                    std::back_inserter(d));
+                kd += d.size();
+            }
+            keys += (size_t) T * W;
+            n += (size_t) T * (p + T); ++cases;
+        }
+    }
+    Cmp c; c.n = n; c.diff = sd;
+    report("window scores == prompt kernel's, T 1..8, " + std::to_string(cases) + " cases", c, true);
+    c.n = (size_t) cases; c.diff = ld;
+    report("window selection == radix top-k, same scores", c, true);
+    std::printf("   keys other than the current decode path's: %zu of %zu\n", kd, keys);
+    std::printf("== time of one window's DSA parts (us)\n");
+    for (int p : {1000, 8000, 50000, 150000, 250000}) for (int T : {1, 3, 4, 8}) {
+        at(p);
+        const float oa = 1e3f * time_ms([&] { nk::nano_dsa_indexer_topk_dev((bf*) qi, (bf*) w1, (bf*) ik, so, io, pos, T, cap, 4, 128, W, g_st); }, 4);
+        const float s1 = 1e3f * time_ms([&] { nk::nano_dsa_window((bf*) qi, (bf*) w1, (bf*) ik, sn, in, pos, T, cap, W, g_st, 1); }, 4);
+        const float s2 = 1e3f * time_ms([&] { nk::nano_dsa_window((bf*) qi, (bf*) w1, (bf*) ik, sn, in, pos, T, cap, W, g_st, 2); }, 4);
+        const float s4 = 1e3f * time_ms([&] { nk::nano_dsa_window((bf*) qi, (bf*) w1, (bf*) ik, sn, in, pos, T, cap, W, g_st, 4); }, 4);
+        const float na = 1e3f * time_ms([&] { nk::nano_dsa_window((bf*) qi, (bf*) w1, (bf*) ik, sn, in, pos, T, cap, W, g_st); }, 4);
+        const float mq = 1e3f * time_ms([&] { nk::nc_mqa_attention((bf*) q, kc, vc, in, W, (bf*) o, po, pm, 0, T, 16, 256, g_st, nullptr, nk::NcKvType::BF16, false, pos); }, 4);
+        // the current score kernel alone: its launch, from the same call minus the selection on the same scores
+        nk::nano_dsa_indexer_topk_dev((bf*) qi, (bf*) w1, (bf*) ik, so, io, pos, T, cap, 4, 128, W, g_st);
+        const float osel = 1e3f * time_ms([&] { nk::nano_dsa_select_dev(so, io, pos, T, cap, W, g_st); }, 4);
+        std::printf("pos %6d T %d: now scores %7.0f select %7.0f = %7.0f | new scores %5.0f select %5.0f (8 waves %5.0f) = %5.0f | attention %5.0f\n", p, T, oa - osel, osel,
+                    oa, s1, s2, s4, na, mq);
+    }
+    std::fflush(stdout);
+}
+
 // whole blocks with the DSA prompt kernels against the same blocks without them (everything else the same code, so the difference
 // is theirs): what the block wrote, relative norm, next to the norm one bf16 rounding of the mixer's output has (about 1.6e-3)
 void test_dsa_blocks(const Weights& W, Ours& o) {
@@ -1153,6 +1216,11 @@ int main(int argc, char** argv) {
         std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc > 2 && std::strcmp(argv[2], "dsadec") == 0) {
+        test_dsa_window();
+        std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     const bool only_lin = argc > 2 && std::strcmp(argv[2], "linears") == 0;
     const bool only_live = argc > 2 && std::strcmp(argv[2], "live") == 0;   // skip the mode-0 (UP path) pass
     if (!only_lin && !only_live) {
@@ -1179,6 +1247,7 @@ int main(int argc, char** argv) {
     test_head(o);
     test_pos_d(W, o);
     test_dsa_prompt();
+    test_dsa_window();
     CK(cudaStreamSynchronize(g_st));
     std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

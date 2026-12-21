@@ -197,6 +197,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
 void nano_dsa_indexer_topk_dev(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache,
                                float* score_scratch, int32_t* topk_out, const int32_t* pos_d, int T, int capacity, int idx_heads,
                                int idx_dim, int topk, cudaStream_t stream);
+void nano_dsa_select_dev(const float* scores, int32_t* topk_out, const int32_t* pos_d, int T, int capacity, int topk, cudaStream_t stream);
 void nano_dsa_topk_select(float* score_scratch, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t stream,
                           uint32_t* topk_scratch);
 void nc_mqa_attention(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk,
@@ -213,6 +214,10 @@ void nano_dsa_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx
                           int pos_start, int T, cudaStream_t st);
 /// k_dsa_radix_topk's output for T rows (`stride` a multiple of 4)
 void nano_dsa_topk_rows(const float* scores, int stride, int32_t* out, int pos_start, int T, int topk, cudaStream_t st);
+/// Decode window: scores (nano_dsa_scores_wmma's, bit for bit) and ordered top-k of rows pos_d[0] + t, t < T <= 8; the launch is
+/// the same for every position (captured graphs).  `parts`: 1 scores | 2 selection.  False: not taken.  STRATA_NANO_DSA_DECODE=0: off
+bool nano_dsa_window(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, float* scores, int32_t* out,
+                     const int32_t* pos_d, int T, int capacity, int topk, cudaStream_t st, int parts = 3);
 /// attention, 16 heads x 256, bf16 K/V, over `sparse` (the ordered top-k), or null: every key, pos_start + T <= topk
 void nano_mqa_wmma(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* sparse, int topk,
                    __nv_bfloat16* out, int pos_start, int T, cudaStream_t st);

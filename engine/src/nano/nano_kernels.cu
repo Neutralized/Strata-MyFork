@@ -3427,7 +3427,11 @@ void nano_dsa_indexer_topk_dev(const __nv_bfloat16* q_idx, const __nv_bfloat16* 
     const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
     dim3 grid((capacity + 7) / 8, T);
     k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, 0, capacity, idx_heads, w_scale, pos_d);
-    k_dsa_radix_topk<<<T, 256, 0, stream>>>(score_scratch, capacity, topk_out, 0, topk, pos_d);
+    nano_dsa_select_dev(score_scratch, topk_out, pos_d, T, capacity, topk, stream);
+}
+
+void nano_dsa_select_dev(const float* scores, int32_t* topk_out, const int32_t* pos_d, int T, int capacity, int topk, cudaStream_t stream) {
+    k_dsa_radix_topk<<<T, 256, 0, stream>>>(scores, capacity, topk_out, 0, topk, pos_d);
 }
 
 void nano_dsa_topk_select(float* score_scratch, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t stream,

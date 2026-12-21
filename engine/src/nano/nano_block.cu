@@ -242,8 +242,9 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         if (!fused) r.linear(x_in, d.idx_proj, B(s.idx_w));
         nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr);
         r.linear(B(s.idx_qin), d.idx_wq_b, B(s.idx_q));
-        nano_dsa_indexer_topk_dev(B(s.idx_q), p_iw, B(c.idx_k), s.idx_scores, s.idx_topk, pos_d, T, (int) c.capacity, kIdxHeads, kIdxDim,
-                                  kIdxTopK, r.st);
+        if (!nano_dsa_window(B(s.idx_q), p_iw, B(c.idx_k), s.idx_scores, s.idx_topk, pos_d, T, (int) c.capacity, kIdxTopK, r.st))
+            nano_dsa_indexer_topk_dev(B(s.idx_q), p_iw, B(c.idx_k), s.idx_scores, s.idx_topk, pos_d, T, (int) c.capacity, kIdxHeads,
+                                      kIdxDim, kIdxTopK, r.st);
         sparse_ptr = s.idx_topk;
     } else if (pos_start + T > kIdxTopK) {
         if (!fused) r.linear(x_in, d.idx_proj, B(s.idx_w));

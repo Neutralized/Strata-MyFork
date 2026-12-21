@@ -57,6 +57,51 @@ bool nano_dsa_wmma_on() {
 // One wave = 16 queries x a run of keys, 16 at a time: the queries' four heads stay in registers, each key is read once per 16
 // queries (the per-query kernel read the whole key cache for every query).  The dot's 8 k-steps are summed as blocks of 16 products,
 // then the 8 parts pairwise.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+struct NdQueries {   // one lane's part of 16 query rows: the four heads' A fragments, and the weights of the 8 rows whose sums it gets
+    nd_s8 a[4][8];
+    float w[4][8];
+};
+__device__ __forceinline__ void nd_load_queries(NdQueries& Q, const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, int rows, int lane, float w_scale) {
+    const int n = lane & 15, hh = lane >> 4;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const __nv_bfloat16* q = q_idx + ((int64_t) min(n, rows - 1) * 4 + h) * 128 + 8 * hh;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) Q.a[h][k] = *reinterpret_cast<const nd_s8*>(q + k * 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Q.w[h][i] = nd_bf(w_idx[(int64_t) min(8 * hh + i, rows - 1) * 4 + h]) * w_scale;
+    }
+}
+/// Keys j0 .. j0 + 15 (past `last`: key `last` again, not stored) against the 16 rows: this lane's 8 rows at key j0 + lane % 16.
+/// A row's value does not depend on the other rows, so prompt rows and decode windows of any width score alike, bit for bit.
+__device__ __forceinline__ void nd_score_tile(const NdQueries& Q, const __nv_bfloat16* idx_k, int j0, int last, int lane, float* tot) {
+    const __nv_bfloat16* kp = idx_k + (int64_t) min(j0 + (lane & 15), last) * 128 + 8 * (lane >> 4);
+    nd_s8 kb[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) kb[k] = *reinterpret_cast<const nd_s8*>(kp + k * 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot[i] = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const nd_f8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        nd_f8 d[2];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int k = s * 4;
+            nd_f8 a = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(Q.a[h][k], kb[k], z);
+            a += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(Q.a[h][k + 1], kb[k + 1], z);
+            nd_f8 b = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(Q.a[h][k + 2], kb[k + 2], z);
+            b += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(Q.a[h][k + 3], kb[k + 3], z);
+            d[s] = a + b;
+        }
+        d[0] += d[1];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot[i] = fmaf(Q.w[h][i], fmaxf(0.0f, d[0][i]), tot[i]);
+    }
+}
+#endif
+
 constexpr int kScRun = 32;   // tiles of 16 keys a wave walks
 
 __global__ void __launch_bounds__(128) k_nano_dsa_scores_wmma(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
@@ -68,41 +113,13 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_wmma(const __nv_bfloat1
     const int last = pos_start + t0 + rows - 1;   // the furthest key a query of this tile sees
     const int tile0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * kScRun;
     if (tile0 * 16 > last) return;
-    nd_s8 qa[4][8];
-    float w[4][8];
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const __nv_bfloat16* q = q_idx + ((int64_t) (t0 + min(n, rows - 1)) * 4 + h) * 128 + 8 * hh;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) qa[h][k] = *reinterpret_cast<const nd_s8*>(q + k * 16);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) w[h][i] = nd_bf(w_idx[(int64_t) (t0 + min(8 * hh + i, rows - 1)) * 4 + h]) * w_scale;
-    }
+    NdQueries Q;
+    nd_load_queries(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale);
     for (int tl = tile0; tl < tile0 + kScRun; ++tl) {
         if (tl * 16 > last) break;
         const int j = tl * 16 + n;
-        const __nv_bfloat16* kp = idx_k + (int64_t) min(j, last) * 128 + 8 * hh;
-        nd_s8 kb[8];
-#pragma unroll
-        for (int k = 0; k < 8; ++k) kb[k] = *reinterpret_cast<const nd_s8*>(kp + k * 16);
-        float tot[8] = {};
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const nd_f8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            nd_f8 d[2];
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                const int k = s * 4;
-                nd_f8 a = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[h][k], kb[k], z);
-                a += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[h][k + 1], kb[k + 1], z);
-                nd_f8 b = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[h][k + 2], kb[k + 2], z);
-                b += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[h][k + 3], kb[k + 3], z);
-                d[s] = a + b;
-            }
-            d[0] += d[1];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) tot[i] = fmaf(w[h][i], fmaxf(0.0f, d[0][i]), tot[i]);
-        }
+        float tot[8];
+        nd_score_tile(Q, idx_k, tl * 16, last, lane, tot);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int r = 8 * hh + i;
@@ -121,27 +138,32 @@ void nano_dsa_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx
 // ---- ordered top-k, one block a row: the exact threshold key by three radix passes (11 + 11 + 10 bits), then every key above it
 // and the lowest positions equal to it, in ascending position: k_dsa_radix_topk's output bit for bit, without its serial
 // histogram walk and block-wide prefix sums.  `stride` a multiple of 4 (four scores a thread and read).
-__global__ void __launch_bounds__(256) k_nano_topk_rows(const float* __restrict__ scores, int stride, int32_t* __restrict__ out,
-                                                        int pos_start, int topk) {
+// pos_d (captured decode windows): the first row's position on the device.  NW waves a block: 8 for prompt rows (many blocks a card),
+// 32 for the few rows of a window.
+template <int NW>
+__global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restrict__ scores, int stride, int32_t* __restrict__ out,
+                                                            int pos_start, int topk, const int32_t* __restrict__ pos_d) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr int NT = NW * 32;
+    if (pos_d) pos_start = pos_d[0];
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int kv = pos_start + t + 1;
     int32_t* dst = out + (int64_t) t * topk;
     if (kv <= topk) {
-        for (int i = tid; i < topk; i += 256) dst[i] = i < kv ? i : -1;
+        for (int i = tid; i < topk; i += NT) dst[i] = i < kv ? i : -1;
         return;
     }
     const float* row = scores + (int64_t) t * stride;
-    __shared__ uint32_t hist[2048], s_a[8], s_b[8], s_prefix, s_rem;
+    __shared__ uint32_t hist[2048], s_a[NW], s_b[NW], s_prefix, s_rem;
     uint32_t pref = 0, rem = (uint32_t) topk;
 #pragma unroll
     for (int p = 0; p < 3; ++p) {
         const int shift = p == 0 ? 21 : p == 1 ? 10 : 0;
         const int bins = p == 2 ? 1024 : 2048;
         const uint32_t mask = p == 0 ? 0u : p == 1 ? ~0u << 21 : ~0u << 10;
-        for (int i = tid; i < bins; i += 256) hist[i] = 0;
+        for (int i = tid; i < bins; i += NT) hist[i] = 0;
         __syncthreads();
-        for (int j = tid * 4; j < kv; j += 1024) {
+        for (int j = tid * 4; j < kv; j += NT * 4) {
             const float4 v = *reinterpret_cast<const float4*>(row + j);
             const uint32_t k[4] = {nd_key(v.x), nd_key(v.y), nd_key(v.z), nd_key(v.w)};
 #pragma unroll
@@ -151,7 +173,7 @@ __global__ void __launch_bounds__(256) k_nano_topk_rows(const float* __restrict_
         }
         __syncthreads();
         // the bin holding the rem-th largest key: thread tid owns `per` bins, highest first
-        const int per = bins / 256, top = bins - 1 - tid * per;
+        const int per = bins / NT, top = bins - 1 - tid * per;
         uint32_t own = 0;
         for (int i = 0; i < per; ++i) own += hist[top - i];
         uint32_t incl = own;
@@ -177,7 +199,7 @@ __global__ void __launch_bounds__(256) k_nano_topk_rows(const float* __restrict_
         __syncthreads();
     }
     // wave w owns keys [w * run, (w + 1) * run): count, then write in order
-    const int run = (kv + 1023) / 1024 * 128, j0 = wave * run, j1 = min(kv, j0 + run);
+    const int run = (kv + NT * 4 - 1) / (NT * 4) * 128, j0 = wave * run, j1 = min(kv, j0 + run);
     uint32_t gt = 0, eq = 0;
     for (int j = j0 + lane * 4; j < j1; j += 128) {
         const float4 v = *reinterpret_cast<const float4*>(row + j);
@@ -224,7 +246,44 @@ __global__ void __launch_bounds__(256) k_nano_topk_rows(const float* __restrict_
 }
 
 void nano_dsa_topk_rows(const float* scores, int stride, int32_t* out, int pos_start, int T, int topk, cudaStream_t st) {
-    k_nano_topk_rows<<<T, 256, 0, st>>>(scores, stride, out, pos_start, topk);
+    k_nano_topk_rows<8><<<T, 256, 0, st>>>(scores, stride, out, pos_start, topk, nullptr);
+}
+
+// ---- decode windows (T <= 8, captured graphs, the position on the device): the prompt kernel's arithmetic, so a row scores the same in
+// a window of any width and in a prompt.  A fixed number of waves walks the keys up to the window's last position, each key read once
+// for all rows: one launch fits every history, and an empty context costs nothing.
+constexpr int kDecBlocks = 128;   // x 4 waves; 256 and 512 blocks and loading a tile ahead were not faster on either card
+
+__global__ void __launch_bounds__(128) k_nano_dsa_scores_win(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
+                                                             const __nv_bfloat16* __restrict__ idx_k, float* __restrict__ scores,
+                                                             const int32_t* __restrict__ pos_d, int T, int stride, float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const int lane = threadIdx.x & 31, pos = pos_d[0], last = pos + T - 1;
+    int j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 16;
+    if (j0 > last) return;
+    NdQueries Q;
+    nd_load_queries(Q, q_idx, w_idx, T, lane, w_scale);
+    for (; j0 <= last; j0 += kDecBlocks * 4 * 16) {
+        float tot[8];
+        nd_score_tile(Q, idx_k, j0, last, lane, tot);
+        const int j = j0 + (lane & 15);
+        if (lane < 16)   // rows 0 .. 7
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (i < T && j <= pos + i) scores[(int64_t) i * stride + j] = tot[i];
+    }
+#endif
+}
+
+bool nano_dsa_window(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, float* scores, int32_t* out,
+                     const int32_t* pos_d, int T, int capacity, int topk, cudaStream_t st, int parts) {
+    static const bool off = [] { const char* e = std::getenv("STRATA_NANO_DSA_DECODE"); return e != nullptr && e[0] == '0'; }();
+    if (off || T < 1 || T > 8 || capacity % 4 != 0 || !nano_dsa_wmma_on()) return false;
+    const float ws = 1.0f / sqrtf(512.0f);
+    if (parts & 1) k_nano_dsa_scores_win<<<kDecBlocks, 128, 0, st>>>(q_idx, w_idx, idx_k, scores, pos_d, T, capacity, ws);
+    if (parts & 2) k_nano_topk_rows<32><<<T, 1024, 0, st>>>(scores, capacity, out, 0, topk, pos_d);
+    if (parts & 4) k_nano_topk_rows<8><<<T, 256, 0, st>>>(scores, capacity, out, 0, topk, pos_d);   // the bench's comparison
+    return true;
 }
 
 // ---- sparse attention (16 query heads on one K/V head, head_dim 256, bf16 K/V): one block a query, wave w owns dims
