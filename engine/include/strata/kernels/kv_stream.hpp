@@ -106,6 +106,22 @@ struct KvResolveGroups {
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
                               const QsaShapes& s, void* stream);
 
+/// NemoChonk-Nano DSA layers (phase 1: the 8 main ones): one cell a page, bf16 K and V rows of `row_bf16` values in
+/// `slot_k` / `slot_v` ([n_slots][row_bf16]) and in the host copy ([n_blocks][row_bf16], device-mapped).  Makes every cell
+/// k_mqa_attn_mqa16 reads for T rows resident: the top-k rows `ids` ([T][topk], entries < 0 empty) when pos + T > topk, else
+/// the dense prefixes [0, pos + t].  pos = pos_d[0] when pos_d is given (captured windows), else `pos`.  Capturable.
+/// `n_slots` must be >= the cells one call can name, min(T x topk, pos + T) (T x topk with pos_d), and >= 1,024.
+void kv_stream_resolve_nano(const KvStreamMap& m, uint16_t* slot_k, uint16_t* slot_v, const uint16_t* host_k,
+                            const uint16_t* host_v, int row_bf16, const int32_t* ids, int topk, const int32_t* pos_d, int pos,
+                            int T, void* stream);
+
+/// NemoChonk-Nano, after a prompt's staged DSA layer: the slots take the last min(n_slots, end) cells [end - w, end) from
+/// the staging pool (identity layout, a copy of the host copy's bytes), device to device, and the map says so; every cell
+/// resident before is evicted.  The first decode window then finds the recent cells in VRAM instead of reading them over
+/// PCIe one by one.  Not capturable (memcpy).  Returns the cells placed.
+int64_t kv_stream_warm_nano(const KvStreamMap& m, uint16_t* slot_k, uint16_t* slot_v, const uint16_t* stage_k,
+                            const uint16_t* stage_v, int row_bf16, int64_t end, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

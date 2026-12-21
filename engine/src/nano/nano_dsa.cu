@@ -291,7 +291,8 @@ bool nano_dsa_window(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, con
 // bf16).  q and K, V enter exactly; p as three bf16 parts (its 24 bits); online softmax and all sums in FP32.
 __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_cache,
                                                        const __nv_bfloat16* __restrict__ v_cache, const int32_t* __restrict__ sparse, int topk,
-                                                       __nv_bfloat16* __restrict__ out, int pos_start, float scale_log2) {
+                                                       __nv_bfloat16* __restrict__ out, int pos_start, float scale_log2,
+                                                       const int32_t* __restrict__ page_table) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     constexpr int HD = 256, G = 16, WCH = 32;
     struct alignas(16) Smem {
@@ -318,7 +319,10 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
     }
     __syncthreads();
     for (int c0 = 0; c0 < n; c0 += WCH) {
-        const int row = c0 + lane < n ? (ids ? ids[c0 + lane] : c0 + lane) : -1;
+        int row = c0 + lane < n ? (ids ? ids[c0 + lane] : c0 + lane) : -1;
+        // NANO KV streaming: a streamed layer's cell -> its VRAM slot (kv_stream_resolve_nano ran for these rows just before);
+        // -1 only after a resolve overflow (counted in ctl[3], reported on the host): slot 0 keeps the load inside the pool
+        if (page_table && row >= 0) { row = page_table[row]; if (row < 0) row = 0; }
         {   // V: this lane's cell, 64 dims
             uint4 v[4];
             uint4 v2[4];
@@ -428,8 +432,9 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
 }
 
 void nano_mqa_wmma(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* sparse, int topk,
-                   __nv_bfloat16* out, int pos_start, int T, cudaStream_t st) {
-    k_nano_mqa_wmma<<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse, topk, out, pos_start, (1.0f / 16.0f) * 1.4426950408889634f);
+                   __nv_bfloat16* out, int pos_start, int T, cudaStream_t st, const int32_t* page_table) {
+    k_nano_mqa_wmma<<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse, topk, out, pos_start, (1.0f / 16.0f) * 1.4426950408889634f,
+                                       page_table);
 }
 
 // ---- STRATA_NANO_DSA_CHECK=1 (test only): two selections a (scores `scores`) and b of the same rows, both in ascending position.

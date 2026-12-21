@@ -803,6 +803,18 @@ int64_t qsa_kv_resident_min() {
     return v;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+// NemoChonk-Nano: the DSA layers' host copies are pinned the way the QSA states' are (kv_host_alloc) and counted in the
+// same total (qsa_kv_host_bytes), so the start log and the pin accounting see them.
+void* qsa_kv_host_alloc(uint64_t bytes, void** device_ptr) {
+    uint8_t* h = kv_host_alloc(bytes);
+    if (h == nullptr) return nullptr;
+    if (cudaHostGetDevicePointer(device_ptr, h, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;   // (as qsa_state_init: the copy stays allocated for the process; the caller fails the session)
+    }
+    g_kv_host_bytes += bytes;
+    return h;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);

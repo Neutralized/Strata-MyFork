@@ -5,6 +5,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -17,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +48,23 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 }  // namespace
 
 #if defined(STRATA_NANO)
+int64_t nano_kv_slots(int64_t cells) {
+    // The window of each DSA layer's cells kept in VRAM (KV streaming).  The QSA path takes it from --kv-resident (setup
+    // writes 32768); that flag also re-plans the QSA states, which Nano does not have, so Nano reads its own:
+    // STRATA_NANO_KV_SLOTS=N (0: every cell in VRAM, as before), default 32768 - the Qwen4 daily config's window.  The
+    // floor is one call's worst case, every row of a verify window selecting top-k cells none of the others selects:
+    // kWindowMaxT x kIdxTopK (QSA's floor, qsa_kv_resident_min(), is the same rule in its 4-cell blocks).  A window as
+    // large as the context streams nothing.
+    static const int64_t asked = [] {
+        const char* e = std::getenv("STRATA_NANO_KV_SLOTS");
+        return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) 32768;
+    }();
+    if (asked <= 0) return 0;
+    const int64_t floor = std::max<int64_t>((int64_t) strata::kernels::kWindowMaxT * strata::nano::kIdxTopK, 1024);
+    const int64_t slots = std::max(asked, floor);
+    return slots < cells ? slots : 0;
+}
+
 namespace {
 /// NemoChonk-Nano: the mixer ordinals a stage [lo, hi) owns (ordinals follow layer order, so they are contiguous).
 void nano_ranges(int64_t lo, int64_t hi, NanoSeqState& n) {
@@ -69,9 +88,12 @@ uint64_t nano_bytes(const NanoSeqState& n, int64_t cells) {
     static_assert(kGdpState.bytes() % 256 == 0, "nano: GDP state rows stay 256-byte aligned");
     b += al((uint64_t) n.gdp_n * kGdpState.bytes());
     b += al((uint64_t) n.gdp_n * NanoSeqState::kReplayLayerBytes);
-    b += al((uint64_t) n.dsa_n * cells * kDsaState.k_bf16_per_token * 2);
-    b += al((uint64_t) n.dsa_n * cells * kDsaState.v_bf16_per_token * 2);
+    // KV streaming: the K/V in VRAM are the slots (the host copy is pinned RAM, outside this carve), plus the maps
+    const int64_t slots = nano_kv_slots(cells), kv_rows = slots > 0 ? slots : cells;
+    b += al((uint64_t) n.dsa_n * kv_rows * kDsaState.k_bf16_per_token * 2);
+    b += al((uint64_t) n.dsa_n * kv_rows * kDsaState.v_bf16_per_token * 2);
     b += al((uint64_t) n.dsa_n * cells * kDsaState.idx_bf16_per_token * 2);
+    if (slots > 0) b += al((uint64_t) n.dsa_n * NanoSeqState::map_ints(cells, slots) * 4);
     return b;
 }
 }  // namespace
@@ -143,9 +165,56 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         n.cells = max_cells;
         n.gdp_rows = take((uint64_t) n.gdp_n * kGdpState.bytes());
         n.replay = take((uint64_t) n.gdp_n * NanoSeqState::kReplayLayerBytes);
-        n.dsa_k = (uint16_t*) take((uint64_t) n.dsa_n * max_cells * kDsaState.k_bf16_per_token * 2);
-        n.dsa_v = (uint16_t*) take((uint64_t) n.dsa_n * max_cells * kDsaState.v_bf16_per_token * 2);
+        n.kv_slots = n.dsa_n > 0 ? nano_kv_slots(max_cells) : 0;
+        const int64_t kv_rows = n.kv_streamed() ? n.kv_slots : max_cells;
+        n.dsa_k = (uint16_t*) take((uint64_t) n.dsa_n * kv_rows * kDsaState.k_bf16_per_token * 2);
+        n.dsa_v = (uint16_t*) take((uint64_t) n.dsa_n * kv_rows * kDsaState.v_bf16_per_token * 2);
         n.dsa_idx = (uint16_t*) take((uint64_t) n.dsa_n * max_cells * kDsaState.idx_bf16_per_token * 2);
+        if (n.kv_streamed()) {
+            // KV streaming (as qsa_state_init's kv_mode 1): the maps in the carve, the host copy pinned and device-mapped.
+            // A layer whose host copy cannot be pinned fails the session (a half-built state would read null host pointers).
+            n.dsa_map = (int32_t*) take((uint64_t) n.dsa_n * NanoSeqState::map_ints(max_cells, n.kv_slots) * 4);
+            const uint64_t half = (uint64_t) n.dsa_n * max_cells * kDsaState.k_bf16_per_token * 2;
+            void* dev = nullptr;
+            if (qsa_kv_host_alloc(2 * half, &dev) == nullptr) {
+                std::fprintf(stderr, "strata: KV streaming (nano): cannot pin %.2f GiB of RAM for the DSA layers' K/V copy "
+                                     "(%.2f GiB pinned so far): lower the context, or STRATA_NANO_KV_SLOTS=0\n",
+                             (double) (2 * half) / 1073741824.0, (double) qsa_kv_host_bytes() / 1073741824.0);
+                return 0;
+            }
+            n.dsa_host_k = (uint16_t*) dev;
+            n.dsa_host_v = (uint16_t*) ((uint8_t*) dev + half);
+            // nothing resident (kv_stream_reset: page table -1, slots free, counters zero)
+            for (int j = 0; j < n.dsa_n; ++j) {
+                const DsaStateRef d = n.dsa(n.dsa_ord0 + j);
+                const strata::kernels::KvStreamMap m = nano_dsa_map(d);
+                strata::kernels::kv_stream_reset(m, nullptr);
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                std::fprintf(stderr, "strata: KV streaming (nano): resetting the maps failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                return 0;
+            }
+            // STRATA_NANO_KV_HOLD=1 (A/B and the precision gate only): hold the VRAM streaming frees in a buffer nobody uses,
+            // so the expert cache gets the slots it gets without streaming and both runs place every expert alike (a CPU
+            // expert rounds differently from a GPU one: without this an A/B compares two expert placements as well)
+            if (const char* e = std::getenv("STRATA_NANO_KV_HOLD"); e != nullptr && e[0] == '1') {
+                auto al = [](uint64_t b) { return (b + 255) / 256 * 256; };
+                const uint64_t full = 2 * al((uint64_t) n.dsa_n * max_cells * kDsaState.k_bf16_per_token * 2);
+                const uint64_t now = 2 * al((uint64_t) n.dsa_n * n.kv_slots * kDsaState.k_bf16_per_token * 2) +
+                                     al((uint64_t) n.dsa_n * NanoSeqState::map_ints(max_cells, n.kv_slots) * 4);
+                void* hold = nullptr;
+                if (full > now && cudaMalloc(&hold, (size_t) (full - now)) != cudaSuccess) { (void) cudaGetLastError(); hold = nullptr; }
+                std::fprintf(stderr, "strata: KV streaming (nano): STRATA_NANO_KV_HOLD: %.1f MiB of VRAM held back%s\n",
+                             (double) (full - now) / 1048576.0, hold ? "" : " - FAILED");
+            }
+            int dev_id = -1;
+            (void) cudaGetDevice(&dev_id);
+            std::fprintf(stderr, "strata: KV streaming (nano): CUDA%d, %d DSA layers: %lld of %lld cells each in VRAM (%.0f MiB "
+                                 "instead of %.0f MiB), the K/V in %.2f GiB of pinned RAM\n",
+                         dev_id, n.dsa_n, (long long) n.kv_slots, (long long) max_cells,
+                         (double) n.dsa_n * n.kv_slots * 1024.0 / 1048576.0, (double) n.dsa_n * max_cells * 1024.0 / 1048576.0,
+                         (double) (2 * half) / 1073741824.0);
+        }
         // the Qwen state is not allocated; one QsaState carries max_cells for the code that still asks the primary
         // QSA state for the context (no arena, qsa_alloc 0: nothing iterates over it)
         s.qsa_ord0 = 0;
@@ -256,6 +325,13 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         using namespace strata::nano;
         const NanoSeqState& n = s.nano;
         if (n.gdp_n > 0) cudaMemsetAsync(n.gdp_rows, 0, (size_t) n.gdp_n * kGdpState.bytes(), cs);
+        // KV streaming: a new sequence starts with nothing resident (qsa_state_reset's kv_stream_reset); the host copy is
+        // not cleared, as there (no reader names a cell before this sequence has written it)
+        for (int j = 0; n.kv_streamed() && j < n.dsa_n; ++j) {
+            const DsaStateRef d = n.dsa(n.dsa_ord0 + j);
+            const strata::kernels::KvStreamMap m = nano_dsa_map(d);
+            strata::kernels::kv_stream_reset(m, cs);
+        }
     }
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;

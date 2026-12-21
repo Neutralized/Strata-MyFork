@@ -45,6 +45,17 @@ struct NanoSeqState {
     uint16_t* dsa_k = nullptr;     ///< [dsa_n][cells][256]
     uint16_t* dsa_v = nullptr;     ///< [dsa_n][cells][256]
     uint16_t* dsa_idx = nullptr;   ///< [dsa_n][cells][128]
+    // KV STREAMING of the DSA layers (nano_kv_slots(); the Qwen4 engine's QSA KV streaming, kernels/kv_stream.hpp, with one
+    // cell a page).  kv_slots > 0: dsa_k / dsa_v hold [dsa_n][kv_slots][256] VRAM slots, the authoritative K/V of every
+    // cell is the pinned, device-mapped host copy dsa_host_k / dsa_host_v [dsa_n][cells][256], and dsa_map holds each
+    // layer's residency map (page table [cells], 5 slot arrays [kv_slots], ctl[kKvCtlInts]: nano_map_ints() ints).
+    int64_t kv_slots = 0;
+    uint16_t* dsa_host_k = nullptr;   ///< device-mapped pointers into pinned RAM
+    uint16_t* dsa_host_v = nullptr;
+    int32_t* dsa_map = nullptr;
+    static constexpr int64_t kMapCtlInts = 16;   ///< strata::kernels::kKvCtlInts
+    static int64_t map_ints(int64_t cells, int64_t slots) { return cells + 5 * slots + kMapCtlInts; }
+    bool kv_streamed() const { return kv_slots > 0; }
     static constexpr int64_t kReplayRows = 2 * strata::kernels::kWindowMaxT;   ///< two slots: the pipelined parities (Verifier::set_nano_replay_slot)
     static constexpr int64_t kReplayLayerBytes = kReplayRows * strata::nano::kGdpReplay.bytes_per_row();
     bool owns_gdp(int ord) const { return ord >= gdp_ord0 && ord < gdp_ord0 + gdp_n; }
@@ -73,9 +84,44 @@ struct NanoSeqState {
         r.v = dsa_v + j * cells * kDsaState.v_bf16_per_token;
         r.idx_k = dsa_idx + j * cells * kDsaState.idx_bf16_per_token;
         r.capacity = cells;
+        if (kv_streamed()) {
+            r.k = dsa_k + j * kv_slots * kDsaState.k_bf16_per_token;
+            r.v = dsa_v + j * kv_slots * kDsaState.v_bf16_per_token;
+            r.stream.host_k = dsa_host_k + j * cells * kDsaState.k_bf16_per_token;
+            r.stream.host_v = dsa_host_v + j * cells * kDsaState.v_bf16_per_token;
+            int32_t* m = dsa_map + j * map_ints(cells, kv_slots);
+            r.stream.page_table = m;
+            m += cells;
+            r.stream.slot_block = m; m += kv_slots;
+            r.stream.slot_stamp = m; m += kv_slots;
+            r.stream.slot_ref = m; m += kv_slots;
+            r.stream.miss_block = m; m += kv_slots;
+            r.stream.miss_slot = m; m += kv_slots;
+            r.stream.ctl = m;
+            r.stream.n_slots = kv_slots;
+        }
         return r;
     }
 };
+
+/// NemoChonk-Nano KV streaming: the VRAM cells each DSA layer keeps for `cells` of context (0: no streaming, every cell in
+/// VRAM).  STRATA_NANO_KV_SLOTS, default 32768 (session.cpp).
+int64_t nano_kv_slots(int64_t cells);
+
+/// The residency map of a streamed DSA layer as the kv_stream functions take it (one cell a page).
+inline strata::kernels::KvStreamMap nano_dsa_map(const strata::nano::DsaStateRef& d) {
+    strata::kernels::KvStreamMap m;
+    m.page_table = d.stream.page_table;
+    m.slot_block = d.stream.slot_block;
+    m.slot_stamp = d.stream.slot_stamp;
+    m.slot_ref = d.stream.slot_ref;
+    m.ctl = d.stream.ctl;
+    m.miss_block = d.stream.miss_block;
+    m.miss_slot = d.stream.miss_slot;
+    m.n_blocks = d.capacity;
+    m.n_slots = d.stream.n_slots;
+    return m;
+}
 
 /// A DSA cache as the conversation snapshots see it (conversation_snapshot.cpp): all in VRAM, identity layout, one row
 /// per cell.  K and V in the pools' places, the indexer key (one bf16 row per cell, where QSA pools a block) in
@@ -86,6 +132,19 @@ inline QsaState nano_dsa_kv_view(const strata::nano::DsaStateRef& d) {
     q.v_pool = d.v;
     q.k_scale = d.idx_k;
     q.max_cells = d.capacity;
+    if (d.stream.on()) {
+        // a streamed layer (KV streaming): the snapshots read and write the authoritative host copy, and a restore resets the
+        // residency map (conversation_snapshot.cpp refresh_residency, kv_mode 1) - the QSA streamed state's view
+        q.k_pool = d.stream.host_k;
+        q.v_pool = d.stream.host_v;
+        q.kv_mode = 1;
+        q.n_slots = d.stream.n_slots;
+        q.n_pages = d.capacity;
+        q.page_table = d.stream.page_table;
+        q.host.k_pool = d.stream.host_k;
+        q.host.v_pool = d.stream.host_v;
+        q.map = nano_dsa_map(d);
+    }
     return q;
 }
 

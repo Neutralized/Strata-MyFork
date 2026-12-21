@@ -322,6 +322,18 @@ bool park_host_memcpy_on() {
     return on;
 }
 
+// STRATA_PARK_HOST_MEMCPY's host memcpy of parts 0..3 needs all four in host memory.  A streamed NemoChonk-Nano DSA view
+// (nano_dsa_kv_view) has K and V in the host copy but its indexer keys (part 2) in VRAM: a CPU memcpy there would read or write
+// device memory, so Nano takes the ordinary transfer path for every part.
+bool park_host_parts(const QsaState& st) {
+#if defined(STRATA_NANO)
+    (void) st;
+    return false;
+#else
+    return park_host_memcpy_on() && st.kv_mode != 0;
+#endif
+}
+
 int park_copy_threads() {
     static const int n = [] {
         const char* v = std::getenv("STRATA_PARK_COPY_THREADS");
@@ -478,7 +490,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
-    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    const bool fast_host = park_host_parts(st);
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -628,6 +640,12 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano: not applicable (one sequence, and a streamed DSA view's slots are the session's own, not the image's):
+    // the caller's refresh_residency resets the map
+    (void) from; (void) to; (void) g; (void) queued; (void) error;
+    return true;
+#endif
     static const bool on = [] { const char* e = std::getenv("STRATA_KV_COPY_RESIDENT"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
     const auto& mf = from.map;
     const auto& mt = to.map;
@@ -717,7 +735,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (park_host_parts(st)) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -763,7 +781,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (park_host_parts(st)) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }

@@ -59,11 +59,36 @@ struct GdpStateRef {
 };
 
 /// One DSA layer's cache (slot NanoLayer::mixer_ord, or the MTP block's own).
+/// KV streaming of a DSA layer (the Qwen4 engine's QSA KV streaming, kernels/kv_stream.hpp, with one cell a page): the
+/// authoritative K/V of every cell in pinned, device-mapped host memory (identity layout [capacity][256]); VRAM holds
+/// `n_slots` cells and the residency map.  The map's arrays mirror strata::kernels::KvStreamMap (this header stays
+/// GPU-free); session.hpp's nano_dsa_map() builds one from them.
+struct DsaStreamRef {
+    uint16_t* host_k = nullptr;    ///< bf16 [capacity][256], device-mapped pointer into pinned RAM
+    uint16_t* host_v = nullptr;
+    int32_t* page_table = nullptr; ///< (capacity,) cell -> slot, or -1
+    int32_t* slot_block = nullptr; ///< (n_slots,) the KvStreamMap arrays
+    int32_t* slot_stamp = nullptr;
+    int32_t* slot_ref = nullptr;
+    int32_t* ctl = nullptr;
+    int32_t* miss_block = nullptr;
+    int32_t* miss_slot = nullptr;
+    int64_t n_slots = 0;
+    bool on() const { return host_k != nullptr; }
+};
+
 struct DsaStateRef {
-    uint16_t* k = nullptr;         ///< bf16 [capacity][256]
-    uint16_t* v = nullptr;         ///< bf16 [capacity][256]
-    uint16_t* idx_k = nullptr;     ///< bf16 [capacity][128]
+    uint16_t* k = nullptr;         ///< bf16 [capacity][256]; streamed: the VRAM slots [n_slots][256] (or `stage_k`)
+    uint16_t* v = nullptr;         ///< bf16 [capacity][256]; streamed: the VRAM slots [n_slots][256] (or `stage_v`)
+    uint16_t* idx_k = nullptr;     ///< bf16 [capacity][128] (always in VRAM: the indexer scans every key)
     int64_t capacity = 0;          ///< positions allocated
+    DsaStreamRef stream;           ///< on(): the K/V is streamed (k / v are the slots)
+    /// A streamed layer on the prompt path: [0, pos0) of the host copy staged into this full-layer pool (identity layout)
+    /// by the caller; the block's readers read it as an unstreamed cache, its append writes it as well as the host copy
+    /// (unless `stage_host_by_dma`: the caller copies the rows there) and the resident slots.  Null: reads resolve.
+    uint16_t* stage_k = nullptr;
+    uint16_t* stage_v = nullptr;
+    bool stage_host_by_dma = false;
 };
 
 /// The routed experts' shape: what the expert tiers (GPU grouped kernels, expert cache, CPU pool, packer) store and run.

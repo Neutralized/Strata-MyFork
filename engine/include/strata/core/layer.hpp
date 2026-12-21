@@ -314,6 +314,9 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// KV streaming's pinned, device-mapped host allocation (kv_host_alloc), for the NemoChonk-Nano DSA host copies: returns
+/// the host pointer and its device pointer in `*device_ptr`, adds the bytes to qsa_kv_host_bytes(); null when refused.
+void* qsa_kv_host_alloc(uint64_t bytes, void** device_ptr);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

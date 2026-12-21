@@ -8463,6 +8463,11 @@ int main(int argc, char** argv) {
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
     nano_dbg_sync("after the stage sessions");
+#if defined(STRATA_NANO)
+    if (strata::core::qsa_kv_host_bytes() > 0)   // every card's session exists now: the total the K/V streaming pinned
+        std::fprintf(stderr, "strata generate: KV streaming (nano): the DSA layers' K/V of all cards in %.2f GiB of pinned RAM "
+                             "(on top of the expert pin)\n", (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+#endif
 
     // --batch: every stage carves o.batch more sessions like its own (same layer range and context), one per
     // slot of the batch windows.  Before the expert cache is sized, so `--expert-cache auto` leaves them room.
@@ -25099,6 +25104,33 @@ int main(int argc, char** argv) {
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
+#if defined(STRATA_NANO)
+            {   // NemoChonk-Nano KV streaming (the main DSA layers), per card, since the last map reset (a new conversation or a
+                // restore zeroes the control words, kv_stream_reset), so per conversation: cells the
+                // windows' and small prompt chunks' attention named vs cells read from RAM (512 B of K + 512 B of V each).
+                // An overflow (a call with more distinct cells than slots: the attention read a wrong row) is checked here
+                // on the host, as the resolve cannot fail inside a captured graph - it must never happen (n_slots >= 8 x 2048).
+                auto nano_kv_line = [&](const strata::core::SessionState& s, int dev) {
+                    if (!s.nano.kv_streamed()) return;
+                    const strata::core::OnDevice on(dev);
+                    uint64_t miss = 0, look = 0, calls = 0;
+                    uint32_t over = 0;
+                    for (int j = 0; j < s.nano.dsa_n; ++j) {
+                        const strata::kernels::KvStreamCounters c =
+                            strata::kernels::kv_stream_counters(strata::core::nano_dsa_map(s.nano.dsa(s.nano.dsa_ord0 + j)));
+                        miss += c.misses; look += c.lookups; calls += c.calls; over += c.overflow_count;
+                    }
+                    std::fprintf(stderr, "strata serve: KV streaming (nano) CUDA%d: %.2f%% of %llu cell reads hit VRAM, %.1f MiB read "
+                                         "from RAM, %llu resolves%s\n", dev,
+                                 look ? 100.0 * (double) (look - miss) / (double) look : 100.0, (unsigned long long) look,
+                                 (double) miss * 1024.0 / 1048576.0, (unsigned long long) calls,
+                                 over ? " - OVERFLOW: a window read cells that were not resident (output wrong)" : "");
+                    if (over) std::fprintf(stderr, "strata serve: ERROR: KV streaming (nano) overflowed %u times on CUDA%d\n", over, dev);
+                };
+                nano_kv_line(ss, primary_device);
+                for (const auto& stp : stages) nano_kv_line(stp->ss, stp->dev);
+            }
+#endif
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);

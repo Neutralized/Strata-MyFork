@@ -9,6 +9,7 @@
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include "nano_kernels.cuh"
@@ -233,7 +234,17 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         r.linear(x_in, d.idx_wk, B(s.idx_k));
     }
 
-    nc_kv_cache_append(p_k, p_v, c.k, c.v, pos_start, T, kDsaHeadDim, r.st, NcKvType::BF16, pos_d);
+    // NANO KV streaming (DsaStreamRef): the K/V cells live in the host copy; the readers below read the prompt's staging
+    // pool (`staged`, identity layout) or the VRAM slots through the residency map after kv_stream_resolve_nano.
+    const bool streamed = c.stream.on();
+    const bool staged = streamed && c.stage_k != nullptr;
+    uint16_t* kc = staged ? c.stage_k : c.k;
+    uint16_t* vc = staged ? c.stage_v : c.v;
+    if (streamed)
+        nano_kv_append_stream(p_k, p_v, staged && c.stage_host_by_dma ? nullptr : c.stream.host_k,
+                              staged && c.stage_host_by_dma ? nullptr : c.stream.host_v, staged ? c.stage_k : nullptr,
+                              staged ? c.stage_v : nullptr, c.k, c.v, c.stream.page_table, pos_start, T, kDsaHeadDim, r.st, pos_d);
+    else nc_kv_cache_append(p_k, p_v, c.k, c.v, pos_start, T, kDsaHeadDim, r.st, NcKvType::BF16, pos_d);
     nc_layernorm_bf16(p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(s.idx_kn), T, idx_k_dim, kDsaNormEps, r.st);
     nc_idx_k_cache_append(B(s.idx_kn), B(c.idx_k), pos_start, T, idx_k_dim, r.st, pos_d);
 
@@ -275,16 +286,63 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         sparse_ptr = s.idx_topk;
     }
 
+    if (wmma && streamed && !staged) {
+        // NANO KV streaming, a prompt call that does not stage (Prefill's nano_kv_resolve_rows, or a history that fits the slots):
+        // the rows in groups whose cells fit the slots at once (n_slots / topk rows - the worst case is every row selecting cells
+        // no other row selects - or all rows when pos + T <= n_slots),
+        // each group resolved, then attended through the page table.  k_nano_mqa_wmma is one block a row and a row's value does
+        // not depend on the others, so the groups give the bits the whole call gives.  (No QSA counterpart: Qwen stages every
+        // prompt chunk; Nano's per-row attention kernel can read through the map, which makes a short agent turn cost its own
+        // selected cells instead of the whole history over PCIe.)
+        strata::kernels::KvStreamMap m;
+        m.page_table = c.stream.page_table;
+        m.slot_block = c.stream.slot_block;
+        m.slot_stamp = c.stream.slot_stamp;
+        m.slot_ref = c.stream.slot_ref;
+        m.ctl = c.stream.ctl;
+        m.miss_block = c.stream.miss_block;
+        m.miss_slot = c.stream.miss_slot;
+        m.n_blocks = c.capacity;
+        m.n_slots = c.stream.n_slots;
+        // one group when every cell the call can read fits the slots (pos + T <= n_slots), else n_slots / topk rows a group
+        const int G = pos_start + T <= c.stream.n_slots ? T : (int) std::max<int64_t>(1, c.stream.n_slots / kIdxTopK);
+        for (int t0 = 0; t0 < T; t0 += G) {
+            const int g = std::min(G, T - t0);
+            const int32_t* ids = sparse_ptr ? sparse_ptr + (size_t) t0 * kIdxTopK : nullptr;
+            strata::kernels::kv_stream_resolve_nano(m, c.k, c.v, c.stream.host_k, c.stream.host_v, kDsaHeadDim, ids, kIdxTopK, nullptr,
+                                                    pos_start + t0, g, r.st);
+            nano_mqa_wmma(p_q + (size_t) t0 * q_dim, B(c.k), B(c.v), ids, kIdxTopK, B(s.dsa_o) + (size_t) t0 * q_dim, pos_start + t0, g,
+                          r.st, c.stream.page_table);
+        }
+        r.linear(B(s.dsa_o), d.wo, x_out);
+        return;
+    }
     if (wmma) {
-        nano_mqa_wmma(p_q, B(c.k), B(c.v), sparse_ptr, kIdxTopK, B(s.dsa_o), pos_start, T, r.st);
+        nano_mqa_wmma(p_q, B(kc), B(vc), sparse_ptr, kIdxTopK, B(s.dsa_o), pos_start, T, r.st);
         r.linear(B(s.dsa_o), d.wo, x_out);
         return;
     }
     const int mqa_max_kv = sparse_ptr ? kIdxTopK : (pos_start + T);
     const bool mqa_uses_merge = (T == 1 && mqa_max_kv >= 512);   // head_dim 256, 16 heads
     (void) mqa_uses_merge;
-    nc_mqa_attention(p_q, c.k, c.v, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_start, T,
-                     kDsaHeads, kDsaHeadDim, r.st, nullptr, NcKvType::BF16, false, pos_d);
+    const int32_t* page_table = nullptr;
+    if (streamed && !staged) {   // QSA's order: after the selection, before the attention, on the same stream (capturable)
+        strata::kernels::KvStreamMap m;
+        m.page_table = c.stream.page_table;
+        m.slot_block = c.stream.slot_block;
+        m.slot_stamp = c.stream.slot_stamp;
+        m.slot_ref = c.stream.slot_ref;
+        m.ctl = c.stream.ctl;
+        m.miss_block = c.stream.miss_block;
+        m.miss_slot = c.stream.miss_slot;
+        m.n_blocks = c.capacity;
+        m.n_slots = c.stream.n_slots;
+        strata::kernels::kv_stream_resolve_nano(m, c.k, c.v, c.stream.host_k, c.stream.host_v, kDsaHeadDim, sparse_ptr, kIdxTopK,
+                                                pos_d, pos_start, T, r.st);
+        page_table = c.stream.page_table;
+    }
+    nc_mqa_attention(p_q, kc, vc, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_start, T,
+                     kDsaHeads, kDsaHeadDim, r.st, nullptr, NcKvType::BF16, false, pos_d, page_table);
     r.linear(B(s.dsa_o), d.wo, x_out);
 }
 
@@ -345,6 +403,11 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
         err = "nano::block: DSA cache too small";
         return false;
     }
+    if (row.mixer == Mixer::DSA && mode != StateMode::commit_replay && ctx.dsa.stream.on() && ctx.dsa.stage_k == nullptr &&
+        T > strata::kernels::kVerifyNarrowT && (ctx.pos_d != nullptr || !nano_dsa_wmma_on())) {
+        err = "nano::block: a streamed DSA layer reads more than 8 rows only from a staging pool or through the matrix-core attention";
+        return false;
+    }
     const LayerWeights& w = *ctx.w;
     Scratch& s = *ctx.scratch;
     Run r{static_cast<cudaStream_t>(ctx.stream), s, static_cast<cublasHandle_t>(s.blas), T};
@@ -401,6 +464,11 @@ bool block_mix(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, const M
     if (!check_common(ctx.scratch, ctx.w, T, err)) return false;
     if (row.ffn != Ffn::MoE || ctx.pos_d != nullptr || ctx.streams.row_stride != kStreamFloatsPerToken) { err = "nano::block_mix: a MoE block over contiguous rows only"; return false; }
     if (row.mixer == Mixer::DSA && pos0 + T > ctx.dsa.capacity) { err = "nano::block_mix: DSA cache too small"; return false; }
+    if (row.mixer == Mixer::DSA && ctx.dsa.stream.on() && ctx.dsa.stage_k == nullptr && T > strata::kernels::kVerifyNarrowT &&
+        !nano_dsa_wmma_on()) {
+        err = "nano::block_mix: a streamed DSA layer reads more than 8 rows only from a staging pool or through the matrix-core attention";
+        return false;
+    }
     const LayerWeights& w = *ctx.w;
     Scratch& s = *ctx.scratch;
     Run r{static_cast<cudaStream_t>(ctx.stream), s, static_cast<cublasHandle_t>(s.blas), T};

@@ -700,7 +700,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
         std::array<uint64_t, 5> parts{};
         std::string ignore;
+#if defined(STRATA_NANO)
+        // a streamed DSA layer (nano_dsa_kv_view): K and V are in the host copy, its indexer keys (part 2) in VRAM
+        if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) (parts[2] + parts[4]);
+#else
         if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
+#endif
         return conversation_kv_bytes(q, g, upto, idx);
     };
     for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);

@@ -2936,6 +2936,41 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
     }
 }
 
+// NANO KV streaming (the 8 main DSA layers, kv_stream.hpp): QSA's kv_append rule for one cell a page.  Each row goes to
+// the host copy always (unless `host_k` is null: the prompt path copies its rows there by DMA after this, as QSA's
+// STRATA_KV_HOST_DMA=1), to the prompt's staging pool when one is given (identity layout, what the prompt's attention
+// reads), and to the cell's VRAM slot only when the cell is resident (page_table >= 0) - so a slot never holds a stale
+// row and nothing needs invalidating after a rejected draft.  16-byte stores (one thread per 8 values of K and of V);
+// the values are the bf16 rows k_kv_cache_append writes, unchanged.
+__global__ void k_kv_cache_append_stream(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* host_k, uint4* host_v,
+                                         uint4* stage_k, uint4* stage_v, uint4* slot_k, uint4* slot_v,
+                                         const int32_t* __restrict__ page_table, int pos_start, int T, int row_u4,
+                                         const int32_t* __restrict__ pos_d) {
+    if (pos_d) pos_start = pos_d[0];
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)T * row_u4) return;
+    const int t = (int)(idx / row_u4), c = (int)(idx % row_u4);
+    const int64_t pos = pos_start + t;
+    const uint4 kk = k[idx], vv = v[idx];
+    const int64_t at = pos * row_u4 + c;
+    if (host_k) { host_k[at] = kk; host_v[at] = vv; }
+    if (stage_k) { stage_k[at] = kk; stage_v[at] = vv; }
+    const int sl = page_table[pos];
+    if (sl >= 0) { slot_k[(int64_t)sl * row_u4 + c] = kk; slot_v[(int64_t)sl * row_u4 + c] = vv; }
+}
+
+void nano_kv_append_stream(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* stage_k,
+                           void* stage_v, void* slot_k, void* slot_v, const int32_t* page_table, int pos_start, int T,
+                           int head_dim, cudaStream_t stream, const int32_t* pos_d) {
+    if (T <= 0) return;
+    const int row_u4 = head_dim * 2 / 16;
+    const int64_t total = (int64_t)T * row_u4;
+    k_kv_cache_append_stream<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
+        static_cast<uint4*>(host_v), static_cast<uint4*>(stage_k), static_cast<uint4*>(stage_v), static_cast<uint4*>(slot_k),
+        static_cast<uint4*>(slot_v), page_table, pos_start, T, row_u4, pos_d);
+}
+
 __global__ void k_idx_k_cache_append(const __nv_bfloat16* __restrict__ k_idx,
                                      __nv_bfloat16* __restrict__ idx_k_cache,
                                      int pos_start, int T, int D, const int32_t* __restrict__ pos_d) {
@@ -3503,7 +3538,8 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
                  __nv_bfloat16* __restrict__ direct_out,
                  float* __restrict__ partial_out,
                  float* __restrict__ partial_ml,
-                 int pos_start, int n_heads, int n_splits, const int32_t* __restrict__ pos_d) {
+                 int pos_start, int n_heads, int n_splits, const int32_t* __restrict__ pos_d,
+                 const int32_t* __restrict__ page_table) {
     const int n_hg = n_heads >> 4; // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
     if (pos_d) {   // NANO: device position; the indexer gate (sparse only when pos + T > topk) decided here
         pos_start = pos_d[0];
@@ -3559,10 +3595,15 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
             kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
         }
         if (kv_pos >= 0 && ld_d8 < ROW_U4) {
+            // NANO KV streaming: the cell's VRAM slot from the residency map (kv_stream_resolve_nano ran just before and made
+            // every cell of this call resident).  A -1 only after a resolve overflow, which the host sees in ctl[3] after the
+            // window and reports: slot 0 keeps the load inside the pool (QSA's readers index the table the same way).
+            int row = kv_pos;
+            if (page_table) { row = __ldg(page_table + kv_pos); if (row < 0) row = 0; }
             if (!is_v_loader) {
-                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
+                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)row * ROW_BYTES) + ld_d8);
             } else {
-                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
+                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)row * ROW_BYTES) + ld_d8);
             }
         }
         __syncthreads();
@@ -3894,15 +3935,20 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8,
                       NcKvType kv_type,
-                      bool use_tc, const int32_t* pos_d) {
+                      bool use_tc, const int32_t* pos_d, const int32_t* page_table) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
+    if (page_table != nullptr && !(head_dim == 256 && (n_heads & 15) == 0 && T <= 16 && kv_type == NcKvType::BF16)) {
+        // only k_mqa_attn_mqa16 reads through a residency map (the streamed DSA layers' windows and small prompt chunks)
+        std::fprintf(stderr, "[nano] nc_mqa_attention: a page table needs bf16, head_dim 256, 16k heads and T <= 16\n");
+        std::abort();
+    }
     if (pos_d != nullptr && !(head_dim == 256 && (n_heads & 15) == 0 && T <= 8)) {
         std::fprintf(stderr, "[nano] nc_mqa_attention: device positions need head_dim 256, 16k heads and T <= 8\n");
         return;
     }
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
-    if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
+    if (use_tc && page_table == nullptr && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
         T > 8 && out_act_q8 == nullptr) {
         if (sparse_idx != nullptr) {
             if (n_heads == 16) {
@@ -3940,15 +3986,15 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         if (kv_type == NcKvType::BF16) {
             k_mqa_attn_mqa16<NcKvType::BF16><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, pos_d);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, pos_d, page_table);
         } else if (kv_type == NcKvType::Q8_0) {
             k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, pos_d);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, pos_d, page_table);
         } else {
             k_mqa_attn_mqa16<NcKvType::Q4_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, pos_d);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, pos_d, page_table);
         }
         if (n_splits > 1) {
             const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);

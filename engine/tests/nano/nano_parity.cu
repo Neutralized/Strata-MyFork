@@ -16,6 +16,7 @@
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
+#include "strata/kernels/kv_stream.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -1192,6 +1193,160 @@ void test_dsa_blocks(const Weights& W, Ours& o) {
     nk::nano_dsa_wmma_set(0);
 }
 
+// ---------------------------------------------------------------- KV streaming of a DSA layer (kv_stream_resolve_nano)
+// One DSA+MoE block run on two states from the same start: R keeps every cell in VRAM (as before), S streams them (host copy
+// pinned + mapped, 16,384 VRAM slots of a 40,000-cell context, residency map).  A prompt chunk at 20,000 through S's staging
+// pool (host rows written by the kernel and, second pass, by DMA), the slots warmed from it, then decode rows T 1..8 at host
+// positions and in a captured graph with pos_d (resolve + page-table attention), across the 2048 dense/sparse gate and with
+// enough distinct cells to make the clock evict.  Streams, R's cache vs S's host copy, every resident slot vs its cell, and
+// the overflow counter must all be exact.
+void test_kv_stream(const Weights& W, Ours& o) {
+    std::printf("== KV streaming of a DSA layer: VRAM cache vs host copy + slots (resolve, page table)\n");
+    namespace k = strata::kernels;
+    const int cap = 40000, n_slots = 16384, row = kDsaHeadDim;
+    Scratch sc;
+    std::string err;
+    if (!scratch_create(sc, 64, cap, err)) { std::printf("scratch: %s\n", err.c_str()); ++g_fail; return; }
+    ExpertRunner er; er.begin = cap_begin; er.finish = cap_finish;   // capturable stand-in (both sides alike)
+    int32_t* pos_dev = dalloc<int32_t>(16);
+    const NanoLayer& lrow = kLayerTable[3];
+    for (int dma = 0; dma < 2; ++dma) {
+        // R: identity VRAM cache; S: host copy + slots + map (+ the same idx-K in VRAM)
+        uint16_t *rk = rbf((size_t) cap * row, 0, 1), *rv = rbf((size_t) cap * row, 0, 1), *rik = rbf((size_t) cap * kIdxDim, 0, 1);
+        uint16_t* sik = dcopy(rik, (size_t) cap * kIdxDim);
+        uint16_t *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;
+        CK(cudaHostAlloc((void**) &hk, (size_t) cap * row * 2, cudaHostAllocMapped | cudaHostAllocPortable));
+        CK(cudaHostAlloc((void**) &hv, (size_t) cap * row * 2, cudaHostAllocMapped | cudaHostAllocPortable));
+        CK(cudaHostGetDevicePointer((void**) &dk, hk, 0));
+        CK(cudaHostGetDevicePointer((void**) &dv, hv, 0));
+        CK(cudaStreamSynchronize(g_st));
+        CK(cudaMemcpy(dk, rk, (size_t) cap * row * 2, cudaMemcpyDefault));
+        CK(cudaMemcpy(dv, rv, (size_t) cap * row * 2, cudaMemcpyDefault));
+        uint16_t *slk = rbf((size_t) n_slots * row, 0, 1), *slv = rbf((size_t) n_slots * row, 0, 1);   // garbage until resolved
+        uint16_t *stk = dalloc<uint16_t>((size_t) cap * row), *stv = dalloc<uint16_t>((size_t) cap * row);
+        int32_t* mp = dalloc<int32_t>((size_t) cap + 5 * n_slots + 16);
+        DsaStateRef sd{};
+        sd.k = slk; sd.v = slv; sd.idx_k = sik; sd.capacity = cap;
+        sd.stream.host_k = dk; sd.stream.host_v = dv;
+        sd.stream.page_table = mp; sd.stream.slot_block = mp + cap; sd.stream.slot_stamp = mp + cap + n_slots;
+        sd.stream.slot_ref = mp + cap + 2 * n_slots; sd.stream.miss_block = mp + cap + 3 * n_slots;
+        sd.stream.miss_slot = mp + cap + 4 * n_slots; sd.stream.ctl = mp + cap + 5 * n_slots; sd.stream.n_slots = n_slots;
+        k::KvStreamMap m;
+        m.page_table = sd.stream.page_table; m.slot_block = sd.stream.slot_block; m.slot_stamp = sd.stream.slot_stamp;
+        m.slot_ref = sd.stream.slot_ref; m.ctl = sd.stream.ctl; m.miss_block = sd.stream.miss_block; m.miss_slot = sd.stream.miss_slot;
+        m.n_blocks = cap; m.n_slots = n_slots;
+        k::kv_stream_reset(m, g_st);
+        DsaStateRef rd{};
+        rd.k = rk; rd.v = rv; rd.idx_k = rik; rd.capacity = cap;
+        float* gdp_dummy = rf32(16, 0, 0);
+        auto run = [&](DsaStateRef d, int T, int pos, const int32_t* pd, float* x, StateMode mode) -> bool {
+            BlockCtx c;
+            c.stream = g_st; c.w = &W.lw; c.scratch = &sc; c.streams.d = x; c.dsa = d; c.experts = er; c.pos_d = pd;
+            (void) gdp_dummy;
+            if (!block(c, lrow, T, pos, mode, err)) { std::printf("nano::block: %s\n", err.c_str()); ++g_fail; return false; }
+            return true;
+        };
+        k::QsaShapes ks{}; ks.n_head_kv = 1; ks.page_size = 1; ks.head_dim = row;
+        k::QsaAttnPools stp{}; stp.k_pool = stk; stp.v_pool = stv;
+        k::KvHostPools hp{}; hp.k_pool = dk; hp.v_pool = dv;
+        const std::string tg = dma ? " (host rows by DMA)" : " (host rows by the kernel)";
+        // 1. a prompt chunk of 64 rows at 20,000 through the staging pool, then the slots warmed from it
+        {
+            const int T = 64, pos = 20000;
+            const size_t ns = (size_t) T * kStreamFloatsPerToken;
+            float* in = rf32(ns, 0.0f, 2.0f);
+            float *xr = dcopy(in, ns), *xs = dcopy(in, ns);
+            k::kv_stage_from_host(stp, hp, k::kKvF16, pos, ks, g_st);
+            DsaStateRef d = sd; d.stage_k = stk; d.stage_v = stv; d.stage_host_by_dma = dma != 0;
+            if (!run(rd, T, pos, nullptr, xr, StateMode::update) || !run(d, T, pos, nullptr, xs, StateMode::update)) return;
+            if (dma) k::kv_unstage_to_host(stp, hp, k::kKvF16, pos, pos + T, ks, g_st);
+            report("kv stream: prompt T=64 at 20000 streams" + tg, cmp_f32(xr, xs, ns), true);
+            const int64_t w = k::kv_stream_warm_nano(m, slk, slv, stk, stv, row, pos + T, g_st);
+            if (w != n_slots) { std::printf("warm placed %lld\n", (long long) w); ++g_fail; }
+        }
+        // 1b. prompt chunks without a staging pool (the short agent turn): the rows in resolve groups of n_slots / 2048,
+        //     through the map, the matrix-core attention; dense (from 1000) and sparse
+        for (const int pt : {1000, 25100}) for (const int T : {9, 40}) {
+            const size_t ns = (size_t) T * kStreamFloatsPerToken;
+            float* in = rf32(ns, 0.0f, 2.0f);
+            float *xr = dcopy(in, ns), *xs = dcopy(in, ns);
+            if (!run(rd, T, pt, nullptr, xr, StateMode::update) || !run(sd, T, pt, nullptr, xs, StateMode::update)) return;
+            report("kv stream: prompt by resolve groups at " + std::to_string(pt) + " T=" + std::to_string(T) + " streams" + tg,
+                   cmp_f32(xr, xs, ns), true);
+        }
+        // 2. decode rows at host positions: dense (pos + T <= 2048) and sparse, growing positions
+        int step = 0;
+        for (int pos : {100, 2041, 2046, 20064, 20072, 25000, 31000, 39000}) for (int T : {1, 3, 8}) {
+            if (pos + T > cap) continue;
+            const size_t ns = (size_t) T * kStreamFloatsPerToken;
+            float* in = rf32(ns, 0.0f, 2.0f);
+            float *xr = dcopy(in, ns), *xs = dcopy(in, ns);
+            if (!run(rd, T, pos, nullptr, xr, StateMode::update) || !run(sd, T, pos, nullptr, xs, StateMode::update)) return;
+            report("kv stream: host pos " + std::to_string(pos) + " T=" + std::to_string(T) + " streams" + tg, cmp_f32(xr, xs, ns), true);
+            ++step;
+        }
+        // 3. captured graphs with pos_d (the verify windows): one graph per side, replayed at several positions
+        for (int T : {1, 5, 8}) {
+            const size_t ns = (size_t) T * kStreamFloatsPerToken;
+            float *xr = dalloc<float>(ns), *xs = dalloc<float>(ns);
+            float* in = rf32(ns, 0.0f, 2.0f);
+            hipGraphExec_t ex[2] = {};
+            for (int side = 0; side < 2; ++side) {
+                CK(cudaStreamSynchronize(g_st));
+                cudaGraph_t graph = nullptr;
+                CK(hipStreamBeginCapture(g_st, hipStreamCaptureModeThreadLocal));
+                const bool ok = run(side ? sd : rd, T, 0, pos_dev, side ? xs : xr, StateMode::window_ro_save);
+                CK(hipStreamEndCapture(g_st, &graph));
+                if (!ok) return;
+                CK(hipGraphInstantiate(&ex[side], graph, nullptr, nullptr, 0));
+                hipGraphDestroy(graph);
+            }
+            for (int pos : {1500, 2044, 26000, 33000, 39900}) {
+                if (pos + T > cap) continue;
+                int32_t hpos[16];
+                for (int t = 0; t < 16; ++t) hpos[t] = pos + t;
+                CK(cudaMemcpyAsync(pos_dev, hpos, sizeof hpos, cudaMemcpyHostToDevice, g_st));
+                dset(xr, in, ns); dset(xs, in, ns);
+                CK(hipGraphLaunch(ex[0], g_st));
+                CK(hipGraphLaunch(ex[1], g_st));
+                report("kv stream: graph pos_d " + std::to_string(pos) + " T=" + std::to_string(T) + " streams" + tg, cmp_f32(xr, xs, ns), true);
+            }
+            hipGraphExecDestroy(ex[0]); hipGraphExecDestroy(ex[1]);
+        }
+        // 4. the state: R's cache == S's host copy; every resident slot == its cell; idx-K alike; no overflow
+        CK(cudaStreamSynchronize(g_st));
+        {
+            Cmp a = cmp_bf16(rk, dk, (size_t) cap * row), b = cmp_bf16(rv, dv, (size_t) cap * row), c = cmp_bf16(rik, sik, (size_t) cap * kIdxDim);
+            a.n += b.n + c.n; a.diff += b.diff + c.diff;
+            report("kv stream: VRAM cache == host copy + idx-K" + tg, a, true);
+            auto sb = host(m.slot_block, (size_t) n_slots);
+            auto pt = host(m.page_table, (size_t) cap);
+            auto hk2 = host(rk, (size_t) cap * row), hv2 = host(rv, (size_t) cap * row);
+            auto sk = host(slk, (size_t) n_slots * row), sv = host(slv, (size_t) n_slots * row);
+            Cmp r; size_t resident = 0;
+            for (int i = 0; i < n_slots; ++i) {
+                const int b = sb[(size_t) i];
+                if (b < 0) continue;
+                ++resident;
+                r.n += 2 * (size_t) row + 1;
+                if (pt[(size_t) b] != i) ++r.diff;
+                r.diff += (size_t) (std::memcmp(&sk[(size_t) i * row], &hk2[(size_t) b * row], (size_t) row * 2) != 0);
+                r.diff += (size_t) (std::memcmp(&sv[(size_t) i * row], &hv2[(size_t) b * row], (size_t) row * 2) != 0);
+            }
+            report("kv stream: every resident slot == its cell, table <-> slots" + tg, r, true);
+            const k::KvStreamCounters ct = k::kv_stream_counters(m);
+            std::printf("   %zu slots resident; %llu lookups, %llu misses (%.1f%% hit), %llu resolves, overflow %u\n", resident,
+                        (unsigned long long) ct.lookups, (unsigned long long) ct.misses,
+                        ct.lookups ? 100.0 * (double) (ct.lookups - ct.misses) / (double) ct.lookups : 0.0,
+                        (unsigned long long) ct.calls, ct.overflow_count);
+            if (ct.overflow || ct.calls == 0) { std::printf("FAIL  kv stream: overflow or no resolve\n"); ++g_fail; }
+        }
+        (void) step;
+        cudaFreeHost(hk); cudaFreeHost(hv);
+    }
+    scratch_destroy(sc);
+}
+
 int main(int argc, char** argv) {
     int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     // the live Qwen4 config's switch for the prompt GEMMs (Gemm::bf16 / nano_q8_linear read it once)
@@ -1213,6 +1368,11 @@ int main(int argc, char** argv) {
     CK(cudaStreamSynchronize(g_st));
     if (argc > 2 && std::strcmp(argv[2], "dsa") == 0) {
         test_dsa_prompt();
+        std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc > 2 && std::strcmp(argv[2], "kvs") == 0) {
+        test_kv_stream(W, o);
         std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
         return g_fail ? 1 : 0;
     }
@@ -1248,6 +1408,7 @@ int main(int argc, char** argv) {
     test_pos_d(W, o);
     test_dsa_prompt();
     test_dsa_window();
+    test_kv_stream(W, o);
     CK(cudaStreamSynchronize(g_st));
     std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

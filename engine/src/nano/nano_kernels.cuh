@@ -184,6 +184,11 @@ enum class NcKvType : uint8_t { BF16 = 0, Q8_0 = 1, Q4_0 = 2 };
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v, void* k_cache, void* v_cache, int pos_start, int T,
                         int head_dim, cudaStream_t stream, NcKvType kv_type = NcKvType::BF16,
                         const int32_t* pos_d = nullptr);
+/// NANO KV streaming: a streamed DSA layer's append (nano_kernels.cu, k_kv_cache_append_stream): host copy (unless null),
+/// staging pool (if given), and the VRAM slot of each resident cell.  bf16 rows of head_dim values.
+void nano_kv_append_stream(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* stage_k,
+                           void* stage_v, void* slot_k, void* slot_v, const int32_t* page_table, int pos_start, int T,
+                           int head_dim, cudaStream_t stream, const int32_t* pos_d = nullptr);
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache, int pos_start, int T, int idx_dim,
                            cudaStream_t stream, const int32_t* pos_d = nullptr);
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache,
@@ -204,7 +209,7 @@ void nc_mqa_attention(const __nv_bfloat16* q, const void* k_cache, const void* v
                       __nv_bfloat16* out, float* split_out_scratch, float* split_ml_scratch, int pos_start, int T,
                       int n_heads, int head_dim, cudaStream_t stream, uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16, bool use_tc = false,
-                      const int32_t* pos_d = nullptr);
+                      const int32_t* pos_d = nullptr, const int32_t* page_table = nullptr);
 
 // ---- The DSA mixer's prompt kernels on gfx12 matrix cores (nano_dsa.cu).  STRATA_NANO_DSA_WMMA=0: off
 bool nano_dsa_wmma_on();
@@ -220,7 +225,7 @@ bool nano_dsa_window(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, con
                      const int32_t* pos_d, int T, int capacity, int topk, cudaStream_t st, int parts = 3);
 /// attention, 16 heads x 256, bf16 K/V, over `sparse` (the ordered top-k), or null: every key, pos_start + T <= topk
 void nano_mqa_wmma(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* sparse, int topk,
-                   __nv_bfloat16* out, int pos_start, int T, cudaStream_t st);
+                   __nv_bfloat16* out, int pos_start, int T, cudaStream_t st, const int32_t* page_table = nullptr);
 /// test only (STRATA_NANO_DSA_CHECK): 4 floats a row, see nano_dsa.cu
 void nano_dsa_topk_diff(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, const float* scores, int stride,
                         const int32_t* a, const int32_t* b, int pos_start, int T, int topk, float* res, cudaStream_t st);
