@@ -171,5 +171,51 @@ class Output(unittest.TestCase):
         self.assertEqual(ND.force_text("<tool_call>\n"), "[TOOL_CALLS]")
 
 
+
+class OwnTokens(unittest.TestCase):
+    """A reply that comes back in a client's JSON spelling is written with the tokens the model generated."""
+    WROTE = '[THINK]I read it. Česky?[/THINK]Čtu.[TOOL_CALLS]read[ARGS]{"path": "a b.txt", "n": 2.0, "x": {"b": [1, 2], "a": "č"}}'
+    ASK = {"messages": [{"role": "user", "content": "Read it (own tokens test)."}], "reasoning_effort": "high"}
+
+    def reply(self, tk):
+        import re as _re
+        ids = []
+        for part in _re.split(r"(\[/?THINK\]|\[TOOL_CALLS\]|\[ARGS\])", self.WROTE):
+            ids += [ND.MARKER_IDS[part]] if part in ND.MARKER_IDS else tk.encode_plain(part)
+        return ids
+
+    def history(self, args, reasoning="I read it. Česky?", content="Čtu."):
+        return {**self.ASK, "messages": self.ASK["messages"] + [
+            {"role": "assistant", "content": content, "reasoning_content": reasoning,
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"}]}
+
+    def test_same_turn_other_spelling(self):
+        tk = tokenizer()
+        from serve.server import Detokenizer
+        js = '{"path":"a b.txt","n":2,"x":{"b":[1,2],"a":"č"}}'
+        ids, prompt = self.reply(tk), ND.encode_request(tk, self.ASK)
+        plain = ND.encode_request(tk, self.history(js))
+        self.assertNotEqual(plain[:len(prompt) + len(ids)], prompt + ids)      # what cost a second read before
+        p, d = ND.NanoOutputParser(), Detokenizer(tk)
+        for t in ids:
+            p.feed_id(t, d.push(t))
+        p.finish("stop")
+        self.assertEqual(ND.encode_request(tk, self.history(js))[:len(prompt) + len(ids) + 1], prompt + ids + [ND.ID_EOS])
+        for other in (self.history(js.replace("a b", "a c")), self.history(js, reasoning=""), self.history(js, content="Jinak.")):
+            got = ND.encode_request(tk, other)
+            self.assertNotEqual(got[:len(prompt) + len(ids)], prompt + ids)    # a changed turn is the client's
+
+    def test_server_text_is_not_kept(self):
+        tk = tokenizer()
+        p = ND.NanoOutputParser()
+        p.feed_id(ND.ID_THINK, "")
+        p.feed("only the server wrote this[/THINK]")
+        for t in tk.encode_plain("ok then"):
+            p.feed_id(t, tk.token_bytes(t).decode())
+        p.finish("stop")
+        self.assertIsNone(ND.written_ids({"reasoning_content": "only the server wrote this", "content": "ok then", "tool_calls": []}))
+
+
 if __name__ == "__main__":
     unittest.main()

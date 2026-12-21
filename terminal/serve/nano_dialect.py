@@ -10,8 +10,8 @@ The ground truth is the unmodified upstream NemoChonk engine (src-nemochonk-base
   call, other control tokens are dropped, </s> ends the turn).
 
 The prompt is built as token ids, not as text: every piece between two control tokens is encoded on its own with no
-special-token matching (a "[INST]" a user writes is text), exactly as upstream.  This file has no other state than the
-tokenizer it is handed (tools/strata_tokenizer.py, pre "tekken-num3").
+special-token matching (a "[INST]" a user writes is text), exactly as upstream.  State kept here: the tokenizer it is handed
+(tools/strata_tokenizer.py, pre "tekken-num3") and the exact tokens of the latest replies (remember_turn / written_ids).
 """
 from __future__ import annotations
 
@@ -19,6 +19,9 @@ import json
 import math
 import re
 import struct
+import threading
+from array import array
+from collections import OrderedDict
 
 from serve.frontend import Event, OutputParser, ToolCall
 
@@ -268,6 +271,66 @@ def normalize(messages: list[dict]) -> list[dict]:
     return norm
 
 
+# ------------------------------------------------------------------ a reply's own tokens, for the turns after it
+# A client keeps a call's arguments parsed and writes them back in its own JSON spelling (Pi: {"path":"a"} where the model wrote
+# {"path": "a"}), so the history would differ from what the engine holds and every step of a tool loop would read the model's last
+# reply again.  A turn that comes back with the same thinking, text and calls (arguments compared as JSON) is therefore written with
+# the tokens the model generated.  Anything that differs, or was not generated here, is encoded from the request as upstream does.
+_TURNS: OrderedDict[tuple, array] = OrderedDict()
+_TURNS_LOCK = threading.Lock()
+_TURNS_MAX_IDS = 4_000_000          # 16 MB
+_turns_ids = 0
+
+
+def _plain_json(v):
+    """The value with 1.0 as 1 (a JavaScript client has one number type)."""
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    if isinstance(v, list):
+        return [_plain_json(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _plain_json(x) for k, x in v.items()}
+    return v
+
+
+def _turn_key(reasoning: str, content: str, calls) -> tuple:
+    out = []
+    for name, args in calls:
+        try:
+            args = json.dumps(_plain_json(json.loads(args)), sort_keys=True)
+        except (ValueError, OverflowError, RecursionError):
+            pass
+        out.append((name, args))
+    return reasoning.strip(), content.strip(), tuple(out)
+
+
+def remember_turn(reasoning: str, content: str, calls, ids) -> None:
+    """The tokens of a reply (without its </s>) under what a client can send back of it."""
+    global _turns_ids
+    if not ids:
+        return
+    key = _turn_key(reasoning, content, calls)
+    with _TURNS_LOCK:
+        old = _TURNS.pop(key, None)
+        _TURNS[key] = array("i", ids)
+        _turns_ids += len(ids) - (len(old) if old is not None else 0)
+        while _turns_ids > _TURNS_MAX_IDS and len(_TURNS) > 1:
+            _turns_ids -= len(_TURNS.popitem(last=False)[1])
+
+
+def written_ids(m: dict) -> list[int] | None:
+    """The tokens the model wrote for this assistant turn of a request, or None."""
+    if m.get("pictures"):
+        return None
+    key = _turn_key(m["reasoning_content"], m["content"], [(c["name"], c["arguments"]) for c in m["tool_calls"]])
+    with _TURNS_LOCK:
+        got = _TURNS.get(key)
+        if got is None:
+            return None
+        _TURNS.move_to_end(key)
+        return got.tolist()
+
+
 def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: str = "") -> list[int]:
     """nc_tekken.hpp encode_chat_v15_messages: the prompt ids for upstream's ChatMessage list.
 
@@ -297,6 +360,10 @@ def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: 
     for m in norm:
         pics = [ID_IMG] * m.get("pictures", 0)
         if m["role"] == "assistant":
+            wrote = written_ids(m)
+            if wrote is not None:
+                ids += [*wrote, ID_EOS]
+                continue
             ids += pics
             if m["reasoning_content"]:
                 ids += [ID_THINK, *enc(m["reasoning_content"]), ID_THINK_END]
@@ -391,6 +458,9 @@ class NanoOutputParser(OutputParser):
         self.call_args = ""
         self.call: ToolCall | None = None       # the call being written, once its name is out
         self.calls_out = 0
+        self.ids: list[int] | None = []         # the reply's tokens; None once the server wrote text of its own into it
+        self.said = {"reasoning": [], "content": []}
+        self.said_calls: list[tuple[str, str]] = []
         # what closes the thinking when the server's budget for it is spent (Service.run's wrap-up), and when room is short
         self.wrap_up = "\n\nI have thought about this long enough; time to give my answer.\n" + THINK_END
         self.wrap_up_short = THINK_END
@@ -427,6 +497,7 @@ class NanoOutputParser(OutputParser):
             parsed = None
         call.arguments = parsed if isinstance(parsed, dict) else {}
         self.calls_out += 1
+        self.said_calls.append((name, args))
         out.append(Event("tool_call", call=call))
         return out
 
@@ -434,6 +505,7 @@ class NanoOutputParser(OutputParser):
         if not text:
             return []
         if self.in_think:
+            self.said["reasoning"].append(text)
             return [Event("reasoning", text)]
         if self.in_call:
             if self.in_args:
@@ -441,11 +513,17 @@ class NanoOutputParser(OutputParser):
                 return [Event("tool_args", text, call=self.call)] if self.call is not None else []
             self.call_name += text
             return []
+        self.said["content"].append(text)
         return [Event("content", text)]
 
     # -------------------------------------------------------------- tokens
     def feed_id(self, tid: int, piece: str) -> list[Event]:
         """One generated token: its id and its decoded text (the server's Detokenizer)."""
+        if self.ids is not None and tid not in EOS_IDS:
+            self.ids.append(tid)
+        return self._feed_id(tid, piece)
+
+    def _feed_id(self, tid: int, piece: str) -> list[Event]:
         if tid == ID_THINK:
             self.in_think = True
             self.state = "reasoning"
@@ -469,9 +547,11 @@ class NanoOutputParser(OutputParser):
         """Text the server writes itself (a thinking budget's wrap-up, a forced call's opening): the four markers in it are read
         as their control tokens, the rest as text."""
         out: list[Event] = []
+        if delta:
+            self.ids = None
         for part in _MARKER_SPLIT.split(delta or ""):
             if part in MARKER_IDS:
-                out += self.feed_id(MARKER_IDS[part], part)
+                out += self._feed_id(MARKER_IDS[part], part)
             elif part:
                 out += self._text(part)
         return out
@@ -483,4 +563,8 @@ class NanoOutputParser(OutputParser):
 
     def finish(self, reason: str | None = None) -> list[Event]:
         """The end of the turn: a call still open is complete (upstream flushes it)."""
-        return self._flush_call()
+        out = self._flush_call()
+        if self.ids:
+            remember_turn("".join(self.said["reasoning"]), "".join(self.said["content"]), self.said_calls, self.ids)
+            self.ids = None
+        return out
