@@ -532,6 +532,8 @@ struct ExpertDispatch {
     int64_t n_expert = strata::kernels::cpu::NE;
 
     /// Counters, for the driver to report rather than for control flow.
+    /// `layers` is also the expert-table row the next call computes.  NemoChonk-Nano: the dispatch steps it over the
+    /// rows without experts (next_expert_row), so a pass reset to 0 starts at row 3 and visits the 28 MoE rows only.
     int64_t layers = 0;
     int64_t experts = 0;
     int64_t missing = 0;
@@ -570,6 +572,8 @@ struct ExpertDispatch {
     const uint64_t* cache_slot_off = nullptr;   ///< plan v0.3 P6: per-slot offsets when the slots differ in size
     void* hit_scratch = nullptr;           ///< `moe_hit_grouped_scratch_bytes(K, ...)`
     float* parts_out = nullptr;            ///< the graph's `parts` buffer, on the device
+    /// NemoChonk-Nano: every expert io width below (hit_out, parts, x_q8_0_hit, the pool's x and out rows) is the
+    /// 768-wide latent (kExpertIo), not n_embd.
     /// Where the GPU's hits land, `K x n_embd`, DEVICE and separate from `parts_out` on purpose: see
     /// `HitPhase`.  Zeroed by the hit path each layer before the kernel writes it.
     float* hit_out = nullptr;
@@ -1446,6 +1450,7 @@ private:
     void* map_ = nullptr;            ///< STRATA_ARENA_MMAP: the arena file, mapped read-only (not the PinnedArena)
     uint64_t map_bytes_ = 0;
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
+    std::vector<uint64_t> slice_off_;         ///< arena offset of each registered slice (dev_slice_[i] aliases it)
     uint64_t slice_bytes_ = 0;
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;

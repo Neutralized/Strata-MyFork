@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/expert_cache.hpp"   // expert_row
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 
@@ -159,6 +160,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     std::vector<uint8_t> picked(claimed.size(), 0);
     for (const auto& pair : ranked) {
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
+        if (!strata::core::expert_row(pair.first)) continue;   // NemoChonk-Nano: a dense / no-FFN block has no experts
         const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
         if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
             const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;

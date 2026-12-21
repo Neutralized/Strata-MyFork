@@ -121,6 +121,11 @@ struct PinnedArena {
 /// destructors must not run after it.  Returns the ranges unregistered; 0 elsewhere.
 int unregister_arena_ranges();
 
+/// A range whose GPU alias collided: still registered (it counts as pinned memory) so the driver does not offer the same alias
+/// again; given back with drop_held_pins once the next range is kept (#7724).
+struct HeldPin { void* p; uint64_t n; std::vector<void*> claims; };
+void drop_held_pins(std::vector<HeldPin>& held);
+
 /// STRATA_SPLIT_PIN_LAST_GIB: registers [p, p + n) of a pageable host block (Portable | Mapped, as the arena's ranges), with
 /// `read_dev` current, and on Windows HIP reserves the range's GPU alias on every visible device (#3431, deduplicated); a range
 /// whose alias covers memory in use is unregistered again and refused.  On success `alias` is the range's address for kernels
@@ -128,7 +133,7 @@ int unregister_arena_ranges();
 /// when the only reason was #3431's check (a GPU alias over memory in use), so the caller may go on with another range.  Undo
 /// with unregister_alias_claimed.
 bool register_alias_claimed(void* p, uint64_t n, int read_dev, const uint8_t*& alias, std::vector<void*>& claims,
-                            std::string& why, bool* alias_refused = nullptr);
+                            std::string& why, bool* alias_refused = nullptr, std::vector<HeldPin>* held = nullptr);
 /// Unregisters a range register_alias_claimed took (`claims` are freed only by release_alias_claimed, after every range).
 void unregister_alias_claimed(void* p);
 void release_alias_claimed(std::vector<void*>& claims);

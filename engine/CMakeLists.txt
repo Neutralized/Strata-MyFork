@@ -11,6 +11,10 @@
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.75.0 LANGUAGES CXX)
+# Branch nano-on-qwen4: the engine for NemoChonk-Nano only (strata-nano).  ON selects the nano geometry
+# (include/strata/core/geometries/nano.hpp), defines STRATA_NANO=1 everywhere, adds src/nano/ to the engine and names
+# the executable strata-nano.  Qwen and the other families do not run in this build.
+option(STRATA_ARCH_NANO "Build strata-nano: the main engine for NemoChonk-Nano-95B-A7B (nemochonk) only" OFF)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.

@@ -1,4 +1,12 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/nano/entry.hpp"
+#include "strata/nano/scratch.hpp"
+#include "strata/nano/expert_runner_gpu.hpp"
+#include "strata/nano/layer_table.hpp"
+#include "strata/nano/program_hooks.hpp"
+#include "strata/nano/shape.hpp"
+#include "strata/nano/state.hpp"
+#include "strata/nano/weights.hpp"
 #include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -313,8 +321,71 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
     std::printf("\n");
 }
 
+// ---- NemoChonk-Nano (WP7): the model the engine start loads, published to the Nano sites (strata/nano/program_hooks.hpp)
+namespace strata::nano {
+namespace {
+ModelWeights g_weights;
+bool g_weights_loaded = false;
+NanoShape g_shape;
+NanoLayerTable g_table;
+int g_split_layer = kLayers;
+}  // namespace
+const ModelWeights* program_weights() { return g_weights_loaded ? &g_weights : nullptr; }
+const NanoShape& program_shape() { return g_shape; }
+const NanoLayerTable& program_layer_table() { return g_table; }
+int program_split_layer() { return g_split_layer; }
+}  // namespace strata::nano
+
 namespace {
 namespace nib = strata::core::nibble;
+/// NemoChonk-Nano (WP4): the GPU tier of whole rows (GpuExpertTable: each row's ffn_up_exps / ffn_down_exps as one
+/// device tensor).  The expert cache keeps experts per slot ([up | down] blobs, reached through the pool's GPU plan,
+/// Verifier::plan_sink), not whole GGUF tensors, so no row is resident in this form yet: every row null.  A row-resident
+/// tier (a card that holds a whole row) fills this per device later (WP10).
+const strata::nano::GpuExpertTable* nano_resident_table() {
+    static const strata::nano::GpuExpertTable none{};
+    return &none;
+}
+/// STRATA_NANO_DBG_SYNC=1 (diagnostic): at each start-up checkpoint, wait for every device's queued work and say so, so an
+/// asynchronous fault shows after the last checkpoint that passed.
+void nano_dbg_sync(const char* tag) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_NANO_DBG_SYNC"); return v != nullptr && v[0] == '1'; }();
+    if (!on) return;
+    int cur = 0, n = 0;
+    (void) cudaGetDevice(&cur);
+    (void) cudaGetDeviceCount(&n);
+    for (int d = 0; d < n; ++d) {
+        (void) cudaSetDevice(d);
+        const cudaError_t e = cudaDeviceSynchronize();
+        std::fprintf(stderr, "strata-nano dbg: %s: CUDA%d sync %s\n", tag, d, cudaGetErrorString(e));
+        std::fflush(stderr);
+    }
+    (void) cudaSetDevice(cur);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+}
+/// NemoChonk-Nano: reads an expert profile of `n_rows` rows (40: the trunk), or of 41 (WP2's --write-profile with an MTP
+/// GGUF beside the trunk), whose MTP row 40 is dropped: the MTP experts stay resident on the MTP card (WP6), not in the cache.
+bool nano_read_profile(const std::string& path, int64_t n_rows, int64_t n_expert, std::vector<std::pair<int32_t, int32_t>>& ranked,
+                       int64_t& slots, std::string& err) {
+    if (strata::core::read_expert_profile(path, n_rows, n_expert, ranked, slots, err)) return true;
+    std::string err41;
+    if (n_rows != strata::nano::kLayers ||
+        !strata::core::read_expert_profile(path, strata::nano::kLayers + 1, n_expert, ranked, slots, err41))
+        return false;
+    err.clear();
+    ranked.erase(std::remove_if(ranked.begin(), ranked.end(), [n_rows](const std::pair<int32_t, int32_t>& pr) { return pr.first >= n_rows; }),
+                 ranked.end());
+    std::fprintf(stderr, "strata-nano: profile %s has the MTP row 40 too: rows 0-39 used (the MTP experts stay on the MTP card)\n",
+                 path.c_str());
+    return true;
+}
+/// NemoChonk-Nano (WP3c): the expert table's blob bytes per row for plan_expert_slots, 0 on the rows without experts.
+std::vector<uint64_t> nano_row_blob(int64_t n_rows) {
+    std::vector<uint64_t> b((size_t) n_rows, 0);
+    for (int64_t l = 0; l < n_rows; ++l)
+        if (strata::core::expert_row(l)) b[(size_t) l] = nib::slot_bytes(l);
+    return b;
+}
 // llama.cpp's MMQ prompt kernels are in this build (STRATA_PREFILL_MMQ, defined on strata_prefill only): the start-up lines that name them ask
 #if defined(STRATA_PREFILL_MMQ)
 [[maybe_unused]] constexpr bool kMmqBuilt = true;
@@ -768,7 +839,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 }
 
 struct Options {
-    std::string pack = "pack/full";
+    std::string pack;   ///< NemoChonk-Nano: no pack directory (the experts and weights come from the GGUF)
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;
@@ -1078,9 +1149,9 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
-    /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
+    /// Stop when the model emits an end-of-turn token (NemoChonk-Nano / Tekken: </s> 2, or --eos-ids).
     bool stop_eos = false;
-    std::vector<int64_t> eos_ids = {248044, 248046};
+    std::vector<int64_t> eos_ids = {2};
     bool spec_split = false;   ///< opt-in split verify window (the overlap study: ~7% slower; not bit-exact against no-split, the batch shape of its windows differs)
     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
     /// from each GPU's free VRAM); empty = one GPU
@@ -1150,7 +1221,7 @@ struct Options {
     int64_t prompt_cache_root = 2048;
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
-    int64_t turn_token = 248045;
+    int64_t turn_token = 3;   ///< NemoChonk-Nano / Tekken: [INST]
     /// --serve (#458, opt-in): the role token of a short turn the server puts right before the new assistant turn
     /// (the "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
@@ -1243,7 +1314,7 @@ void usage() {
     std::fprintf(stderr,
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
-                 "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --pack DIR           the pack directory (NemoChonk-Nano: none, leave it out)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -1369,7 +1440,7 @@ void usage() {
                  "  --prompt-cache-spread  --serve: keep the checkpoints spread back from the conversation's end (dense\n"
                  "                       near it, thinner further back) instead of the most recently used: a client that\n"
                  "                       rewrites its history N tokens back reads about N again, not the whole conversation\n"
-                 "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
+                 "  --turn-token ID      --serve: the token that opens a chat turn (default 3, [INST])\n"
                  "  --tail-role-token ID --serve: a turn of this role right before the last turn is left out of\n"
                  "                       the conversation checkpoint (a trailing effort turn; default -1 = off)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
@@ -1689,6 +1760,10 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
                            int64_t layer, strata::kernels::cpu::NativeArithmetic arithmetic) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
+    // Nano: the MXFP4 Default multi-token row (UP's grouping) rounds differently from the one-token dot, so a row's
+    // value would depend on the window it rides in (greedy spec != no-spec).  Every verify window takes the
+    // window-invariant arithmetic (Qwen4's formats are bit-exact across group sizes under Default; MXFP4 is not).
+    arithmetic = strata::kernels::cpu::NativeArithmetic::WindowInvariant;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
@@ -2277,8 +2352,19 @@ void mem_mark(const char* where) {
     static const char* const env = std::getenv("STRATA_TRACE");
     if (env == nullptr) return;
     size_t free_b = 0, total_b = 0;
+    int cur = 0, nd = 0;
+    cudaGetDevice(&cur);
+    cudaGetDeviceCount(&nd);
+    std::string per;
+    for (int d = 0; d < nd && d < 4; ++d) {   // every card: the plan's per-card breakdown (Nano WP11)
+        size_t f = 0, t = 0;
+        cudaSetDevice(d);
+        cudaMemGetInfo(&f, &t);
+        per += " CUDA" + std::to_string(d) + " " + std::to_string((long long) (f >> 20));
+    }
+    cudaSetDevice(cur);
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "strata trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    std::fprintf(stderr, "strata trace: %lld MiB free after %s (MiB free:%s)\n", (long long) (free_b >> 20), where, per.c_str());
     // STRATA_TRACE=2: also wait for the device here and name the first step after which it reports an error.  A
     // "sticky" failure (#2013: unspecified launch failure surfacing in a later, unrelated call) is then pinned to
     // the step that ran the faulting work.  Only a diagnostic: it adds a synchronisation per mark.
@@ -3973,6 +4059,17 @@ int main(int argc, char** argv) {
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
         }
+        // the Nano build runs NemoChonk-Nano only.  The model tools (--meta-only, --dump-weights, --write-profile) are
+        // src/nano/nano_main.cpp; everything else is this engine's start below, which loads the Nano model (WP7).
+        if (family != strata::ModelFamily::Nano) {
+            std::fprintf(stderr, "strata-nano: %s: %s\n", argv[i + 1], strata::model_family_not_supported(family).c_str());
+            return 2;
+        }
+        for (int j = 1; j < argc; ++j)
+            if (std::strcmp(argv[j], "--meta-only") == 0 || std::strcmp(argv[j], "--dump-weights") == 0 ||
+                std::strcmp(argv[j], "--write-profile") == 0)
+                return strata::nano::run(argc, argv);
+        break;
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
 #endif
@@ -4990,6 +5087,15 @@ int main(int argc, char** argv) {
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
     bool split_auto = false, split_same = false;
+    // NemoChonk-Nano (WP7): the split is at block 14 (WP2's loader: blocks 0-13 + token_embd on the first card, the RX
+    // 9060 XT; 14-39 + head + MTP on the second, the RX 9070 XT).  A serve with two visible cards splits there unless
+    // --layer-split says otherwise; `auto` means 14 too (the Qwen split search sizes Qwen sessions).
+    if (o.serve && (o.layer_split.empty() || o.layer_split == "auto")) {
+        int n_dev_nano = 1;
+        if (cudaGetDeviceCount(&n_dev_nano) != cudaSuccess) { (void) cudaGetLastError(); n_dev_nano = 1; }
+        if (n_dev_nano >= 2) o.layer_split = std::to_string(strata::nano::kSplitLayer);
+        else o.layer_split.clear();
+    }
     if (!o.layer_split.empty()) {
         int n_dev = 1;
         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) n_dev = 1;
@@ -5099,6 +5205,20 @@ int main(int argc, char** argv) {
             if (d != primary_device) remote_dev[k++] = d;
         for (; k < 3; ++k) remote_dev[k] = -1;
     }
+    // no --expert-profile: the neutral order (UP's: every MoE layer's experts round-robin), written once to the temp
+    // directory (WP2 write_neutral_profile, 40 rows) and used as the profile
+    if (o.expert_profile.empty()) {
+        std::error_code tec;
+        const std::filesystem::path tmp = std::filesystem::temp_directory_path(tec);
+        const std::string prof = ((tec ? std::filesystem::path(".") : tmp) / "strata-nano-neutral40.prof").string();
+        std::string perr;
+        if (!strata::nano::write_neutral_profile(prof, /*mtp=*/false, perr)) {
+            std::fprintf(stderr, "strata-nano: the neutral expert profile: %s\n", perr.c_str());
+            return 2;
+        }
+        o.expert_profile = prof;
+        std::fprintf(stderr, "strata-nano: no --expert-profile: the neutral order (%s)\n", prof.c_str());
+    }
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
             std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile\n");
@@ -5201,7 +5321,7 @@ int main(int argc, char** argv) {
         o.prefill_chunk = o.prefill_own_keep_chunk ? o.prefill_chunk : 2048;
     }
     if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
-        o.tokens = {248045};
+        o.tokens = {1};   // NemoChonk-Nano / Tekken: <s> (BOS); a request brings its own ids, BOS included
         o.max_new = 1;
         have_tokens = true;
         o.stop_eos = true;
@@ -5216,6 +5336,13 @@ int main(int argc, char** argv) {
     if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
+        return 2;
+    }
+    // NemoChonk-Nano (WP7): the DSA K/V and indexer keys are bf16, as UP (state.hpp kDsaState); the Qwen QSA K/V modes
+    // (int8, fp8, q4_0, k8v4) do not exist here.  --kv bf16 (or fp16, the Qwen spelling of "16-bit") is the only choice.
+    if (o.kv == "bf16") o.kv = "fp16";
+    if (o.kv != "fp16") {
+        std::fprintf(stderr, "strata-nano: --kv %s: NemoChonk-Nano keeps its DSA K/V in bf16 (--kv bf16)\n", o.kv.c_str());
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
@@ -5335,7 +5462,76 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
-    if (!o.native_preset.empty()) {
+    // NemoChonk-Nano (WP7): the model's shape and layer table from the metadata shard, checked against the compiled Nano
+    // constants (nano/shape.hpp), and the Qwen-only features switched off: PLE (and its n-gram hash), the loop adapter,
+    // the DFlash2 drafter (a Qwen block drafter).  The dense weights load below (nano::load_weights), the experts from
+    // the GGUF in place (expert_layout_load_nano); there is no pack directory.
+    if (o.native_preset.empty()) {
+        std::fprintf(stderr, "strata-nano: give the model with --native <NemoChonk-Nano GGUF shard>\n");
+        return 2;
+    }
+    {
+        try {
+            o.native_shards = strata::gguf_split_paths(o.native_preset);   // every shard; a missing one is an error here
+            const strata::GgufFile meta(o.native_shards.front());
+            std::string nerr;
+            if (!strata::nano::read_nano_shape(meta, strata::nano::g_shape, nerr) ||
+                !strata::nano::read_layer_table(meta, strata::nano::g_table, nerr)) {
+                std::fprintf(stderr, "strata-nano: --native %s: %s\n", o.native_preset.c_str(), nerr.c_str());
+                return 2;
+            }
+            if (!strata::nano::g_shape.is_trunk()) {
+                std::fprintf(stderr, "strata-nano: --native %s is the MTP head; give the trunk with --native and the head with --mtp\n",
+                             o.native_preset.c_str());
+                return 2;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-nano: --native %s: %s\n", o.native_preset.c_str(), e.what());
+            return 2;
+        }
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
+        if (!o.loop_adapter.empty()) {
+            std::fprintf(stderr, "strata-nano: --loop-adapter is a Qwen3.8-Flash-Next adapter; NemoChonk-Nano has none\n");
+            return 2;
+        }
+#endif
+        if (o.draft == "dflash2") {
+            if (!o.draft_auto) {
+                std::fprintf(stderr, "strata-nano: --draft dflash2 is a Qwen block drafter; NemoChonk-Nano drafts with its MTP head (--mtp)\n");
+                return 2;
+            }
+            o.draft.clear();   // --draft auto: the MTP head, when given
+            o.draft_auto = false;
+        }
+        o.no_ple = true;
+        o.ple_gguf.clear();
+        // the experts live in the GGUF (a native pack): the trunk runs in verify windows (WP4) and prompt chunks (WP5),
+        // as the Qwen4 native start requires; defaults when the gateway gives none (UP runs use --chunk 1024)
+        if (o.spec < 2) o.spec = 2;
+        if (o.prefill_chunk <= 0 && !o.prefill_auto) o.prefill_chunk = 1024;
+        // WP10: pipeline windows, graphs, the PCIe share and the expert tiers run as for Qwen4.  Not ported yet: batch
+        // slots (Verifier::init_slots has no Nano window) - said, never silent.
+        if (o.batch > 1) {
+            std::fprintf(stderr, "strata-nano: --batch %d: batch windows are not ported to NemoChonk-Nano yet: one sequence\n", o.batch);
+            o.batch = 0;
+        }
+        // --pipeline-windows on Nano: on as for Qwen4 (capture_all / pl_launch / service / pl_commit_async).
+        // STRATA_NANO_PIPELINE=0 turns it off (debugging).
+        if (o.pipeline_windows != 0) {
+            const char* pe = std::getenv("STRATA_NANO_PIPELINE");
+            if (pe != nullptr && pe[0] == '0') {
+                std::fprintf(stderr, "strata-nano: --pipeline-windows %d is off (STRATA_NANO_PIPELINE=0)\n", o.pipeline_windows);
+                o.pipeline_windows = 0;
+            }
+        }
+        // the layer split's spill / trim walks size Qwen dense sets and Qwen sessions: Nano's placement is WP2's loader
+#if defined(_WIN32)
+        _putenv_s("STRATA_SPILL_OFF", "1");
+#else
+        setenv("STRATA_SPILL_OFF", "1", 1);
+#endif
+    }
+    if (false) {   // the Qwen start's model-file setup (PLE shard, NVFP4 input scales, native dense shards): not on Nano
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
@@ -5629,8 +5825,14 @@ int main(int argc, char** argv) {
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        (void) g0;
+        // NemoChonk-Nano (WP7): the routed experts are read from the GGUF in place (MXFP4, gate-less, 768 -> 4096 -> 768):
+        // 40 trunk rows (the 28 MoE blocks hold experts, the 4 dense and 8 no-FFN blocks are empty rows) and, with --mtp,
+        // the MTP block's row 40 (expert_cache.hpp expert_row).
+        // The MTP row is NOT in this table: the drafter keeps its 512 experts resident in VRAM (mtp.cpp load), and the
+        // expert cache / arena / profile cover the 40 trunk rows only (n_xrows capped at 40).
+        if (!strata::kernels::cpu::expert_layout_load_nano(o.native_preset, std::string(), err)) {
+            std::fprintf(stderr, "strata-nano: %s\n", err.c_str());
             return 1;
         }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
@@ -5638,6 +5840,7 @@ int main(int argc, char** argv) {
         // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
+            if (!strata::core::expert_row(l)) continue;   // a block without routed experts
             const auto& f = lay.fmt[(size_t) l];
             if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
                 std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
@@ -5687,6 +5890,17 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    // NemoChonk-Nano (WP7): the expert table's rows (40 trunk blocks, + the MTP block's row 40 with --mtp) and its (row,
+    // expert) pairs that hold experts.  Every expert-table loop below (slot plans, cache opens, profiles, the adaptive
+    // tier) runs over these rows and skips the empty ones (strata::core::expert_row); g.n_layers stays the trunk's 40.
+    // (WP6 keeps the MTP block's experts, row 40, resident on the MTP card: no cache slots, so the cache's rows are 0-39)
+    const int64_t n_xrows = std::min<int64_t>(strata::kernels::cpu::expert_layout().n_layers, strata::nano::kLayers);
+    const int64_t n_xpairs = (int64_t) strata::core::expert_rows(n_xrows).size() * (int64_t) strata::nano::kExperts;
+    if (!native_pack || n_xrows < strata::nano::kLayers) {
+        std::fprintf(stderr, "strata-nano: the expert table has %lld rows, NemoChonk-Nano needs %d (+1 with --mtp)\n",
+                     (long long) n_xrows, strata::nano::kLayers);
+        return 1;
+    }
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -5715,7 +5929,10 @@ int main(int argc, char** argv) {
     // one, the switch is ignored for this start with a warning (before anything is allocated); else the per-layer table
     // is set before the first slot estimate and the adaptive tier is off (it swaps GGUF blobs in and out of slots).
     // The residency, the loans and the prompt chunk are checked where they are known (those refuse the start).
-    const bool nib_asked = nib::config().on || nib::config().error.rfind("STRATA_EXPERT_NIBBLE=", 0) == 0;
+    // NemoChonk-Nano: MXFP4 experts have no 4-bit slot conversion, so the table stays unset and nib::slot_bytes(l) is
+    // expert_layout().blob_bytes(l) = expert_layout().bytes[l] (0 on the empty rows)
+    if (nib::config().on) std::fprintf(stderr, "strata-nano: STRATA_EXPERT_NIBBLE is ignored (MXFP4 experts stay GGUF blocks)\n");
+    const bool nib_asked = false;
     const int64_t nib_chunk_asked = o.prefill_chunk;   // an explicit --prefill N must stay N (the chunking is in the bits)
     if (nib_asked) {
         std::string why = nibble_refusal(o);
@@ -5893,10 +6110,13 @@ int main(int argc, char** argv) {
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
         double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
-        if (!o.native_preset.empty()) {
-            // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
-            // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
-            // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
+        // NemoChonk-Nano (WP7): the geometry IS the compiled one (geometries/nano.hpp); the model file was checked
+        // against every Nano dimension above (nano::read_nano_shape: hidden, layers, vocab, experts, top-k, latent,
+        // eps, ...).  The Qwen file checks (geometry_from_gguf's hc / GDN / QSA / rope keys, the PLE hash constants)
+        // do not apply: NemoChonk-Nano has no rope (NoPE), no PLE and no Qwen keys.
+        g = strata::core::kCompiledGeometry;
+        K = strata::nano::kTopK;
+        if (false) {   // the Qwen model-file geometry: not on Nano
             try {
                 strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
                 std::string gerr;
@@ -6022,8 +6242,46 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+    // ---- NemoChonk-Nano (WP7): THE MODEL LOAD.  Every dense weight (embedding Q8_0, the 40 blocks' mixers / norms /
+    // wide connections / routers / dense + shared FFNs, the head, the MTP block) goes to its card in one call: blocks
+    // [0, split) on the primary card, [split, 40) + head + MTP on the split's second card (WP2 loader, nano_weights.cu).
+    // The Qwen loaders below (NativeEmbed, the pack's WeightTable, NativeDense, NativeHead, PLE) load nothing on Nano;
+    // the Nano sites (WP4 verify / session, WP5 prefill, WP6 mtp) read nano::program_weights() (program_hooks.hpp).
+    {
+        strata::nano::LoadOptions nopt;
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void) cudaGetLastError(); cur_dev = 0; }
+        nopt.devices[0] = cur_dev;
+        nopt.devices[1] = split_devs.empty() ? cur_dev : split_devs.front();
+        nopt.split_layer = split_at.empty() ? strata::nano::kLayers : (int) split_at.front();
+        nopt.mtp_path = o.mtp;
+        const auto nano_t0 = std::chrono::steady_clock::now();
+        if (!strata::nano::load_weights(o.native_preset, nopt, strata::nano::g_weights, err)) {
+            std::fprintf(stderr, "strata-nano: load: %s%s\n", err.c_str(), vram_free_note().c_str());
+            strata::nano::free_weights(strata::nano::g_weights);
+            return 1;
+        }
+        strata::nano::g_weights_loaded = true;
+        // load_weights leaves the last card it uploaded to current (slot 1 on a split): the rest of the start (the main
+        // stream, CUDA0's expert cache and session) belongs on the primary card.  Without this a two-card start made the
+        // main stream on CUDA1, and the first memset of CUDA0's session on it crashed inside amdhip64_7.dll (exit 5).
+        if (cudaSetDevice(cur_dev) != cudaSuccess) {
+            std::fprintf(stderr, "strata-nano: cudaSetDevice(%d) after the load: %s\n", cur_dev, cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+        nano_dbg_sync("after load_weights");
+        strata::nano::g_split_layer = nopt.split_layer;
+        std::fprintf(stderr, "strata-nano: NemoChonk-Nano loaded in %.1f s: CUDA%d blocks 0-%d%s (%.2f GiB), CUDA%d %s (%.2f GiB); "
+                             "experts %s\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - nano_t0).count(), nopt.devices[0],
+                     nopt.split_layer - 1, nopt.split_layer >= strata::nano::kLayers ? " + head" : "",
+                     strata::nano::g_weights.device_bytes[0] / 1073741824.0, nopt.devices[1],
+                     nopt.split_layer >= strata::nano::kLayers ? "-" : (std::string("blocks ") + std::to_string(nopt.split_layer) + "-39 + head").c_str(),
+                     strata::nano::g_weights.device_bytes[1] / 1073741824.0,
+                     strata::nano::g_weights.has_mtp ? "+ the MTP block" : "(no MTP head)");
+    }
     strata::core::NativeEmbed native_embed;
-    if (native_pack) {
+    if (false) {   // the Qwen token embedding: NemoChonk-Nano's is in nano::program_weights()->embd
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
@@ -6048,7 +6306,7 @@ int main(int argc, char** argv) {
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
     std::set<std::string> skip;
-    if (!o.keep_canonical) {
+    if (false) {   // the Qwen pack's canonical tensors: no pack on Nano
         if (!o.native_dense_gguf.empty() &&
             !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -6261,13 +6519,13 @@ int main(int argc, char** argv) {
                              "projections are used\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
-    uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    uint64_t pool_bytes = 0;   // NemoChonk-Nano: no pack, so no weight arena (the weights are nano::program_weights())
+    if (!o.pack.empty() && !strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+    if (const cudaError_t ce = pool_bytes == 0 ? cudaSuccess : cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
         // #486: the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
         cudaGetLastError();
@@ -6312,8 +6570,8 @@ int main(int argc, char** argv) {
         load_t0 = t;
         return s;
     };
-    strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    strata::core::WeightTable wt;   // NemoChonk-Nano: empty (no pack)
+    if (!o.pack.empty() && !wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
@@ -6396,7 +6654,11 @@ int main(int argc, char** argv) {
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
-    if (o.vision) {
+    bool mrope_on = o.vision;
+#if defined(STRATA_NANO)
+    mrope_on = false;   // NemoChonk-Nano numbers a picture's rows as text: no table, and no VRAM for one
+#endif
+    if (mrope_on) {
         const int64_t cells = o.max_context + 64;
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
@@ -6739,7 +7001,7 @@ int main(int argc, char** argv) {
         std::string perr;
         const bool remote = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (remote || o.expert_profile.empty() ||
-            !strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, prof, pslots, perr)) {
+            !nano_read_profile(o.expert_profile, n_xrows, g.n_expert, prof, pslots, perr)) {
             std::fprintf(stderr, "strata generate: --split-skip-if-fits: %s; the split stays\n",
                          remote ? "remote expert caches are in use" : perr.empty() ? "no expert profile" : perr.c_str());
         } else {
@@ -6920,6 +7182,8 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<GpuStage>> stages;
     // One stage's dense weights on its device (the caller has made it current): `trim` = only layers [lb, le).
     auto load_stage_weights = [&](GpuStage& st, int64_t lb, int64_t le, bool trim) -> bool {
+        // NemoChonk-Nano: no pack; the stage's blocks are already on its card (nano::load_weights, split at block 14)
+        if (o.pack.empty()) { (void) st; (void) lb; (void) le; (void) trim; return true; }
         std::set<std::string> skip_s = skip_base;
         uint64_t pool_s = pool_bytes;
         if (trim) {
@@ -7002,7 +7266,7 @@ int main(int argc, char** argv) {
 #endif
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
-        if (o.vision) {
+        if (mrope_on) {
             if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
                 cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
@@ -7029,6 +7293,7 @@ int main(int argc, char** argv) {
                                  "follows the split search)\n", st.dev, (double) fb / 1073741824.0);
         }
     }
+    nano_dbg_sync("after the stage streams / probes");
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
     // 0.1.44: the drafter on the FIRST stage's card, for a two-stage pipelined decode.  Its chain then runs while that card is idle
     // (stage 0 has finished the window the chain follows), not beside the last stage's window on the last card, where the two
@@ -7051,10 +7316,15 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int32_t, int32_t>> profile;
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
-        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
+        if (!nano_read_profile(o.expert_profile, n_xrows, g.n_expert, profile, pslots, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // NemoChonk-Nano: a profile ranks only the rows that hold experts (WP2's neutral profile has none on the dense /
+        // no-FFN blocks); a pair on an empty row is dropped here, so slot i is always profile[i]
+        profile.erase(std::remove_if(profile.begin(), profile.end(),
+                                     [](const std::pair<int32_t, int32_t>& pr) { return !strata::core::expert_row(pr.first); }),
+                      profile.end());
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
@@ -7149,8 +7419,24 @@ int main(int argc, char** argv) {
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+    // WP11: what one NemoChonk-Nano verifier allocates after the cache (Verifier::nano_init): its block scratch for a
+    // kWindowMaxT window at the context's DSA cells, the window's rows / experts buffers, the 16 PCIe staging blobs, the
+    // head's logits on the last stage, plus 64 MiB for its graphs and plan.  A card holds one per pipelined parity.  Priced
+    // into the plan (CUDA0's auto cache, a later stage's reserve) so each card ends with the reserve it was asked to keep.
+    auto nano_verifier_mib = [&](bool head) -> int64_t {
+        const uint64_t T = (uint64_t) strata::kernels::kWindowMaxT, ne = T * 10, cells = (uint64_t) std::max<int64_t>(o.max_context, 1);
+        uint64_t b = strata::nano::scratch_bytes((int) T, (int64_t) cells);
+        b += 16ull * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;   // kStagingBlobs
+        b += T * (9216ull * 4 + 3072ull * 2 * 2) + ne * (768ull * 4 * 2 + 4096ull * 2);
+        if (head) b += T * 262144ull * 4;
+        return (int64_t) (b >> 20) + 64;
+    };
+    const int nano_parities = o.pipeline_windows > 0 ? 2 : 1;
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
+#if defined(STRATA_NANO)
+        return (size_t) s0.gdn_alloc * (size_t) strata::nano::kGdpState.bytes();   // the GDP rows (ssm F32 + conv bf16)
+#endif
         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                         (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);
     };
@@ -7214,7 +7500,8 @@ int main(int argc, char** argv) {
         // it (kLateAllocMib, #4474); a stage did not, and two 16 GB cards ended a start with 131 MiB free and ran out of memory in the first long prompt.  Not under STRATA_DEFAULTS=026.
         const int64_t late_alloc = later && !strata::qwen_defaults_026() ? strata::program::split_walk::kStageLateAllocMib : 0;
         const int64_t base_reserve =
-            (later && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib) + late_alloc;
+            (later && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib) + late_alloc +
+            (search ? 0 : nano_parities * nano_verifier_mib(later));   // (a later stage of two is the last: the head is there)
         strata::program::stage_reserve::Inputs rin;
         rin.base_reserve_mib = base_reserve;
         rin.prompt_buffers_mib = pf;
@@ -7226,6 +7513,7 @@ int main(int argc, char** argv) {
         rin.pipe_snap_mib = kPipeSnapMib;
         return strata::program::stage_reserve::room_bytes((int64_t) fb, rin);
     };
+    nano_dbg_sync("cp A: after the profile");
     // ---- TRIMMED STAGE WEIGHTS (the default with a split, --no-trim-stage-weights: off).  Every card has just
     // loaded the dense weights of all the layers and runs only its own: once the split is known each one reloads
     // its own layers' (below), and the search counts what that frees towards the card's expert cache.  On a 4060
@@ -7978,6 +8266,7 @@ int main(int argc, char** argv) {
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
+    nano_dbg_sync("cp B: before the trim");
     // ---- the trimmed stage weights (see above): each card reloads only its own layers' dense weights.  Nothing
     // holds a pointer into the old copies yet but the PLE's six layer-1 weights, which are wired again.
     if (trim) {
@@ -8027,6 +8316,7 @@ int main(int argc, char** argv) {
                              "(%.2f GiB in all): %s (the later cards trim in late_weights)\n",
                      (double) before / 1073741824.0, kept.c_str());
     }
+    nano_dbg_sync("cp C: after the trim");
     // the stage that runs a layer (0: CUDA0's)
     auto stage_of = [&](int64_t l) -> int {
         int st = 0;
@@ -8087,6 +8377,7 @@ int main(int argc, char** argv) {
                                  "follows)\n", st.dev, (double) fb / 1073741824.0);
         }
 
+    nano_dbg_sync("cp D: before CUDA0's session");
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -8145,6 +8436,7 @@ int main(int argc, char** argv) {
         }
     }
     mem_mark("the session (KV, GDN state, PLE history)");
+    nano_dbg_sync("after CUDA0's session");
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
@@ -8156,7 +8448,8 @@ int main(int argc, char** argv) {
         }
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
-        if (wo_s == nullptr ||
+        if (o.pack.empty()) {   // NemoChonk-Nano: the head is nano::program_weights()->head, loaded on the last card
+        } else if (wo_s == nullptr ||
             (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
@@ -8169,6 +8462,7 @@ int main(int argc, char** argv) {
                              "%.2f GiB free\n", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
+    nano_dbg_sync("after the stage sessions");
 
     // --batch: every stage carves o.batch more sessions like its own (same layer range and context), one per
     // slot of the batch windows.  Before the expert cache is sized, so `--expert-cache auto` leaves them room.
@@ -8790,8 +9084,9 @@ int main(int argc, char** argv) {
     // arena registers tens of GiB of host pages, like the drafter above - WDDM then refused the head's cudaMalloc on
     // a 16 GB card with the desktop on the iGPU ("native head upload: out of memory" with GiBs free).
     const strata::core::WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
-    const int64_t n_vocab = wo->ne1;
+    // NemoChonk-Nano: no pack table; the head (Q8_0 output [262144 x 3072]) is nano::program_weights()->head
+    if (wo == nullptr && !o.pack.empty()) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
+    const int64_t n_vocab = wo != nullptr ? wo->ne1 : (int64_t) strata::nano::kVocab;
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -9022,8 +9317,8 @@ int main(int argc, char** argv) {
     }();
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     if (!o.mmap_experts && !multi_gpu && !profile.empty() &&
-        (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
-        (int64_t) profile.size() >= g.n_layers * g.n_expert) {
+        (o.expert_cache < 0 || (int64_t) o.expert_cache >= n_xpairs) &&
+        (int64_t) profile.size() >= n_xpairs) {
         const char* d1 = std::getenv("STRATA_GFX1151_DEFAULTS");
         cudaDeviceProp cv_prop{};
         int cv_dev = 0;
@@ -9181,7 +9476,12 @@ int main(int argc, char** argv) {
         // such limit, so there the whole arena is pinned (#253).  STRATA_ARENA_PIN_GIB overrides both ways.
         const int pin_env = strata::core::arena_pin_cap_gib();   // -1 unset, -2 "auto" (#243, Windows sliced pin)
         const bool pin_wddm_cap = pin_env < 0 && (o.expert_cache_remote[0] > 0 || multi_gpu) && under_wddm();
-        const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (8ull << 30) : 0;
+#if defined(_WIN32)
+        constexpr uint64_t kArenaPinDefault = 12ull << 30;   // STRATA_ARENA_PIN_GIB unset, one card: 12 GiB (user, 2026-12-21)
+#else
+        constexpr uint64_t kArenaPinDefault = 0;
+#endif
+        const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (8ull << 30) : kArenaPinDefault;
         if (pin_env >= 0)
             std::fprintf(stderr, "strata generate: STRATA_ARENA_PIN_GIB=%d: %s\n", pin_env,
                          pin_env == 0 ? "the whole expert arena is pinned" : "the expert arena's pinning is capped");
@@ -9255,7 +9555,7 @@ int main(int argc, char** argv) {
                         ++skip;
                     }
                 }
-                std::vector<uint8_t> seen((size_t) (g.n_layers * g.n_expert), 0);
+                std::vector<uint8_t> seen((size_t) (n_xrows * g.n_expert), 0);
                 for (const auto& pr : profile)
                     if (pr.first >= 0 && pr.first < g.n_layers && pr.second >= 0 && pr.second < g.n_expert)
                         seen[(size_t) (pr.first * g.n_expert + pr.second)] = 1;
@@ -9285,6 +9585,7 @@ int main(int argc, char** argv) {
                 ple_lock_by_policy = false;   // (given back: the conversation cache's give-back has nothing left to do)
                 return held;
             };
+        nano_dbg_sync("before the expert arena");
         strata::core::pin_reserve_take();
         arena_src.fall_back_when_ram_short = ram_fallback_ok && !ram_fallback_failed;
         arena_src.notices_on_stdout = o.serve;   // #5327: the RAM notices also on stdout in --serve mode only
@@ -9628,6 +9929,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
+        mtp_bind += (int64_t) nano_parities * nano_verifier_mib(stages.empty()) << 20;   // WP11: CUDA0's verifiers (+ the head on one card)
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous Unsloth packs (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix ~5 MiB Q8_0 outlier layers with
@@ -9879,18 +10181,16 @@ int main(int argc, char** argv) {
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
-        uint64_t sum = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
-        int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
-        if (q > g.n_expert) q = g.n_expert;
+        // NemoChonk-Nano (WP3c): every expert row gets q slots of its blob, the empty rows none (plan_expert_slots)
+        strata::core::ExpertSlotPlan plan;
+        if (!strata::core::plan_expert_slots(nano_row_blob(n_xrows), g.n_expert, {}, cap, slot_guard, /*per_row=*/true, plan, err)) {
+            std::fprintf(stderr, "strata-nano: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t q = plan.quota;
         if (q > 0) {
-            per_layer_bytes = sum;
-            sized_slots.reserve((size_t) q * (size_t) g.n_layers);
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                const int64_t b = (int64_t) nib::slot_bytes(l);
-                for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
-            }
+            per_layer_bytes = plan.bytes / (uint64_t) q;
+            sized_slots = plan.slot_bytes;
             o.expert_cache = (int) sized_slots.size();
             std::fprintf(stderr, "strata generate: per-layer slots use each layer's blob: %d uniform slots "
                                  "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
@@ -9910,11 +10210,16 @@ int main(int argc, char** argv) {
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
-        for (const auto& pr : profile) {
-            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
-            if (used + b > cap) break;
-            used += b;
-            sized_slots.push_back((int64_t) nib::slot_bytes(pr.first));
+        // NemoChonk-Nano (WP3c): the profile's pairs in rank order while they fit (pairs on empty rows were dropped at
+        // the profile read, so slot i is profile[i])
+        {
+            strata::core::ExpertSlotPlan plan;
+            if (!strata::core::plan_expert_slots(nano_row_blob(n_xrows), g.n_expert, profile, cap, slot_guard, /*per_row=*/false, plan, err)) {
+                std::fprintf(stderr, "strata-nano: %s\n", err.c_str());
+                return 1;
+            }
+            used = plan.bytes;
+            sized_slots = plan.slot_bytes;
         }
         // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
         // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
@@ -10035,14 +10340,16 @@ int main(int argc, char** argv) {
             if (per_layer_bytes > 0) {
                 // Cutting the list short would put one layer's blob in the next layer's range.
                 const auto& lay = strata::kernels::cpu::expert_layout();
-                int64_t q = keep_bytes / (int64_t) per_layer_bytes;
-                if (q > g.n_expert) q = g.n_expert;
+                // NemoChonk-Nano (WP3c): the same per-row plan for the smaller budget, empty rows skipped
+                strata::core::ExpertSlotPlan plan;
+                std::string perr;
                 sized_slots.clear();
-                if (q <= 0) { o.expert_cache = 0; return false; }
-                for (int64_t l = 0; l < g.n_layers; ++l) {
-                    const int64_t b = (int64_t) nib::slot_bytes(l);
-                    for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
+                if (!strata::core::plan_expert_slots(nano_row_blob(n_xrows), g.n_expert, {}, (uint64_t) keep_bytes, slot_guard,
+                                                     /*per_row=*/true, plan, perr) || plan.quota <= 0) {
+                    o.expert_cache = 0;
+                    return false;
                 }
+                sized_slots = plan.slot_bytes;
                 o.expert_cache = (int) sized_slots.size();
                 return true;
             }
@@ -10082,8 +10389,8 @@ int main(int argc, char** argv) {
                 err = "ExpertCache: cudaMalloc failed: out of memory (STRATA_TEST_CACHE_FAIL)";
             } else {
                 ok = sized_slots.empty()
-                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
-                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+                    ? xcache.open(o.expert_cache, n_xrows, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
+                    : xcache.open_sized(sized_slots, n_xrows, g.n_expert, err);
             }
             if (!ok) {
                 // Issue #60: on Windows a device allocation is also charged to the system commit (RAM + page file),
@@ -10160,7 +10467,7 @@ int main(int argc, char** argv) {
                      "                 bench/results/2026-09-27-cache-parity).\n");
         if (o.expert_cache_per_layer) {
             int64_t lo = 0, hi = 0;
-            xcache.layer_slot_range(0, lo, hi);
+            xcache.layer_slot_range(strata::core::kFirstExpertRow, lo, hi);   // NemoChonk-Nano: row 0 is a dense block
             std::fprintf(stderr, "                 R4.2g PER-LAYER: each layer owns %lld slots (%lld..%lld).\n",
                          (long long) (hi - lo), (long long) lo, (long long) (hi - 1));
         } else if (profile.empty()) {
@@ -10369,8 +10676,8 @@ int main(int argc, char** argv) {
         if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
             st.cache.set_segment_bytes(o.vram_segment_mib << 20);
         for (int attempt = 0; !sized.empty(); ++attempt) {
-            stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
-                                     : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
+            stage_open = native_pack ? st.cache.open_sized(sized, n_xrows, g.n_expert, err)
+                                     : st.cache.open((int64_t) sized.size(), n_xrows, g.n_expert, (int64_t) lay.max_blob, err);
             if (stage_open || attempt >= 3) break;
             (void) cudaGetLastError();
             const size_t keep = sized.size() * 9 / 10;
@@ -10690,7 +10997,8 @@ int main(int argc, char** argv) {
     // a (layer, expert) is held when a live slot of its stage's cache has it (a slot past the live ones was given back)
     auto count_gpu_held = [&]() -> int64_t {
         int64_t held = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = 0; l < n_xrows; ++l) {
+            if (!strata::core::expert_row(l)) continue;   // NemoChonk-Nano: a block without routed experts
             const int st = multi_gpu ? stage_of(l) : 0;
             const strata::core::ExpertCache& c = st > 0 ? stages[(size_t) st - 1]->cache : xcache;
             const int64_t live = c.slots();
@@ -10703,7 +11011,7 @@ int main(int argc, char** argv) {
     };
     if (srcp == &src && file_tier_idle_ok) {
         gpu_held_now = count_gpu_held();
-        gpu_holds_all = gpu_held_now == g.n_layers * g.n_expert;
+        gpu_holds_all = gpu_held_now == n_xpairs;
         if (gpu_holds_all && io_pf_by_default) {
             src.set_io_prefetch(false, 0);
             io_pf_suspended = true;
@@ -10711,7 +11019,7 @@ int main(int argc, char** argv) {
             src.set_io_stats(sv != nullptr && std::atoi(sv) != 0);
             std::fprintf(stderr, "strata generate: every expert is in the GPU caches (%lld of %lld): the file tier's Linux defaults "
                                  "(io prefetch, the decode gate) are off, the decode reads nothing from it (STRATA_IO_PREFETCH=1 keeps them)\n",
-                         (long long) gpu_held_now, (long long) (g.n_layers * g.n_expert));
+                         (long long) gpu_held_now, (long long) n_xpairs);
         }
     }
     const char* la_env = std::getenv("STRATA_LOOKAHEAD");
@@ -10728,8 +11036,12 @@ int main(int argc, char** argv) {
                           [] { const char* v = std::getenv("STRATA_FS_AHEAD"); return v == nullptr || std::atoi(v) != 0; }();
     // STRATA_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing
     const bool la_stats = srcp != nullptr && [] { const char* v = std::getenv("STRATA_LOOKAHEAD_STATS"); return v != nullptr && std::atoi(v) != 0; }();
+    // NemoChonk-Nano (WP3c): RouterLookahead::start refuses the Nano router (F32 3072 x 512, sigmoid, pre-mixer read):
+    // not started here.  OPEN for WP10: port it (an F32 router dot), as the Qwen4 config may use it.
     if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
-        (la_env == nullptr || std::atoi(la_env) != 0)) {
+        (la_env == nullptr || std::atoi(la_env) != 0))
+        std::fprintf(stderr, "strata-nano: routing-aware prefetch off (the Nano router look-ahead is not ported yet)\n");
+    if (false) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
         for (int64_t l = 0; l < g.n_layers && ok; ++l) {
@@ -10972,6 +11284,8 @@ int main(int argc, char** argv) {
 
     // ---- the graphs
     strata::core::SessionGraphs gr;
+    // NemoChonk-Nano: always a native pack (experts in the GGUF), so the Qwen eager layer graphs below are never captured;
+    // the trunk runs through nano::block in the verify windows (WP4 verify.cpp) and prompt chunks (WP5 prefill.cpp)
     if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
         // a layer split's CUDA0 session owns only [0, split_at[0]), so its graphs cover that range; the
         // whole-model replay paths (`session_loop`, the plain generate loop) refuse rather than read another
@@ -11017,6 +11331,9 @@ int main(int argc, char** argv) {
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
+    // NemoChonk-Nano: the plain (non-window) loop's head and embedding below are Qwen's and unreachable on Nano (a native
+    // pack refuses that loop); the Nano head / embedding are nano::head_read / nano::embed_to_streams (embed_head.hpp)
+    // with nano::program_weights()->head / ->embd, called by the verifier (WP4) and the prompt path (WP5)
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
             return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
@@ -11424,12 +11741,14 @@ int main(int argc, char** argv) {
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
     const bool zero_slot_res = (o.expert_cache == 0) && native_pack && !profile.empty() && !o.no_pool;
-    const bool graph_hits = (hit_fn != nullptr || zero_slot_res) && !profile.empty() && !o.no_pool;
+    // NemoChonk-Nano: the residency table (host_res over the n_xrows expert-table rows, the slots planned above) is built
+    // whenever the cache holds experts, with or without a profile: the verify windows' pool plan reads it
+    const bool graph_hits = (hit_fn != nullptr || zero_slot_res) && (!profile.empty() || xcache.slots() > 0) && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
-        host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
+        host_res.assign((size_t) (n_xrows * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            for (int64_t e = 0; e < g.n_expert; ++e) {
+        for (int64_t l = 0; l < n_xrows; ++l)   // NemoChonk-Nano: every expert-table row (the MTP row 40 too)
+            for (int64_t e = 0; e < g.n_expert && strata::core::expert_row(l); ++e) {
                 const int st = multi_gpu ? stage_of(l) : 0;
                 const int32_t slot = (st == 0 && xcache.slots() <= 0) ? strata::core::kNotResident
                                    : (st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e));
@@ -12509,7 +12828,14 @@ int main(int argc, char** argv) {
         // (8 at most: two cards ran clean with ~11 GiB page-locked in all, a 33 GiB copy mapped into both blue-screened Windows) of
         // the copy for the LAST stage's card: the hottest experts of its layers that no GPU holds, so its prompt path DMAs them
         // and its decode PCIe share reads them.  STRATA_SPLIT_PIN_LAST_DECODE=0 keeps the decode share off (prompts only).
-        if (const char* v = std::getenv("STRATA_SPLIT_PIN_LAST_GIB"); v != nullptr && std::atof(v) > 0.0) {
+        // Unset on Windows: 12 GiB, the decode share off (user, 2026-12-21: the amount two cards run with; the whole copy
+        // page-locked blue-screened Windows, 0x119).  A set value is taken as before.
+        const char* pin_last = std::getenv("STRATA_SPLIT_PIN_LAST_GIB");
+        const bool pin_last_set = pin_last != nullptr;
+#if defined(_WIN32)
+        if (!pin_last_set && o.resident_cpu_experts && !stages.empty()) pin_last = "12";
+#endif
+        if (const char* v = pin_last; v != nullptr && std::atof(v) > 0.0) {
             const char* off = !o.resident_cpu_experts ? "it needs the resident RAM mode"
                             : o.resident_pin ? "the RAM copy is page-locked whole (STRATA_RESIDENT_PIN=1)"
                             : stages.empty() ? "it needs a layer split" : nullptr;
@@ -12519,9 +12845,9 @@ int main(int argc, char** argv) {
                 // 2026-11-26 (user's one-shot test): STRATA_SPLIT_PIN_LAST_UNCAPPED=1 lifts the 8 GiB cap (up to the whole copy of the
                 // last stage's GPU-less experts, still in 512 MiB slices and cut by the WDDM shared segment); unset keeps 8.
                 const char* uc = std::getenv("STRATA_SPLIT_PIN_LAST_UNCAPPED");
-                const double gib = std::min((uc != nullptr && uc[0] == '1') ? 64.0 : 8.0, std::atof(v));
+                const double gib = std::min(!pin_last_set ? 12.0 : (uc != nullptr && uc[0] == '1') ? 64.0 : 8.0, std::atof(v));
                 const char* dv = std::getenv("STRATA_SPLIT_PIN_LAST_DECODE");
-                const bool decode = dv == nullptr || dv[0] != '0';
+                const bool decode = dv == nullptr ? pin_last_set : dv[0] != '0';
                 const GpuStage& last = *stages.back();
                 src.set_split_pin_last(last.lb, last.le, last.dev, (uint64_t) (gib * 1073741824.0), decode);
                 std::fprintf(stderr, "strata generate: STRATA_SPLIT_PIN_LAST_GIB=%s: up to %.2f GiB of the RAM copy registered for "
@@ -12599,7 +12925,7 @@ int main(int argc, char** argv) {
         // Issue #4870: coverage-based adaptive tier defaults (15%..65% VRAM coverage -> 2 / 192 / 0.92 when not given).
         // Apply before reserve_exchanges so resident RAM exchange buffers match the faster mid-coverage swap rate.
         {
-            const int64_t total_pairs = g.n_layers * g.n_expert;
+            const int64_t total_pairs = n_xpairs;   // NemoChonk-Nano: the pairs that hold experts
             int64_t live_slots = xcache.slots();
             for (const auto& stp : stages) live_slots += stp->cache.slots();
             const double cov = total_pairs > 0 ? (double) live_slots / (double) total_pairs : 0.0;
@@ -13773,7 +14099,10 @@ int main(int argc, char** argv) {
                             : !batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT,
                                                          std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
                                          : strata::kernels::kVerifyNarrowT;
-            const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
+            // NemoChonk-Nano: the hand-off is the 3 F32 wide streams, 9216 floats per token (no pending write / inject)
+            // a Nano window (prompt read or verify) holds up to kWindowMaxT rows: the hand-off holds them all
+            const size_t hb = (size_t) std::max<int>(hrows, strata::kernels::kWindowMaxT) *
+                              (size_t) strata::nano::kHandoffFloatsPerToken * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
             for (size_t si = 0; si < hand.size(); ++si) {
                 float*& h = hand[si];
@@ -13914,6 +14243,7 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
+                    ver_same.set_nano_resident(nano_resident_table());   // NemoChonk-Nano: whole rows resident in VRAM (none yet)
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -13931,6 +14261,7 @@ int main(int argc, char** argv) {
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
+                    gs.ver.set_nano_resident(nano_resident_table());   // NemoChonk-Nano: whole rows resident in VRAM (none yet)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -13959,8 +14290,10 @@ int main(int argc, char** argv) {
         // watchdog's verifier), and the drafter's own row buffer, which either parity's rows are copied into
         float* pl_mtp_R = nullptr;
         if (pipe) {
-            const size_t hb = (size_t) strata::kernels::kVerifyNarrowT *
-                              (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
+            // NemoChonk-Nano: 3 F32 streams per row, as many rows as a window holds (kWindowMaxT, 16 on HIP); 8 rows here let
+            // a wider parity-b window write past its hand-off
+            const size_t hb = (size_t) strata::kernels::kWindowMaxT *
+                              (size_t) strata::nano::kHandoffFloatsPerToken * sizeof(float);
             std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
             for (float*& h : hand_b) {
                 float* hh = nullptr;
@@ -13972,6 +14305,9 @@ int main(int argc, char** argv) {
                 std::memset(hh, 0, hb);
             }
             ver_b.set_stage(0, split_at[0], nullptr, hand_b[0]);
+#if defined(STRATA_NANO)
+            ver_b.set_nano_replay_slot(1);   // its own GDP replay rows in the shared session
+#endif
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 const bool last = st + 1 == n_stages;
@@ -13985,6 +14321,8 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+                gs.ver_b.set_nano_resident(nano_resident_table());   // NemoChonk-Nano: whole rows resident in VRAM (none yet)
+                gs.ver_b.set_nano_replay_slot(1);   // its own GDP replay rows in the shared session
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -14007,6 +14345,7 @@ int main(int argc, char** argv) {
             }
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
+            ver_b.set_nano_resident(nano_resident_table());   // NemoChonk-Nano: whole rows resident in VRAM (none yet)
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -14024,6 +14363,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        ver.set_nano_resident(nano_resident_table());   // NemoChonk-Nano: whole rows resident in VRAM (none yet)
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -15586,7 +15926,7 @@ int main(int argc, char** argv) {
             }
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
-            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            drive.d.usage.assign((size_t) (n_xrows * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
@@ -16652,7 +16992,7 @@ int main(int argc, char** argv) {
         // (STRATA_RAM_ADAPT_PROMPT_W, default 0.25: an expert every prompt token routes to counts like ~5 decode routings),
         // fading by 5% a decode window; the decode's own counts and the GPU tier are untouched
         if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
-            ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            ram_adapt2.seed.assign((size_t) (n_xrows * g.n_expert), 0.0f);
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
                 if (l < 0 || l >= g.n_layers || n <= 0) return;
                 const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
@@ -17149,7 +17489,16 @@ int main(int argc, char** argv) {
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+#if defined(STRATA_NANO)
+        // NemoChonk-Nano (Tekken): a picture of ny rows of nx is nx x [IMG], [IMG_BREAK], nx x [IMG], ... (no break after
+        // the last row; the prompt has [IMG_END] there, a text token).  The record holds a row for the breaks too (the
+        // projector's own v.token_embd.img_break), so n = nx * ny + ny - 1.  Positions are the cells': no M-RoPE.
+        constexpr int64_t kImagePad = 10, kImageBreak = 12;
+        constexpr bool kImageBreaks = true;
+#else
+        constexpr int64_t kImagePad = 10, kImageBreak = -1;
+        constexpr bool kImageBreaks = false;
+#endif
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -19698,12 +20047,13 @@ int main(int argc, char** argv) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
                 row_ptr.assign((size_t) n, nullptr);
-                const int64_t cells = (int64_t) mrope_host.size() / 3;
+                const int64_t cells = mrope_on ? (int64_t) mrope_host.size() / 3 : (int64_t) o.max_context + 64;
                 if (n > cells) {
                     std::printf("ERR prompt (%lld tokens) exceeds position table (%lld)\n", (long long) n, (long long) cells);
                     continue;
                 }
                 auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+                    if (!mrope_on) return;
                     mrope_host[(size_t) c * 3] = (int32_t) t;
                     mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
                     mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
@@ -19721,7 +20071,7 @@ int main(int argc, char** argv) {
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
                         if (got == 0) break;
                         if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                            (int64_t) hdr[2] * hdr[3] + (kImageBreaks ? hdr[3] - 1 : 0) != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
@@ -19747,8 +20097,9 @@ int main(int argc, char** argv) {
                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
                         }
+                        auto is_break = [&](int64_t j) { return kImageBreaks && (j + 1) % (im.nx + 1) == 0; };
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
+                            if (i + j >= n || ids[(size_t) (i + j)] != (is_break(j) ? kImageBreak : kImagePad))
                                 ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                                      " rows but fewer <|image_pad|> tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
@@ -19764,10 +20115,11 @@ int main(int argc, char** argv) {
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
-                cudaDeviceSynchronize();
+                if (mrope_on) cudaDeviceSynchronize();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
                 auto upload_mrope = [&]() -> bool {
+                    if (!mrope_on) return true;
                     bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
                                          cudaMemcpyHostToDevice) == cudaSuccess;
                     for (auto& st : stages) {
@@ -19791,6 +20143,9 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
+#if defined(STRATA_NANO)
+            if (use_mtp) mtp.set_embd_rows(sp.embd_rows, geni ? n : 0);   // the drafter embeds the prompt's tokens itself
+#endif
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
@@ -21225,7 +21580,7 @@ int main(int argc, char** argv) {
                     }
                     // STRATA_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every
                     // token is committed and nxt[t] is the prompt's own next token), appended to <path>; the last
-                    // column is the log-probability of STRATA_LOGPOS_EXTRA (default 248046, <|im_end|>), so the
+                    // column is the log-probability of STRATA_LOGPOS_EXTRA (default 2, </s>), so the
                     // end-of-turn mass a chat model puts on raw text can be taken out of the measurement
                     static std::FILE* logpos = [] {
                         const char* p = std::getenv("STRATA_LOGPOS");
@@ -21233,7 +21588,7 @@ int main(int argc, char** argv) {
                     }();
                     static const int32_t logpos_extra = [] {
                         const char* p = std::getenv("STRATA_LOGPOS_EXTRA");
-                        return p != nullptr ? (int32_t) std::atoi(p) : (int32_t) 248046;
+                        return p != nullptr ? (int32_t) std::atoi(p) : (int32_t) 2;   // NemoChonk-Nano: </s> (UP nc_logpos.inc)
                     }();
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
@@ -21354,7 +21709,16 @@ int main(int argc, char** argv) {
                 // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                         !o.prefill_head_alias && o.batch <= 1;
+#if defined(STRATA_NANO)
+                // 4,097 to 7,679 tokens: two near-equal chunks below 4,096, which borrow 128 staging slots instead of a whole expert
+                // row and so leave more experts in VRAM (5,000 tokens 7.2 -> 6.2 s, 8,000 with the small loan 8.7 -> 7.7 s); longer
+                // prompts take the layer-major walk with the whole row
+                const int64_t nano_cap = o.prefill_chunk >= 4096 && tokens > 4096 && tokens < 7680
+                                             ? std::min<int64_t>(3840, (tokens + 511) / 512 * 256 + 256) : o.prefill_chunk;
+                int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, nano_cap, pf_plan_chunk, eq_one_gpu));
+#else
                 int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu));
+#endif
                 // the equal chunk that kEqualMinChunk turned down (equal_cut_rule.hpp declined_equal; 0: none): kept below
                 // when today's cut, handed back for it, cannot be lent but the equal cut can (keep_equal)
                 int64_t pf_declined_eq = 0;
@@ -22262,6 +22626,17 @@ int main(int argc, char** argv) {
             if (o.prompt_cache > 0 && o.turn_token >= 0)
                 for (int64_t i = n - 1; i > resume; --i)
                     if (ids[(size_t) i] == o.turn_token) { turn_at = i; break; }
+#if defined(STRATA_NANO)
+            // Qwen's <|im_start|> opens every turn, the reply's too, so the last one is the END of the conversation so far.
+            // Nano's [INST] opens user turns only: the last one can lie before a long run of tool calls and results, all read
+            // again whenever a client renders the reply a little differently.  Nano has no reply header, so the same place is
+            // the prompt's end: its last token goes to the first window anyway (cut n - 1), and one part less is read.
+            // With thinking off the prompt ends in [THINK][/THINK] (34, 35), which the next request's history does not hold: before it.
+            if (o.prompt_cache > 0 && o.turn_token >= 0) {
+                const int64_t end_at = n > 2 && ids[(size_t) n - 2] == 34 && ids[(size_t) n - 1] == 35 ? n - 2 : n - 1;
+                turn_at = end_at > resume ? end_at : -1;
+            }
+#endif
             // #458 (opt-in): a short turn of --tail-role-token's role right before the new assistant turn (the
             // server's trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another
             // effort, or the next turn of the chat - finds the conversation without it
@@ -23840,7 +24215,7 @@ int main(int argc, char** argv) {
                                            : (fi >= 0 && fi < (int64_t) fol->size()) ? (*fol)[(size_t) fi] : -1;
                     }
                     std::string fe;
-                    if (!ver.window_logprobs(fol_tg.data(), a + 1, p, 248046, fol_lp, fe))
+                    if (!ver.window_logprobs(fol_tg.data(), a + 1, p, 2, fol_lp, fe))   // NemoChonk-Nano: </s>
                         std::fprintf(stderr, "strata serve: STRATA_FOLLOW_LOGPOS: %s\n", fe.c_str());
                 }
                 // A merged window contains prompt rows: every one must still be committed.
@@ -25306,6 +25681,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        ver.set_nano_resident(nano_resident_table());   // NemoChonk-Nano: whole rows resident in VRAM (none yet)
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -25366,7 +25742,7 @@ int main(int argc, char** argv) {
         const double fms0 = src.file_ms();
         {
             // Issue #4870: coverage-based adaptive defaults in non-serve decode path as well.
-            const int64_t total_pairs = g.n_layers * g.n_expert;
+            const int64_t total_pairs = n_xpairs;   // NemoChonk-Nano: the pairs that hold experts
             int64_t live_slots = xcache.slots();
             for (const auto& stp : stages) live_slots += stp->cache.slots();
             const double cov = total_pairs > 0 ? (double) live_slots / (double) total_pairs : 0.0;
@@ -25377,7 +25753,7 @@ int main(int argc, char** argv) {
                 if (!o.adapt_decay_given) o.adapt_decay = 0.92f;
             }
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (n_xrows * g.n_expert), 0.0f);
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;

@@ -11,6 +11,16 @@
 set(STRATA_GEOMETRY "flash_next" CACHE STRING "model shape the kernels are compiled for: a header in include/strata/core/geometries")
 set(STRATA_GEOMETRY_FILE "" CACHE FILEPATH "a geometry header outside the tree (overrides STRATA_GEOMETRY)")
 
+# The Nano build (STRATA_ARCH_NANO, CMakeLists.txt) is compiled for NemoChonk-Nano's shape, whatever the cache says.
+if(STRATA_ARCH_NANO)
+  if(STRATA_GEOMETRY_FILE OR NOT STRATA_GEOMETRY STREQUAL "nano")
+    message(STATUS "strata: STRATA_ARCH_NANO=ON compiles the nano geometry (STRATA_GEOMETRY=${STRATA_GEOMETRY} / STRATA_GEOMETRY_FILE ignored)")
+  endif()
+  set(STRATA_GEOMETRY "nano" CACHE STRING "model shape the kernels are compiled for: a header in include/strata/core/geometries" FORCE)
+  set(STRATA_GEOMETRY_FILE "" CACHE FILEPATH "a geometry header outside the tree (overrides STRATA_GEOMETRY)" FORCE)
+  add_compile_definitions(STRATA_NANO=1)
+endif()
+
 get_filename_component(_strata_geo_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(_strata_geo_dir "${_strata_geo_root}/include/strata/core/geometries")
 file(GLOB _strata_geo_all RELATIVE "${_strata_geo_dir}" "${_strata_geo_dir}/*.hpp")

@@ -1,8 +1,15 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/gguf_split.hpp"
+#include "strata/nano/layer_table.hpp"
+#include "strata/nano/shape.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <memory>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -648,6 +655,131 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     g_layout = L;
     return true;
 #endif
+}
+
+// ---- NemoChonk-Nano: the expert table from the GGUF itself (WP2) ----
+//
+// UP (src-nemochonk-base nc_engine.cu gguf_load_moe_dense_only / gguf_read_one_expert) reads expert e of a layer as
+// the slices [e * raw_w1, +raw_w1) of ffn_up_exps and [e * raw_w2, +raw_w2) of ffn_down_exps, raw_w1 = 4096 rows of
+// 768 MXFP4 values (408 B each), raw_w2 = 768 rows of 4096 (2176 B each).  The table says the same: per row the
+// absolute offsets of the two tensors in their shard and the per-expert span.  UP repacks each expert to OCP MXFP4 on
+// the way to the GPU (convert_mxfp4_blk_to_ocp); that is the pool's business (WP3c), the table keeps GGUF bytes.
+bool expert_layout_load_nano(const std::string& trunk_shard, const std::string& mtp_path, std::string& err) {
+    namespace n = strata::nano;
+    constexpr int kType = 39;                       // GGUF MXFP4: 32 values in 17 bytes (E8M0 scale + 16 B of E2M1)
+    constexpr size_t kUpRow = (size_t) n::kLatent / 32 * 17;      // 408
+    constexpr size_t kDownRow = (size_t) n::kExpertFF / 32 * 17;  // 2176
+    constexpr size_t kUp = (size_t) n::kExpertFF * kUpRow;        // 1671168
+    constexpr size_t kDown = (size_t) n::kLatent * kDownRow;      // 1671168
+    ExpertLayout L;
+    const bool mtp = !mtp_path.empty();
+    L.native = true;
+    L.n_roles = 2;
+    L.version = 0;
+    L.n_layers = n::kLayers + (mtp ? 1 : 0);
+    L.n_expert = n::kExperts;
+    L.fmt.assign((size_t) L.n_layers, NativeFmt{});
+    L.offset.assign((size_t) L.n_layers, 0);
+    L.bytes.assign((size_t) L.n_layers, 0);
+    L.gguf_off.assign((size_t) (3 * L.n_layers), 0);
+    L.gguf_file.assign((size_t) (3 * L.n_layers), std::string());
+    L.has_experts.assign((size_t) L.n_layers, 0);
+    L.max_blob = 0;
+    auto base = [](const std::string& path) {
+        const size_t cut = path.find_last_of("/\\");
+        return cut == std::string::npos ? path : path.substr(cut + 1);
+    };
+    const size_t cut = trunk_shard.find_last_of("/\\");
+    const std::string dir = cut == std::string::npos ? std::string() : trunk_shard.substr(0, cut + 1);
+    try {
+        const strata::GgufModel trunk = strata::GgufModel::open(trunk_shard);
+        std::unique_ptr<strata::GgufModel> head;
+        if (mtp) {
+            if (dir != mtp_path.substr(0, mtp_path.find_last_of("/\\") + 1)) {
+                err = "expert_layout_load_nano: the MTP GGUF must sit beside the trunk (" + mtp_path + ")";
+                return false;
+            }
+            head = std::make_unique<strata::GgufModel>(std::vector<std::string>{mtp_path});
+        }
+        uint64_t at = 0;
+        for (int64_t l = 0; l < L.n_layers; ++l) {
+            const bool row_mtp = l >= n::kLayers;
+            const strata::GgufModel& m = row_mtp ? *head : trunk;
+            NativeFmt& f = L.fmt[(size_t) l];
+            f.layer = (int) l;
+            f.n_embd = n::kLatent;
+            f.n_ff = n::kExpertFF;
+            L.offset[(size_t) l] = at;
+            if (!row_mtp && !n::has_moe((int) l)) continue;   // dense / no-FFN block: an empty row
+            const char* roles[2] = {"up", "down"};
+            const size_t per[2] = {kUp, kDown};
+            for (int r = 0; r < 2; ++r) {
+                const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+                size_t s = 0;
+                const strata::TensorInfo* t = m.find(name, &s);
+                if (t == nullptr) { err = "expert_layout_load_nano: missing " + name; return false; }
+                const uint64_t cols = r == 0 ? n::kLatent : n::kExpertFF, rows = r == 0 ? n::kExpertFF : n::kLatent;
+                if (t->type != (uint32_t) kType || t->shape.size() < 3 || t->shape[0] != cols || t->shape[1] != rows ||
+                    t->shape[2] != (uint64_t) n::kExperts || strata::tensor_payload_bytes(*t) != per[r] * (uint64_t) n::kExperts ||
+                    !m.in_bounds(*t, s)) {
+                    err = "expert_layout_load_nano: " + name + " is not MXFP4 [" + std::to_string(cols) + ", " +
+                          std::to_string(rows) + ", 512] inside its file";
+                    return false;
+                }
+                const strata::GgufFile& file = m.shard(s);
+                const size_t i = (size_t) (3 * l + 1 + r);   // role slots: 0 gate (none), 1 up, 2 down
+                L.gguf_off[i] = file.data_start() + t->offset;
+                L.gguf_file[i] = base(file.path());
+            }
+            // the gate slot: 0 bytes at the up tensor's place, so a reader that walks three roles reads nothing there
+            L.gguf_off[(size_t) (3 * l)] = L.gguf_off[(size_t) (3 * l + 1)];
+            L.gguf_file[(size_t) (3 * l)] = L.gguf_file[(size_t) (3 * l + 1)];
+            // the format from the CPU expert path's own builder (WP3b): F32 activations, blob [up | down]
+            if (!native_fmt(kType, kType, n::kLatent, n::kExpertFF, f, err)) return false;
+            f.layer = (int) l;
+            if (f.bytes != kUp + kDown || f.up_off != 0 || f.down_off != kUp || f.gu_row != kUpRow || f.d_row != kDownRow) {
+                err = "expert_layout_load_nano: native_fmt's MXFP4 blob is not [up 4096 x 408 B | down 768 x 2176 B]";
+                return false;
+            }
+            L.bytes[(size_t) l] = f.bytes;
+            L.has_experts[(size_t) l] = 1;
+            L.max_blob = std::max<uint64_t>(L.max_blob, f.bytes);
+            at += f.bytes * (uint64_t) L.n_expert;
+        }
+        L.total = at;
+    } catch (const std::exception& e) {
+        err = std::string("expert_layout_load_nano: ") + e.what();
+        return false;
+    }
+    hadamard_set({});
+    g_layout = L;
+    return true;
+}
+
+std::string expert_layout_describe(const ExpertLayout& L) {
+    std::string out;
+    char line[256];
+    int moe = 0;
+    for (int64_t l = 0; l < L.n_layers; ++l) {
+        const bool has = (size_t) l < L.has_experts.size() ? L.has_experts[(size_t) l] != 0 : L.bytes[(size_t) l] != 0;
+        if (!has) {
+            std::snprintf(line, sizeof line, "  row %2lld  -\n", (long long) l);
+            out += line;
+            continue;
+        }
+        ++moe;
+        const NativeFmt& f = L.fmt[(size_t) l];
+        const size_t i = (size_t) (3 * l);
+        std::snprintf(line, sizeof line, "  row %2lld  type %d/%d io %lld ff %lld blob %llu  up @%llu %s  down @%llu %s\n",
+                      (long long) l, f.gu_type, f.d_type, (long long) f.n_embd, (long long) f.n_ff,
+                      (unsigned long long) L.bytes[(size_t) l], (unsigned long long) L.gguf_off[i + 1],
+                      L.gguf_file[i + 1].c_str(), (unsigned long long) L.gguf_off[i + 2], L.gguf_file[i + 2].c_str());
+        out += line;
+    }
+    std::snprintf(line, sizeof line, "  %lld rows, %d with experts, %d roles, %lld experts each, %.2f GiB of experts\n",
+                  (long long) L.n_layers, moe, L.n_roles, (long long) L.n_expert, L.total / 1073741824.0);
+    out += line;
+    return out;
 }
 
 }  // namespace strata::kernels::cpu

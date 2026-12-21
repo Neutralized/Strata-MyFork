@@ -23,4 +23,12 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                           void* stream, int variant);
 
+/// NemoChonk-Nano (WP3a): the sigmoid router with a selection bias, UP's k_moe_router_topk_par
+/// (src-nemochonk-base nc_kernels.cu:3634-3709) arithmetic.  score = sigmoid(logit); the selection key is score + bias
+/// (bias_in_score_space, UP's default and Nano's) or logit + bias; top-k by key (ties: lower id); weights = the picked
+/// scores (no bias) / their sum * routed_scale.  logits [n_tokens][n_expert] F32, bias [n_expert] F32 or nullptr,
+/// ids / weights [n_tokens][k].  n_expert <= 512, k <= 16.  Enqueue only.
+void router_sigmoid_bias_topk(const float* logits, const float* bias, int n_tokens, int n_expert, int k,
+                              float routed_scale, bool bias_in_score_space, int* ids, float* weights, void* stream);
+
 }  // namespace strata::kernels

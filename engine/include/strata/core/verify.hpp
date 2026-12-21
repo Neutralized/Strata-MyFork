@@ -44,6 +44,10 @@
 #include <string>
 #include <vector>
 
+namespace strata::nano {
+struct GpuExpertTable;   // strata/nano/expert_runner_gpu.hpp
+}
+
 namespace strata::core {
 
 class PeerExperts;
@@ -235,7 +239,19 @@ public:
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
+#if defined(STRATA_NANO)
+    /// NemoChonk-Nano: the 3 F32 wide streams per token (nano::kHandoffFloatsPerToken, 9216), no pending write or inject.
+    static int64_t handoff_floats(const ModelGeometry& g) { (void) g; return strata::nano::kHandoffFloatsPerToken; }
+    /// NemoChonk-Nano: the expert-table rows whose 512 experts are all in VRAM as GGUF tensors on THIS stage's device;
+    /// their MoE runs on the WP3a GPU runner, every other MoE row on the VRAM cache hits + the CPU pool.  Before init.
+    void set_nano_resident(const strata::nano::GpuExpertTable* table) { nano_res_ = table; }
+    /// NemoChonk-Nano --pipeline-windows: the parity verifiers share the stage's session; each keeps its window's GDP
+    /// replay rows in its own slot (0 or 1) of the session's replay rows, so a commit (or a re-commit after a restore)
+    /// reads its own window's rows while the other parity's window runs.  Before init.
+    void set_nano_replay_slot(int slot) { nano_replay_slot_ = slot; }
+#else
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+#endif
 #ifdef STRATA_WITH_LOOP
     /// floats per token in a cyclic split's hand-off: the residual hand-off, then a relayed m_prev (hc x n_embd)
     static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
@@ -643,6 +659,28 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano (WP4): the window runs nano::block per layer (verify.cpp, "NEMOCHONK-NANO WINDOW")
+    struct NanoWin;
+    NanoWin* nano_ = nullptr;
+    const strata::nano::GpuExpertTable* nano_res_ = nullptr;
+    bool nano_init(SessionState& ss, int max_t, std::string& err);
+    bool nano_run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    bool nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* out, std::string& err);
+    bool nano_commit(int n_keep, std::string& err);
+    void nano_free();
+    bool nano_record(int T, std::string& err);
+    bool nano_capture(int T, std::string& err);
+    bool nano_record_commit(int keep, std::string& err);
+    bool nano_commit_exec(int keep, std::string& err);
+    bool nano_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
+    int nano_service(PoolMultiFn pool, void* user, std::string& err);
+    bool nano_capture_all(std::string& err);
+    bool nano_pl_commit_async(int n_keep, std::string& err);
+    bool nano_window_wait_failed(std::string& err) const;
+    void nano_trace_finish();
+    int nano_replay_slot_ = 0;
+#endif
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

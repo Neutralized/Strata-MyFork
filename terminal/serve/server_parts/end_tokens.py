@@ -13,6 +13,11 @@ def end_token_ids(tokenizer) -> set[int]:
     splits "<|im_end|>" into '<', '|', 'im', '_end', '|', '>') would make every piece of them a stop id: the reply ended in front
     of the first "|", ">", "end", "of", "text" or "im" it wrote, so "Nerazim" came out as "Neraz" (#4576, and a table's first
     "|" in #4137).  Those ids are left out, and the end token the tokenizer names (special_ids "eos") ends the reply instead."""
+    if getattr(tokenizer, "tekken", False):
+        # NemoChonk-Nano's Tekken vocabulary (tools/strata_tokenizer.py, pre "tekken-num3"): </s> (2) ends a turn, nothing else.  Named
+        # outright rather than left to the eos fallback below, which this set must never come back empty from (serve/nano_dialect.py EOS_IDS).
+        eos = (getattr(tokenizer, "special_ids", None) or {}).get("eos")
+        return {int(eos) if eos is not None else 2}
     ids: set[int] = set()
     for marker in (IM_END, "<|endoftext|>"):
         got = tokenizer.encode(marker, parse_special=True)

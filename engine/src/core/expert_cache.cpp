@@ -766,15 +766,12 @@ void ExpertCache::close() {
     layer_next_.clear();
 }
 
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+/// R4.2g.  Expert row `l` owns `[k*q, (k+1)*q)` with k its ordinal among the rows holding experts and
+/// `q = slots_ / that count`; the LAST expert row takes whatever is left over, so the ranges always cover `0..slots_`
+/// exactly and no slot is orphaned by the division.  NemoChonk-Nano: the dense and no-FFN rows own nothing
+/// (per_row_slot_range), so the slots go to the 28 MoE rows (+ the MTP row) only.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
-    lo = 0;
-    hi = 0;
-    if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
-    const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+    per_row_slot_range(slots_, n_layers_, layer, lo, hi);
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -785,6 +782,7 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
+    if (!expert_row(layer)) return kNotResident;   // NemoChonk-Nano: a dense / no-FFN row has no experts to hold
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather

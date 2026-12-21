@@ -1,0 +1,64 @@
+// include/strata/nano/scratch.hpp - the per-device activation scratch `nano::block` / `nano::mtp_block` work in (WP1).
+// layer_api.hpp declares `Scratch` opaque; this header defines it.  Buffers and sizes are UP's GpuCtx scratch
+// (src-nemochonk-base nc_engine.cu ~3460-3540 and 3767-3800) for `max_T` rows and `max_ctx` positions.
+//
+// One Scratch per device and stream chain: a block call uses it in stream order and keeps nothing in it between calls,
+// so every block of a stage (and the MTP block) can share one.  GPU-free header: device pointers are raw (bf16 =
+// uint16_t bits); `blas` holds the hipblasHandle_t / cublasHandle_t the prompt GEMMs run on.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace strata::nano {
+
+struct Scratch {
+    int max_T = 0;
+    int64_t max_ctx = 0;
+    void* blas = nullptr;                 ///< hipblasHandle_t (created by scratch_create, or the caller's)
+    bool owns_blas = false;
+    void* base = nullptr;                 ///< the one device allocation everything below points into
+    size_t bytes = 0;
+
+    // block-level rows (bf16 [T][3072] unless noted)
+    uint16_t *normed, *shortcut, *ffn_in, *mixer_out, *ffn_out, *routed_out, *shared_out;
+    uint8_t* act_q8;                      ///< Q8_1 activation image, 6 rows of the widest K (12288)
+    uint16_t* deq;                        ///< bf16 dequant scratch for T > 8 GEMMs (also the GDP WY workspace)
+    size_t deq_elems;
+    // the dense linears on the Qwen4 kernels (nano_q8_linear): FP32 product rows before the bf16 rounding
+    // (min(max_T, 1024) rows of the widest N, 18528) and the q8_1 blocks of up to 8 activation rows of the widest K (12288)
+    float* lin_f32;
+    size_t lin_f32_elems;
+    uint8_t* lin_xq;
+    size_t lin_xq_bytes;
+    // GDP
+    uint16_t *gdp_fused, *gdp_q, *gdp_k, *gdp_v, *gdp_gate, *gdp_decay, *gdp_beta, *gdp_q_c, *gdp_k_c, *gdp_v_c, *gdp_o, *gdp_onorm;
+    // DSA
+    uint16_t *dsa_fused, *dsa_q, *dsa_k, *dsa_v, *idx_k, *idx_w, *idx_kn, *idx_qin, *idx_q, *dsa_o;
+    float* idx_scores;                    ///< F32 [min(T, 32)][max_ctx]
+    uint32_t* idx_topk_scratch;           ///< [2052 + 2 * max_ctx + 64]
+    int32_t* idx_topk;                    ///< [T][2048]
+    float *attn_split_o, *attn_split_ml;
+    // FFN
+    uint16_t *dense_inter, *shared_inter; ///< [T][12288], [T][4096]
+    float* router_logits;                 ///< [T][512]
+    int32_t* topk_ids;                    ///< [T][10]
+    float* topk_wts;                      ///< [T][10]
+    uint16_t* latent_in;                  ///< [T][768]
+    float* latent_accum;                  ///< [T][768] the ExpertRunner's output (ExpertCall::latent_out)
+    uint16_t* latent_normed;              ///< [T][768]
+    // MTP
+    uint16_t *mtp_normed_h, *mtp_concat, *mtp_x, *mtp_res;   ///< [T][3072], [T][6144], [T][3072], [T][3072]
+};
+
+/// Device bytes of a Scratch for `max_T` rows and `max_ctx` positions.
+size_t scratch_bytes(int max_T, int64_t max_ctx);
+/// Allocates the scratch on the current device (and a BLAS handle unless `blas` is given).  False with `err`.
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
+/// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
+/// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.
+bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
+void scratch_destroy(Scratch& s);
+
+}  // namespace strata::nano

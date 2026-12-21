@@ -1,0 +1,641 @@
+// src/nano/nano_block.cu - NemoChonk-Nano's block (`nano::block`), MTP block (`nano::mtp_block`), embedding / head
+// read, scratch and the reference ExpertRunner.  The block body is UP's per-block sequence (src-nemochonk-base
+// nc_engine.cu forward 4590-4660: pre_dispatch + sync_and_dispatch_moe + finish_moe_routed) with UP's mixers
+// run_gdp_mixer (2134-2264) / run_dsa_mixer (2044-2132), queue_moe_router (2281-2332 minus the host copies),
+// queue_moe_shared (2334-2342), the routed tail of finish_moe_routed (2974-2976) and run_mtp_batch (3009-3051), on the
+// kernels of nano_kernels.cu.  What is not UP's: the StateMode handling (window_ro_save / commit_replay, marked NANO).
+#include "strata/nano/embed_head.hpp"
+#include "strata/nano/expert_runner_ref.hpp"
+#include "strata/nano/layer_api.hpp"
+#include "strata/nano/scratch.hpp"
+#include "strata/nano/weights.hpp"
+#include "strata/kernels/window_limits.hpp"
+
+#include "nano_kernels.cuh"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#pragma clang fp contract(fast) reciprocal(on)
+
+namespace strata::nano {
+
+using namespace strata::nano::nk;
+
+namespace {
+
+using bf = __nv_bfloat16;
+inline bf* B(uint16_t* p) { return reinterpret_cast<bf*>(p); }
+inline const bf* B(const uint16_t* p) { return reinterpret_cast<const bf*>(p); }
+
+constexpr int H = kHidden, R = kStreams;
+constexpr int kIdxTile = 32;   // UP GpuCtx::IDX_TILE
+
+NcLinearWeight lin(const QMat& m) {
+    NcLinearWeight w;
+    w.qtype = (m.type == kGgufF32) ? NcQuantType::F32 : NcQuantType::Q8_0;
+    w.raw = const_cast<uint8_t*>(m.d);
+    w.N = m.rows;
+    w.K = m.cols;
+    return w;
+}
+
+NanoLinBufs lin_bufs(Scratch& s) {
+    NanoLinBufs b;
+    b.deq = B(s.deq);
+    b.deq_elems = s.deq_elems;
+    b.f32 = s.lin_f32;
+    b.f32_elems = s.lin_f32_elems;
+    b.xq = s.lin_xq;
+    b.xq_bytes = s.lin_xq_bytes;
+    return b;
+}
+
+/// One block call's stream, scratch and BLAS handle (UP GpuCtx g).
+/// NANO: the Q8_0 linears run on the Qwen4 kernels (nano_q8_linear); the F32 ones (router, the MTP indexer.proj) and
+/// anything those do not take stay on UP's nc_linear.  `q_src`: the input whose q8_1 blocks lin_xq holds (T <= 8), so
+/// several projections of one input quantize it once.  Valid because within one block call no buffer is rewritten
+/// after a linear has read it (each stage writes its input, then only reads it); a new Run starts empty.
+struct Run {
+    cudaStream_t st;
+    Scratch& s;
+    cublasHandle_t h;
+    int T;
+    const bf* q_src = nullptr;
+    int q_K = 0;
+    void linear(const bf* A, const QMat& W, bf* C) {
+        const NcLinearWeight lw = lin(W);
+        const bool ready = T <= kNanoNarrowT && A == q_src && q_K == lw.K;
+        if (nano_q8_linear(A, lw, C, nullptr, T, lin_bufs(s), st, ready)) {
+            if (T <= kNanoNarrowT) { q_src = A; q_K = lw.K; }
+            return;
+        }
+        nc_linear(h, A, lw, C, T, B(s.deq), st, nullptr, s.act_q8, s.deq_elems);
+    }
+    void linear_f32(const bf* A, const QMat& W, float* C) {
+        const NcLinearWeight lw = lin(W);
+        if (nano_q8_linear(A, lw, nullptr, C, T, lin_bufs(s), st, T <= kNanoNarrowT && A == q_src && q_K == lw.K)) {
+            if (T <= kNanoNarrowT) { q_src = A; q_K = lw.K; }
+            return;
+        }
+        nc_linear_f32(h, A, lw, C, T, B(s.deq), st, nullptr, s.act_q8, s.deq_elems);
+    }
+};
+
+int wy_min_t() {   // UP run_gdp_mixer: STRATA_NC_GDP_WY_MIN_T, else 512 on sm >= 90 (HIP reports gfx12 as 120), else 2048
+    static const int env = []() {
+        const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
+        return (e && *e) ? std::atoi(e) : -1;
+    }();
+    if (env >= 0) return env;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return nc_device_sm_version(dev) >= 90 ? 512 : 2048;
+}
+
+// ---- UP run_gdp_mixer (nc_engine.cu:2134-2264), GGUF: neg_exp_a prebaked, householder-outer layout
+void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_in, bf* x_out, StateMode mode) {
+    Scratch& s = r.s;
+    const int T = r.T;
+    const int dq = kGdpQ, dk = kGdpK, dv = kGdpV, dg = kGdpO, dd = kGdpVHeads, db = kGdpBeta;
+    const bf* p_q = B(s.gdp_q);
+    const bf* p_k = B(s.gdp_k);
+    const bf* p_v = B(s.gdp_v);
+    const bf* p_g = B(s.gdp_gate);
+    const bf* p_d = B(s.gdp_decay);
+    const bf* p_b = B(s.gdp_beta);
+
+    const bool fused = (bool) w.in_fused;
+    if (fused) {   // UP fused_in_mode 6
+        r.linear(x_in, w.in_fused, B(s.gdp_fused));
+        if (T == 1) {
+            p_q = B(s.gdp_fused);
+            p_k = p_q + dq;
+            p_v = p_k + dk;
+            p_g = p_v + dv;
+            p_d = p_g + dg;
+            p_b = p_d + dd;
+        } else {
+            nc_split_6_bf16(B(s.gdp_fused), B(s.gdp_q), dq, B(s.gdp_k), dk, B(s.gdp_v), dv, B(s.gdp_gate), dg,
+                            B(s.gdp_decay), dd, B(s.gdp_beta), db, T, r.st);
+        }
+    } else {       // UP fused_in_mode 0
+        r.linear(x_in, w.wq, B(s.gdp_q));
+        r.linear(x_in, w.wk, B(s.gdp_k));
+        r.linear(x_in, w.wv, B(s.gdp_v));
+        r.linear(x_in, w.wgate, B(s.gdp_gate));
+        r.linear(x_in, w.walpha, B(s.gdp_decay));
+        r.linear(x_in, w.wbeta, B(s.gdp_beta));
+    }
+
+    const bool ro = (mode == StateMode::window_ro_save);
+    if (ro)   // NANO: the commit's replay inputs
+        nano_gdp_replay_pack(p_q, p_k, p_v, p_d, p_b, st.replay, st.replay_row0, T, dq, dk, dv, dd, db,
+                             (size_t) kGdpReplay.bytes_per_row(), r.st);
+
+    nc_gdp_conv1d_silu_qkv(p_q, B(s.gdp_q_c), B(st.conv_q), B(w.conv_q), dq, p_k, B(s.gdp_k_c), B(st.conv_k), B(w.conv_k), dk,
+                           p_v, B(s.gdp_v_c), B(st.conv_v), B(w.conv_v), dv, T, r.st, nullptr, nullptr, nullptr, ro);
+
+    const float lb = -1e30f;   // Nano: ssm.decay_lower_bound absent (UP cfg default)
+    const bool use_wy = !ro && T >= wy_min_t() && s.deq != nullptr;
+    if (!use_wy ||
+        !nc_gdp_wy_prefill(r.h, s.deq, s.deq_elems * sizeof(uint16_t), B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b,
+                           w.ssm_a, w.dt_bias, st.ssm, B(s.gdp_o), T, kGdpVHeads, lb, r.st, true, true)) {
+        nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b, w.ssm_a, w.dt_bias, st.ssm, B(s.gdp_o), T,
+                          kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, lb, r.st, nullptr, true, true, ro);
+    }
+
+    nc_gdp_o_norm_gated(B(s.gdp_o), p_g, B(w.ssm_norm), B(s.gdp_onorm), T, kGdpVHeads, kGdpVDim, kRmsEps, r.st, nullptr);
+    r.linear(B(s.gdp_onorm), w.wo, x_out);
+}
+
+// NANO: commit_replay - advance the GDP state over the first `keep` window rows from the saved replay inputs, with the
+// same conv + recurrence the update path runs (no projections, no output).
+void gdp_commit(Run& r, const GdpWeights& w, const GdpStateRef& st, int keep) {
+    Scratch& s = r.s;
+    const int dq = kGdpQ, dk = kGdpK, dv = kGdpV, dd = kGdpVHeads, db = kGdpBeta;
+    nano_gdp_replay_unpack(st.replay, st.replay_row0, keep, B(s.gdp_q), B(s.gdp_k), B(s.gdp_v), B(s.gdp_decay),
+                           B(s.gdp_beta), dq, dk, dv, dd, db, (size_t) kGdpReplay.bytes_per_row(), r.st);
+    nc_gdp_conv1d_silu_qkv(B(s.gdp_q), B(s.gdp_q_c), B(st.conv_q), B(w.conv_q), dq, B(s.gdp_k), B(s.gdp_k_c), B(st.conv_k),
+                           B(w.conv_k), dk, B(s.gdp_v), B(s.gdp_v_c), B(st.conv_v), B(w.conv_v), dv, keep, r.st);
+    nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), B(s.gdp_decay), B(s.gdp_beta), w.ssm_a, w.dt_bias, st.ssm,
+                      B(s.gdp_o), keep, kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, -1e30f, r.st, nullptr, true, true,
+                      false);
+}
+
+// ---- UP run_dsa_mixer (nc_engine.cu:2044-2132), bf16 KV; HIP: no tensor-core paths
+// NANO pos_d (captured windows): the position comes from pos_d[0] on the device.  Then the indexer always runs (scores
+// and ordered top-k over the capacity, nano_dsa_indexer_topk_dev) and the MQA kernel picks sparse vs dense on the device
+// (pos + T > 2048), so one graph serves every position; the outputs equal the host-pos0 path's bit for bit.
+void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in, bf* x_out, int pos_start,
+               const int32_t* pos_d) {
+    Scratch& s = r.s;
+    const int T = r.T;
+    const int q_dim = kDsaQ, kv_dim = kDsaKvHeads * kDsaHeadDim, idx_k_dim = kIdxDim, idx_w_dim = kIdxHeads;
+    const bf* p_q = B(s.dsa_q);
+    const bf* p_k = B(s.dsa_k);
+    const bf* p_v = B(s.dsa_v);
+    const bf* p_ik = B(s.idx_k);
+    const bf* p_iw = B(s.idx_w);
+
+    const bool fused = (bool) d.in_fused;   // UP fused_in_mode 5, else 0
+    if (fused) {
+        r.linear(x_in, d.in_fused, B(s.dsa_fused));
+        if (T == 1) {
+            p_q = B(s.dsa_fused);
+            p_k = p_q + q_dim;
+            p_v = p_k + kv_dim;
+            p_ik = p_v + kv_dim;
+            p_iw = p_ik + idx_k_dim;
+        } else {
+            nc_split_5_bf16(B(s.dsa_fused), B(s.dsa_q), q_dim, B(s.dsa_k), kv_dim, B(s.dsa_v), kv_dim, B(s.idx_k), idx_k_dim,
+                            B(s.idx_w), idx_w_dim, T, r.st);
+        }
+    } else {
+        r.linear(x_in, d.wq, B(s.dsa_q));
+        r.linear(x_in, d.wk, B(s.dsa_k));
+        r.linear(x_in, d.wv, B(s.dsa_v));
+        r.linear(x_in, d.idx_wk, B(s.idx_k));
+    }
+
+    nc_kv_cache_append(p_k, p_v, c.k, c.v, pos_start, T, kDsaHeadDim, r.st, NcKvType::BF16, pos_d);
+    nc_layernorm_bf16(p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(s.idx_kn), T, idx_k_dim, kDsaNormEps, r.st);
+    nc_idx_k_cache_append(B(s.idx_kn), B(c.idx_k), pos_start, T, idx_k_dim, r.st, pos_d);
+
+    const int32_t* sparse_ptr = nullptr;
+    if (pos_d) {   // NANO
+        if (!fused) r.linear(x_in, d.idx_proj, B(s.idx_w));
+        nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr);
+        r.linear(B(s.idx_qin), d.idx_wq_b, B(s.idx_q));
+        nano_dsa_indexer_topk_dev(B(s.idx_q), p_iw, B(c.idx_k), s.idx_scores, s.idx_topk, pos_d, T, (int) c.capacity, kIdxHeads, kIdxDim,
+                                  kIdxTopK, r.st);
+        sparse_ptr = s.idx_topk;
+    } else if (pos_start + T > kIdxTopK) {
+        if (!fused) r.linear(x_in, d.idx_proj, B(s.idx_w));
+        nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr);
+        r.linear(B(s.idx_qin), d.idx_wq_b, B(s.idx_q));
+        const int idx_q_stride = kIdxHeads * kIdxDim;
+        for (int t0 = 0; t0 < T; t0 += kIdxTile) {
+            const int tc = std::min(kIdxTile, T - t0);
+            nc_dsa_indexer_topk(B(s.idx_q) + (size_t) t0 * idx_q_stride, p_iw + (size_t) t0 * idx_w_dim, B(c.idx_k),
+                                s.idx_scores, s.idx_topk + (size_t) t0 * kIdxTopK, pos_start + t0, tc, kIdxHeads, kIdxDim,
+                                kIdxTopK, r.st, s.idx_topk_scratch, false);
+        }
+        sparse_ptr = s.idx_topk;
+    }
+
+    const int mqa_max_kv = sparse_ptr ? kIdxTopK : (pos_start + T);
+    const bool mqa_uses_merge = (T == 1 && mqa_max_kv >= 512);   // head_dim 256, 16 heads
+    (void) mqa_uses_merge;
+    nc_mqa_attention(p_q, c.k, c.v, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_start, T,
+                     kDsaHeads, kDsaHeadDim, r.st, nullptr, NcKvType::BF16, false, pos_d);
+    r.linear(B(s.dsa_o), d.wo, x_out);
+}
+
+// ---- UP queue_moe_router (nc_engine.cu:2281-2332): router + bias top-10 + latent_down (the host copies are the runner's)
+void moe_router(Run& r, const MoeWeights& m, const bf* shortcut_in) {
+    Scratch& s = r.s;
+    r.linear_f32(shortcut_in, m.router, s.router_logits);
+    nc_moe_router_topk(s.router_logits, m.exp_probs_b, s.topk_ids, s.topk_wts, r.T, kExperts, kTopK, kRoutedScale, true, r.st);
+    r.linear(shortcut_in, m.latent_down, B(s.latent_in));
+}
+
+// ---- UP queue_moe_shared (nc_engine.cu:2334-2342)
+void moe_shared(Run& r, const MoeWeights& m, const bf* ffn_in, bf* shared_out) {
+    Scratch& s = r.s;
+    r.linear(ffn_in, m.shared_up, B(s.shared_inter));
+    nc_clamped_relu2_inplace(B(s.shared_inter), (int64_t) r.T * kSharedFF, kClamp, r.st, nullptr, kSharedFF);
+    r.linear(B(s.shared_inter), m.shared_down, shared_out);
+}
+
+// ---- UP finish_moe_routed tail (nc_engine.cu:2974-2976): latent RMSNorm -> latent_up
+void moe_routed_up(Run& r, const MoeWeights& m, bf* routed_out) {
+    Scratch& s = r.s;
+    nc_rmsnorm_f32_to_bf16(s.latent_accum, B(m.routed_norm), B(s.latent_normed), r.T, kLatent, kRmsEps, r.st, nullptr);
+    r.linear(B(s.latent_normed), m.latent_up, routed_out);
+}
+
+ExpertCall expert_call(Run& r, int layer, int moe_ord) {
+    ExpertCall c;
+    c.layer = layer;
+    c.moe_ord = moe_ord;
+    c.T = r.T;
+    c.latent_in = r.s.latent_in;
+    c.ids = r.s.topk_ids;
+    c.weights = r.s.topk_wts;
+    c.latent_out = r.s.latent_accum;
+    c.stream = r.st;
+    return c;
+}
+
+bool check_common(Scratch* s, const LayerWeights* w, int T, std::string& err) {
+    if (s == nullptr || w == nullptr) { err = "nano::block: no scratch or weights"; return false; }
+    if (T < 1 || T > s->max_T) { err = "nano::block: T=" + std::to_string(T) + " outside 1.." + std::to_string(s->max_T); return false; }
+    return true;
+}
+
+}  // namespace
+
+bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode mode, std::string& err) {
+    if (!check_common(ctx.scratch, ctx.w, T, err)) return false;
+    if (ctx.pos_d != nullptr && row.mixer == Mixer::DSA &&
+        (T > strata::kernels::kVerifyNarrowT || ctx.dsa.capacity > ctx.scratch->max_ctx)) {
+        err = "nano::block: device positions need T <= 8 and a DSA capacity within the scratch's max_ctx";
+        return false;
+    }
+    if (ctx.streams.row_stride != kStreamFloatsPerToken) { err = "nano::block: streams must be contiguous [T][3][3072]"; return false; }
+    if (mode != StateMode::update && T > strata::kernels::kWindowMaxT) { err = "nano::block: window of " + std::to_string(T) + " rows"; return false; }
+    if (row.mixer == Mixer::DSA && mode != StateMode::commit_replay && !ctx.pos_d && pos0 + T > ctx.dsa.capacity) {
+        err = "nano::block: DSA cache too small";
+        return false;
+    }
+    const LayerWeights& w = *ctx.w;
+    Scratch& s = *ctx.scratch;
+    Run r{static_cast<cudaStream_t>(ctx.stream), s, static_cast<cublasHandle_t>(s.blas), T};
+
+    if (mode == StateMode::commit_replay) {   // NANO
+        if (row.mixer == Mixer::GDP) {
+            if (ctx.keep < 1 || ctx.keep > T) { err = "nano::block: commit keep out of range"; return false; }
+            gdp_commit(r, w.gdp, ctx.gdp, ctx.keep);
+        }
+        return true;
+    }
+    if (row.mixer == Mixer::GDP && mode == StateMode::window_ro_save && ctx.gdp.replay == nullptr) {
+        err = "nano::block: window_ro_save without a replay buffer";
+        return false;
+    }
+
+    float* streams = ctx.streams.d;
+    const bool pb = true;            // GGUF: read / write / mix vectors are prebaked
+    const float eps = kRmsEps;
+    ExpertCall call{};
+
+    // 1. MoE: router + latent_down on the PRE-mixer streams; the experts start
+    if (row.ffn == Ffn::MoE) {
+        nc_wide_read_rmsnorm(streams, w.moe.hc_moe_read, B(w.moe.pre_exp_norm), B(s.shortcut), T, H, R, eps, r.st, pb, nullptr);
+        moe_router(r, w.moe, B(s.shortcut));
+        call = expert_call(r, row.layer, row.moe_ord);
+        if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
+    }
+
+    // 2. mixer
+    nc_wide_read_rmsnorm(streams, w.attn.read, B(w.attn_norm), B(s.normed), T, H, R, eps, r.st, pb, nullptr);
+    if (row.mixer == Mixer::GDP) gdp_mixer(r, w.gdp, ctx.gdp, B(s.normed), B(s.mixer_out), mode);
+    else dsa_mixer(r, w.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, ctx.pos_d);
+    nc_wide_write(streams, B(s.mixer_out), nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, T, H, R, r.st, pb);
+
+    // 3. FFN
+    if (row.ffn == Ffn::Dense) {
+        nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
+        r.linear(B(s.ffn_in), w.dense.up, B(s.dense_inter));
+        nc_clamped_relu2_inplace(B(s.dense_inter), (int64_t) T * kDenseFF, kClamp, r.st, nullptr, kDenseFF);
+        r.linear(B(s.dense_inter), w.dense.down, B(s.ffn_out));
+        nc_wide_write(streams, B(s.ffn_out), nullptr, w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, pb);
+    } else if (row.ffn == Ffn::MoE) {
+        nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
+        moe_shared(r, w.moe, B(s.ffn_in), B(s.shared_out));
+        if (ctx.experts.finish && !ctx.experts.finish(ctx.experts.user, call, err)) return false;
+        moe_routed_up(r, w.moe, B(s.routed_out));
+        nc_wide_write(streams, B(s.routed_out), B(s.shared_out), w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, pb);
+    }
+    return true;
+}
+
+// ---- UP run_mtp_batch (nc_engine.cu:3009-3051)
+bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, std::string& err) { return mtp_block(ctx, T, pos0, nullptr, err); }
+
+bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::string& err) {
+    if (!check_common(ctx.scratch, ctx.w, T, err)) return false;
+    if (!pos_d && pos0 + T > ctx.dsa.capacity) { err = "nano::mtp_block: DSA cache too small"; return false; }
+    if (pos_d && (T > strata::kernels::kVerifyNarrowT || ctx.dsa.capacity > ctx.scratch->max_ctx)) {
+        err = "nano::mtp_block: device positions need T <= 8 and a DSA capacity within the scratch's max_ctx";
+        return false;
+    }
+    const LayerWeights& m = *ctx.w;
+    Scratch& s = *ctx.scratch;
+    Run r{static_cast<cudaStream_t>(ctx.stream), s, static_cast<cublasHandle_t>(s.blas), T};
+    const float eps = kRmsEps;
+
+    nc_rmsnorm_bf16(B(ctx.emb), B(m.enorm), B(s.normed), T, H, eps, r.st);
+    nc_rmsnorm_bf16(B(ctx.h_in), B(m.hnorm), B(s.ffn_in), T, H, eps, r.st);
+    nc_concat_bf16(B(s.normed), B(s.ffn_in), B(s.mtp_concat), T, H, r.st);
+    r.linear(B(s.mtp_concat), m.eh_proj, B(s.mtp_x));
+
+    cudaMemcpyAsync(s.mtp_res, s.mtp_x, (size_t) T * H * 2, cudaMemcpyDeviceToDevice, r.st);
+    nc_rmsnorm_bf16(B(s.mtp_x), B(m.attn_norm), B(s.normed), T, H, eps, r.st);
+
+    const bool has_sc = (m.moe.pre_exp_norm != nullptr);
+    ExpertCall call{};
+    if (has_sc) {
+        nc_rmsnorm_bf16(B(s.mtp_res), B(m.moe.pre_exp_norm), B(s.shortcut), T, H, eps, r.st);
+        moe_router(r, m.moe, B(s.shortcut));
+        call = expert_call(r, kLayers, kMoeLayers);
+        if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
+    }
+
+    dsa_mixer(r, m.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, pos_d);
+
+    nc_add_bf16(B(s.mtp_res), B(s.mixer_out), B(s.mtp_res), (int64_t) T * H, r.st);
+    nc_rmsnorm_bf16(B(s.mtp_res), B(m.ffn_norm), B(s.ffn_in), T, H, eps, r.st);
+    if (!has_sc) {
+        moe_router(r, m.moe, B(s.ffn_in));
+        call = expert_call(r, kLayers, kMoeLayers);
+        if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
+    }
+    moe_shared(r, m.moe, B(s.ffn_in), B(s.shared_out));
+    if (ctx.experts.finish && !ctx.experts.finish(ctx.experts.user, call, err)) return false;
+    moe_routed_up(r, m.moe, B(s.routed_out));
+
+    nc_add_bf16(B(s.routed_out), B(s.shared_out), B(s.ffn_out), (int64_t) T * H, r.st);
+    nc_add_bf16(B(s.mtp_res), B(s.ffn_out), B(s.mtp_res), (int64_t) T * H, r.st);
+    if (ctx.h_out != nullptr) nc_rmsnorm_bf16(B(s.mtp_res), B(m.shared_head_norm), B(ctx.h_out), T, H, eps, r.st);
+    return true;
+}
+
+// ---- UP nc_engine.cu:4545 (embedding -> 3 streams) and 4658-4661 (head read -> output_norm)
+void embed_to_streams(void* stream, const uint16_t* emb, float* streams, int T) {
+    nc_embed_to_wide_streams(B(emb), streams, T, H, R, static_cast<cudaStream_t>(stream));
+}
+
+void head_read(void* stream, const HeadWeights& hw, const float* streams, int T, uint16_t* out_h, uint8_t* out_act_q8) {
+    nc_wide_read_rmsnorm(streams, hw.hc_head_read, B(hw.output_norm), B(out_h), T, H, R, kRmsEps,
+                         static_cast<cudaStream_t>(stream), true, out_act_q8);
+}
+
+// ---- UP head matmul (nc_engine.cu:4713, 4870): nc_linear_f32 on the Q8_0 output, <= 6 rows per call
+bool head_logits(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t* h, const uint8_t* h_act_q8, int T,
+                 float* logits, std::string& err) {
+    if (!hw.output || T < 1) { err = "nano::head_logits: no output weight or T < 1"; return false; }
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    // NANO: the Qwen4 head path - native_mmvq on the Q8_0 output, up to 8 rows a call, FP32 logits straight from the
+    // kernel (h's q8_1 blocks quantized here; `h_act_q8`, UP's image, is not read)
+    bool done = true;
+    for (int m = 0; m < T && done; m += kNanoNarrowT) {
+        const int mc = std::min(kNanoNarrowT, T - m);
+        done = nano_q8_linear(B(h) + (size_t) m * H, lin(hw.output), nullptr, logits + (size_t) m * hw.output.rows, mc, lin_bufs(s), st);
+        if (!done && m > 0) { err = "nano::head_logits: the q8_1 path refused a later chunk"; return false; }
+    }
+    if (done) return true;
+    const size_t cb = nc_act_img_col_bytes(H);
+    for (int m = 0; m < T; m += 6) {
+        const int mc = std::min(6, T - m);
+        nc_linear_f32(static_cast<cublasHandle_t>(s.blas), B(h) + (size_t) m * H, lin(hw.output), logits + (size_t) m * hw.output.rows, mc,
+                      B(s.deq), st, h_act_q8 ? h_act_q8 + (size_t) m * cb : nullptr, s.act_q8, s.deq_elems);
+    }
+    return true;
+}
+
+// ---- Scratch (UP GpuCtx buffers, nc_engine.cu:3460-3540)
+namespace {
+struct Carve {
+    uint8_t* p;
+    size_t off = 0;
+    template <typename T> T* take(size_t n) {
+        off = (off + 255) & ~size_t(255);
+        T* r = p ? reinterpret_cast<T*>(p + off) : nullptr;
+        off += n * sizeof(T);
+        return r;
+    }
+};
+
+void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx) {
+    Carve c{base};
+    const size_t T = (size_t) Tm;
+    auto bf_ = [&](size_t n) { return c.take<uint16_t>(n); };
+    s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H); s.mixer_out = bf_(T * H);
+    s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
+    s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
+    // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace
+    const size_t max_q = (size_t) kGdpFusedRows * H;
+    const size_t f32_io = 2 * T * (size_t) (kDenseFF + H);
+    s.deq_elems = std::max(max_q, f32_io);
+    s.deq = bf_(s.deq_elems);
+    s.lin_f32_elems = std::min<size_t>(T, 1024) * (size_t) kGdpFusedRows;
+    s.lin_f32 = c.take<float>(s.lin_f32_elems);
+    s.lin_xq_bytes = std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) (kDenseFF / 32) * 36;
+    s.lin_xq = c.take<uint8_t>(s.lin_xq_bytes);
+    s.gdp_fused = bf_(T * kGdpFusedRows);
+    s.gdp_q = bf_(T * kGdpQ); s.gdp_k = bf_(T * kGdpK); s.gdp_v = bf_(T * kGdpV); s.gdp_gate = bf_(T * kGdpO);
+    s.gdp_decay = bf_(T * kGdpVHeads); s.gdp_beta = bf_(T * kGdpBeta);
+    s.gdp_q_c = bf_(T * kGdpQ); s.gdp_k_c = bf_(T * kGdpK); s.gdp_v_c = bf_(T * kGdpV);
+    s.gdp_o = bf_(T * kGdpO); s.gdp_onorm = bf_(T * kGdpO);
+    s.dsa_fused = bf_(T * kDsaFusedRows);
+    s.dsa_q = bf_(T * kDsaQ); s.dsa_k = bf_(T * kDsaHeadDim); s.dsa_v = bf_(T * kDsaHeadDim);
+    s.idx_k = bf_(T * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_kn = bf_(T * kIdxDim); s.idx_qin = bf_(T * H);
+    s.idx_q = bf_(T * kIdxHeads * kIdxDim); s.dsa_o = bf_(T * kDsaQ);
+    s.idx_scores = c.take<float>((size_t) std::min(Tm, kIdxTile) * (size_t) ctx);
+    s.idx_topk_scratch = c.take<uint32_t>(2052 + 2 * (size_t) ctx + 64);   // UP 2052 + ctx, + the ordered emission's block counts
+    s.idx_topk = c.take<int32_t>(T * kIdxTopK);
+    // split-KV partials: rows * heads * splits slots (32 splits for windows of <= 8 rows, 4 up to 16 rows)
+    const size_t split_slots = std::max<size_t>({(size_t) std::min(Tm, 8) * kDsaHeads * 32, (size_t) std::min(Tm, 16) * kDsaHeads * 4,
+                                                 (size_t) 64 * kDsaHeads});
+    s.attn_split_o = c.take<float>(split_slots * kDsaHeadDim);
+    s.attn_split_ml = c.take<float>(split_slots * 2);
+    s.dense_inter = bf_(T * kDenseFF); s.shared_inter = bf_(T * kSharedFF);
+    s.router_logits = c.take<float>(T * kExperts);
+    s.topk_ids = c.take<int32_t>(T * kTopK); s.topk_wts = c.take<float>(T * kTopK);
+    s.latent_in = bf_(T * kLatent); s.latent_accum = c.take<float>(T * kLatent); s.latent_normed = bf_(T * kLatent);
+    s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_x = bf_(T * H); s.mtp_res = bf_(T * H);
+    s.bytes = c.off;
+}
+}  // namespace
+
+size_t scratch_bytes(int max_T, int64_t max_ctx) {
+    Scratch s{};
+    carve(s, nullptr, max_T, max_ctx);
+    return s.bytes;
+}
+
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas) {
+    s = Scratch{};
+    s.max_T = max_T;
+    s.max_ctx = max_ctx;
+    const size_t bytes = scratch_bytes(max_T, max_ctx);
+    void* base = nullptr;
+    if (cudaMalloc(&base, bytes) != cudaSuccess) {
+        err = "nano scratch: cudaMalloc of " + std::to_string(bytes >> 20) + " MiB failed";
+        return false;
+    }
+    cudaMemset(base, 0, bytes);
+    s.base = base;
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx);
+    if (blas != nullptr) {
+        s.blas = blas;
+    } else {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { err = "nano scratch: BLAS handle"; scratch_destroy(s); return false; }
+        s.blas = h;
+        s.owns_blas = true;
+    }
+    return true;
+}
+
+bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas) {
+    const size_t need = scratch_bytes(max_T, max_ctx);
+    if (base == nullptr || bytes < need) { err = "nano scratch: the given region is too small"; return false; }
+    s = Scratch{};
+    s.max_T = max_T;
+    s.max_ctx = max_ctx;
+    cudaMemset(base, 0, need);
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx);
+    s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
+    if (blas != nullptr) {
+        s.blas = blas;
+    } else {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { err = "nano scratch: BLAS handle"; scratch_destroy(s); return false; }
+        s.blas = h;
+        s.owns_blas = true;
+    }
+    return true;
+}
+
+void scratch_destroy(Scratch& s) {
+    if (s.owns_blas && s.blas) cublasDestroy(static_cast<cublasHandle_t>(s.blas));
+    if (s.base) cudaFree(s.base);
+    s = Scratch{};
+}
+
+// ---- The reference ExpertRunner: UP's grouped MXFP4 kernels (nc_kernels.cu:3954-4140, 4621-4653) on UP's split
+// layout.  `begin` zeroes latent_out; `finish` reads the picks to the host (stream sync: not graph-capturable), groups
+// them per expert (<= 8 tokens a group, UP sync_and_dispatch_moe) and runs the grouped kernels.  WP3a replaces it.
+struct RefExpertRunner {
+    RefExpertTable table;
+    int max_T = 0;
+    GpuExpertGroup* d_groups = nullptr;
+    int32_t* d_tok = nullptr;
+    float* d_wt = nullptr;
+    uint16_t* d_inter = nullptr;
+    std::vector<int32_t> h_ids;
+    std::vector<float> h_wts;
+};
+
+namespace {
+bool ref_begin(void* user, const ExpertCall& c, std::string& err) {
+    (void) user;
+    (void) err;
+    cudaMemsetAsync(c.latent_out, 0, (size_t) c.T * kLatent * sizeof(float), static_cast<cudaStream_t>(c.stream));
+    return true;
+}
+
+bool ref_finish(void* user, const ExpertCall& c, std::string& err) {
+    auto* r = static_cast<RefExpertRunner*>(user);
+    cudaStream_t st = static_cast<cudaStream_t>(c.stream);
+    const int n = c.T * kTopK;
+    if (c.T > r->max_T) { err = "ref expert runner: T too large"; return false; }
+    const RefExpertSlab& sl = r->table.rows[c.moe_ord];
+    if (!sl.w1_packed) { err = "ref expert runner: row " + std::to_string(c.moe_ord) + " not loaded"; return false; }
+    cudaMemcpyAsync(r->h_ids.data(), c.ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(r->h_wts.data(), c.weights, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    std::vector<std::vector<std::pair<int32_t, float>>> per(kExperts);
+    for (int t = 0; t < c.T; ++t)
+        for (int k = 0; k < kTopK; ++k) {
+            const int e = r->h_ids[(size_t) t * kTopK + k];
+            if (e >= 0 && e < kExperts) per[(size_t) e].push_back({t, r->h_wts[(size_t) t * kTopK + k]});
+        }
+    std::vector<GpuExpertGroup> groups;
+    std::vector<int32_t> toks;
+    std::vector<float> wts;
+    for (int e = 0; e < kExperts; ++e) {
+        const auto& v = per[(size_t) e];
+        for (size_t i = 0; i < v.size(); i += 8) {
+            const int cnt = (int) std::min<size_t>(8, v.size() - i);
+            GpuExpertGroup g;
+            g.w1_packed = sl.w1_packed + (size_t) e * kRefW1Packed;
+            g.w1_scale = sl.w1_scale + (size_t) e * kRefW1Scale;
+            g.w2_packed = sl.w2_packed + (size_t) e * kRefW2Packed;
+            g.w2_scale = sl.w2_scale + (size_t) e * kRefW2Scale;
+            g.tok_offset = (int32_t) toks.size();
+            g.count = cnt;
+            groups.push_back(g);
+            for (int j = 0; j < cnt; ++j) { toks.push_back(v[i + j].first); wts.push_back(v[i + j].second); }
+        }
+    }
+    if (groups.empty()) return true;
+    cudaMemcpyAsync(r->d_groups, groups.data(), groups.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(r->d_tok, toks.data(), toks.size() * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(r->d_wt, wts.data(), wts.size() * 4, cudaMemcpyHostToDevice, st);
+    nc_mxfp4_experts_gpu_grouped(B(c.latent_in), r->d_groups, (int) groups.size(), r->d_tok, r->d_wt, B(r->d_inter), c.latent_out,
+                                 kLatent, kExpertFF, kClamp, st, false);
+    cudaStreamSynchronize(st);   // the host vectors above are freed on return
+    return true;
+}
+}  // namespace
+
+RefExpertRunner* ref_expert_runner_create(const RefExpertTable& table, int max_T, std::string& err) {
+    auto* r = new RefExpertRunner{};
+    r->table = table;
+    r->max_T = max_T;
+    const size_t n = (size_t) max_T * kTopK;
+    r->h_ids.resize(n);
+    r->h_wts.resize(n);
+    if (cudaMalloc(&r->d_groups, n * sizeof(GpuExpertGroup)) != cudaSuccess || cudaMalloc(&r->d_tok, n * 4) != cudaSuccess ||
+        cudaMalloc(&r->d_wt, n * 4) != cudaSuccess || cudaMalloc(&r->d_inter, n * kExpertFF * 2) != cudaSuccess) {
+        err = "ref expert runner: cudaMalloc";
+        ref_expert_runner_destroy(r);
+        return nullptr;
+    }
+    return r;
+}
+
+void ref_expert_runner_destroy(RefExpertRunner* r) {
+    if (!r) return;
+    cudaFree(r->d_groups);
+    cudaFree(r->d_tok);
+    cudaFree(r->d_wt);
+    cudaFree(r->d_inter);
+    delete r;
+}
+
+ExpertRunner ref_expert_runner(RefExpertRunner* r) {
+    ExpertRunner x;
+    x.user = r;
+    x.begin = ref_begin;
+    x.finish = ref_finish;
+    return x;
+}
+
+}  // namespace strata::nano

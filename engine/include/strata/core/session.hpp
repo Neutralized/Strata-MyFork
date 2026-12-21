@@ -17,6 +17,8 @@
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/nano/layer_api.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +27,67 @@
 #include <vector>
 
 namespace strata::core {
+
+/// NemoChonk-Nano (WP4): one sequence's state for the blocks of a stage [layer_lo, layer_hi), sized from nano/state.hpp.
+///   GDP layers (mixer_ord gdp_ord0 .. gdp_ord0 + gdp_n - 1): one contiguous row of kGdpState.bytes() per layer,
+///   ssm F32 [24][64][128] then conv bf16 q [3072][3] | k [9216][3] | v [4608][3].  The rows are SessionState::gdn_state
+///   (gdn_alloc = gdp_n), so the prefix cache's checkpoints copy them as the GDN rows they copy for Qwen.  Plus the verify
+///   windows' replay rows (2 x kWindowMaxT rows of kGdpReplay per layer: one slot per pipelined parity verifier).
+///   DSA layers (mixer_ord dsa_ord0 .. dsa_ord0 + dsa_n - 1): K, V bf16 [cells][256] and idx-K bf16 [cells][128], NoPE,
+///   one cell per token (no pooling, no indexer tail).  A rejected window row's cells are overwritten when the position
+///   is processed again, so nothing of DSA is snapshotted.  The Qwen fields of SessionState stay null in the Nano build.
+struct NanoSeqState {
+    int gdp_ord0 = 0, gdp_n = 0;
+    int dsa_ord0 = 0, dsa_n = 0;
+    int64_t cells = 0;
+    uint8_t* gdp_rows = nullptr;   ///< [gdp_n][kGdpState.bytes()]: ssm F32 then conv bf16
+    uint8_t* replay = nullptr;     ///< [gdp_n][kWindowMaxT][kGdpReplay.bytes_per_row()]
+    uint16_t* dsa_k = nullptr;     ///< [dsa_n][cells][256]
+    uint16_t* dsa_v = nullptr;     ///< [dsa_n][cells][256]
+    uint16_t* dsa_idx = nullptr;   ///< [dsa_n][cells][128]
+    static constexpr int64_t kReplayRows = 2 * strata::kernels::kWindowMaxT;   ///< two slots: the pipelined parities (Verifier::set_nano_replay_slot)
+    static constexpr int64_t kReplayLayerBytes = kReplayRows * strata::nano::kGdpReplay.bytes_per_row();
+    bool owns_gdp(int ord) const { return ord >= gdp_ord0 && ord < gdp_ord0 + gdp_n; }
+    bool owns_dsa(int ord) const { return ord >= dsa_ord0 && ord < dsa_ord0 + dsa_n; }
+    /// The block's view of GDP layer `ord` (a global mixer_ord this stage owns).
+    strata::nano::GdpStateRef gdp(int ord) const {
+        using namespace strata::nano;
+        GdpStateRef r;
+        const int64_t j = ord - gdp_ord0;
+        uint8_t* row = gdp_rows + j * kGdpState.bytes();
+        r.ssm = (float*) row;
+        uint16_t* c = (uint16_t*) (row + kGdpState.recurrent_floats * 4);
+        r.conv_q = c;
+        r.conv_k = c + kGdpState.conv_q_bf16;
+        r.conv_v = c + kGdpState.conv_q_bf16 + kGdpState.conv_k_bf16;
+        r.replay = replay + j * kReplayLayerBytes;
+        r.replay_row0 = 0;
+        return r;
+    }
+    /// The block's view of DSA layer `ord`.
+    strata::nano::DsaStateRef dsa(int ord) const {
+        using namespace strata::nano;
+        DsaStateRef r;
+        const int64_t j = ord - dsa_ord0;
+        r.k = dsa_k + j * cells * kDsaState.k_bf16_per_token;
+        r.v = dsa_v + j * cells * kDsaState.v_bf16_per_token;
+        r.idx_k = dsa_idx + j * cells * kDsaState.idx_bf16_per_token;
+        r.capacity = cells;
+        return r;
+    }
+};
+
+/// A DSA cache as the conversation snapshots see it (conversation_snapshot.cpp): all in VRAM, identity layout, one row
+/// per cell.  K and V in the pools' places, the indexer key (one bf16 row per cell, where QSA pools a block) in
+/// `k_scale`.  Only for the snapshots: no attention runs on this view.
+inline QsaState nano_dsa_kv_view(const strata::nano::DsaStateRef& d) {
+    QsaState q;
+    q.k_pool = d.k;
+    q.v_pool = d.v;
+    q.k_scale = d.idx_k;
+    q.max_cells = d.capacity;
+    return q;
+}
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
@@ -86,6 +149,8 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+
+    NanoSeqState nano;   ///< NemoChonk-Nano: the stage's GDP states and DSA caches (session_init)
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

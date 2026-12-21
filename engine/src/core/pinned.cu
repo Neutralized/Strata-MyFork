@@ -680,7 +680,9 @@ std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
 // So the alias range is reserved here (address space only, nothing committed), and a range whose alias already covers memory
 // in use is not kept: true when the alias is clear (or there is none), with its reservations added to `claims`.  A runtime that
 // reserves the alias itself would have every range refused here, and logged.
-bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string& why) {
+// `ours` (optional): reservations this engine already holds for ranges it keeps.  The aliases of the two cards can overlap, so a piece
+// reserved by us for another card's alias (there, or in `claims`) is covered, not memory in use (ported from our NemoChonk fork).
+bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string& why, const std::vector<void*>* ours = nullptr) {
     void* d = nullptr;
     if (cudaHostGetDevicePointer(&d, host, 0) != cudaSuccess || d == nullptr || d == host) {
         (void) cudaGetLastError();
@@ -710,7 +712,9 @@ bool claim_alias(void* host, uint64_t n, std::vector<void*>& claims, std::string
         const uint64_t idle_lo = g_idle_stack_lo.load(), idle_hi = g_idle_stack_hi.load();
         const bool held = mbi.State == MEM_RESERVE && std::binary_search(g_held.begin(), g_held.end(), (uint64_t) mbi.AllocationBase);
         const bool idle = mbi.State != MEM_FREE && idle_lo < idle_hi && (uint64_t) mbi.AllocationBase == idle_lo && re <= idle_hi;
-        if (held || idle) {
+        const auto has = [&](const std::vector<void*>& v) { return std::find(v.begin(), v.end(), mbi.AllocationBase) != v.end(); };
+        const bool own = ours != nullptr && mbi.State == MEM_RESERVE && (has(*ours) || has(claims) || has(got));
+        if (held || idle || own) {
             // held: main()'s reservation, kept for the life of the process.  idle: the first thread's stack, which only waits
             at = (uint64_t) mbi.BaseAddress + mbi.RegionSize;
             continue;
@@ -1024,7 +1028,7 @@ int unregister_arena_ranges() {
 }
 
 bool register_alias_claimed(void* p, uint64_t n, int read_dev, const uint8_t*& alias, std::vector<void*>& claims,
-                            std::string& why, bool* alias_refused) {
+                            std::string& why, bool* alias_refused, std::vector<HeldPin>* held) {
     alias = nullptr;
     if (alias_refused != nullptr) *alias_refused = false;
     int cur = 0;
@@ -1054,8 +1058,13 @@ bool register_alias_claimed(void* p, uint64_t n, int read_dev, const uint8_t*& a
         }
         if (std::find(seen.begin(), seen.end(), a) != seen.end()) continue;
         seen.push_back(a);
-        if (!claim_alias(p, n, got, why)) {
+        if (!claim_alias(p, n, got, why, &claims)) {
             (void) cudaSetDevice(read_dev);
+            if (held != nullptr) {   // #7724: kept registered (unused), so HIP does not hand the same alias to the next range
+                held->push_back(HeldPin{p, n, std::move(got)});
+                if (alias_refused != nullptr) *alias_refused = true;
+                return back(nullptr);
+            }
             (void) pin_unregister(p);       // the range first, then the reservations under its aliases (release_alias_claims)
             release_alias_claims(got);
             if (alias_refused != nullptr) *alias_refused = true;
@@ -1083,6 +1092,15 @@ void unregister_alias_claimed(void* p) {
 }
 
 void release_alias_claimed(std::vector<void*>& claims) { release_alias_claims(claims); }
+
+void drop_held_pins(std::vector<HeldPin>& held) {
+    for (HeldPin& h : held) {
+        (void) pin_unregister(h.p);      // the range first, then the reservations under its aliases
+        release_alias_claims(h.claims);
+    }
+    held.clear();
+    (void) cudaGetLastError();
+}
 
 PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, uniform_bounds(bytes, slice)) {
     if (slice_bytes) slice_bytes = slice;   // sliced registration: record the uniform size

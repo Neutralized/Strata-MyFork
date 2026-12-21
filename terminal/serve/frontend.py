@@ -215,8 +215,13 @@ def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
     global _FAMILY, _OFF_KWARGS
     _FAMILY = family
-    _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
+    _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"reasoning_effort": "none"} if family == "nano" \
+        else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "nano":                                     # NemoChonk-Nano (serve/nano_dialect.py): the word as given, as upstream takes it
+        EFFORT.update({"none": None, "off": None, "disabled": None, "false": None,
+                       **{w: w for w in ("low", "medium", "high", "xhigh", "max")}})
+        return
     if family == "hy4-flash":
         EFFORT.update(EFFORT_HY4_FLASH)
         return
@@ -251,6 +256,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "nano":
+        from serve import nano_dialect
+        return nano_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -278,6 +286,9 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    if _FAMILY == "nano":                                    # NemoChonk-Nano: effort "none" is no thinking (serve/nano_dialect.py)
+        from serve import nano_dialect
+        return nano_dialect.thinking_enabled(kwargs)
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 

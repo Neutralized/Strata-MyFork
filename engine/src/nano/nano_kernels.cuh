@@ -1,0 +1,233 @@
+// src/nano/nano_kernels.cuh - the layer kernels of NemoChonk-Nano (src/nano/nano_kernels.cu), ported from the unmodified
+// upstream engine src-nemochonk-base/engine/src/nemochonk (UP) nc_kernels.cuh / nc_gguf.hpp.  Declarations and types are
+// UP's (namespace strata::nano::nk instead of strata::nemochonk), trimmed to what Nano's blocks call.
+#pragma once
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+// ---- bf16 type names (UP include/strata/hip_compat/cuda_bf16.h; the main engine's hip_compat has no cuda_bf16.h)
+#if defined(STRATA_USE_HIP)
+#pragma push_macro("__shfl_xor_sync")
+#pragma push_macro("__shfl_down_sync")
+#pragma push_macro("__shfl_up_sync")
+#pragma push_macro("__shfl_sync")
+#undef __shfl_xor_sync
+#undef __shfl_down_sync
+#undef __shfl_up_sync
+#undef __shfl_sync
+#include <hip/hip_bf16.h>
+#pragma pop_macro("__shfl_sync")
+#pragma pop_macro("__shfl_up_sync")
+#pragma pop_macro("__shfl_down_sync")
+#pragma pop_macro("__shfl_xor_sync")
+typedef __hip_bfloat16 __nv_bfloat16;
+typedef __hip_bfloat162 __nv_bfloat162;
+#ifndef CUBLAS_GEMM_DEFAULT_TENSOR_OP
+#define CUBLAS_GEMM_DEFAULT_TENSOR_OP CUBLAS_GEMM_DEFAULT   // UP hip_compat: no separate tensor-op algo on AMD
+#endif
+#else
+#include <cuda_bf16.h>
+#endif
+
+namespace strata::nano::nk {
+
+// ---- UP nc_gguf.hpp:26-47 (the dense types Nano's GGUF uses: Q8_0, F32 router, BF16 caches)
+enum class NcQuantType : uint8_t {
+    BF16 = 0,
+    F32 = 2,
+    Q8_0 = 4,   // 32 elems, 34 B
+    UNKNOWN = 255
+};
+inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept { return qt == NcQuantType::Q8_0; }
+
+bool nc_device_has_bf16_tc(int dev_id);
+bool nc_use_fp32_prefill(int dev_id);
+int nc_device_sm_version(int dev_id);
+
+inline void nc_check_cublas(cublasStatus_t st, const char* where) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[nano] FATAL cuBLAS error %d in %s\n", (int) st, where);
+        std::fflush(stderr);
+        std::abort();
+    }
+}
+
+// Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])
+inline size_t nc_act_img_dsz(int K) noexcept { return ((((size_t) (K >> 5)) * 4u) + 15u) & ~size_t(15); }
+inline size_t nc_act_img_col_bytes(int K) noexcept { return (size_t) K + 2u * nc_act_img_dsz(K); }
+
+// ---- Wide residual (3 FP32 streams)
+void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams, int T, int H, int R, cudaStream_t stream);
+void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                          int T, int H, int R, float eps, cudaStream_t stream, bool prebaked = false,
+                          uint8_t* out_act_q8 = nullptr);
+void nc_wide_write(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
+                   const float* d_ret_param, float max_forget, int T, int H, int R, cudaStream_t stream,
+                   bool prebaked = false);
+
+// ---- Norms, activations, elementwise, splitters
+void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
+                     cudaStream_t stream);
+void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
+                            cudaStream_t stream, uint8_t* out_act_q8 = nullptr);
+void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w, const __nv_bfloat16* b, __nv_bfloat16* out, int T,
+                       int H, float eps, cudaStream_t stream, uint8_t* out_act_q8 = nullptr);
+void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cudaStream_t stream,
+                              uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
+void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n, cudaStream_t stream);
+void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
+void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream, uint8_t* out_act_q8 = nullptr,
+                    int K_per_tok = 0);
+void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int T, int H, cudaStream_t stream);
+void nc_split_6_bf16(const __nv_bfloat16* fused, __nv_bfloat16* o0, int d0, __nv_bfloat16* o1, int d1, __nv_bfloat16* o2,
+                     int d2, __nv_bfloat16* o3, int d3, __nv_bfloat16* o4, int d4, __nv_bfloat16* o5, int d5, int T,
+                     cudaStream_t stream);
+void nc_split_5_bf16(const __nv_bfloat16* fused, __nv_bfloat16* o0, int d0, __nv_bfloat16* o1, int d1, __nv_bfloat16* o2,
+                     int d2, __nv_bfloat16* o3, int d3, __nv_bfloat16* o4, int d4, int T, cudaStream_t stream);
+void nc_split_4_bf16(const __nv_bfloat16* fused, __nv_bfloat16* o0, int d0, __nv_bfloat16* o1, int d1, __nv_bfloat16* o2,
+                     int d2, __nv_bfloat16* o3, int d3, int T, cudaStream_t stream);
+void nc_split_2_bf16(const __nv_bfloat16* fused, __nv_bfloat16* o0, int d0, __nv_bfloat16* o1, int d1, int T,
+                     cudaStream_t stream);
+
+// ---- Dense linears (UP NcLinearWeight: Q8_0 raw rows, F32 rows, or BF16; `bf16` = an optional dequantized prompt cache)
+void nc_bf16_linear(cublasHandle_t handle, const __nv_bfloat16* A, const __nv_bfloat16* W, __nv_bfloat16* C, int M, int N,
+                    int K, cudaStream_t stream, __nv_bfloat16* sm75_scratch = nullptr);
+void nc_bf16_linear_f32(cublasHandle_t handle, const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K,
+                        cudaStream_t stream, __nv_bfloat16* sm75_scratch = nullptr);
+
+struct NcLinearWeight {
+    NcQuantType qtype = NcQuantType::BF16;
+    __nv_bfloat16* bf16 = nullptr;   // [N, K] BF16 when qtype == BF16, or the dequantized cache of a Q8_0 weight
+    uint8_t* raw = nullptr;          // [N, row_bytes] for F32 / Q8_0
+    int N = 0;
+    int K = 0;
+};
+
+void nc_linear(cublasHandle_t handle, const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, int M,
+               __nv_bfloat16* scratch, cudaStream_t stream, const uint8_t* A_act_img = nullptr,
+               uint8_t* act_scratch = nullptr, size_t scratch_elems = 0);
+void nc_linear_f32(cublasHandle_t handle, const __nv_bfloat16* A, const NcLinearWeight& W, float* C, int M,
+                   __nv_bfloat16* scratch, cudaStream_t stream, const uint8_t* A_act_img = nullptr,
+                   uint8_t* act_scratch = nullptr, size_t scratch_elems = 0);
+bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
+void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
+void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img, int M, int K, cudaStream_t stream);
+void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst, int64_t total_elems, cudaStream_t stream);
+void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst, int64_t total_elems, cudaStream_t stream);
+void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t total_elems, cudaStream_t stream);
+void nc_kquant_linear(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* A_act_img, const NcLinearWeight& W,
+                      __nv_bfloat16* C, int M, __nv_bfloat16* deq_scratch, uint8_t* act_scratch, cudaStream_t stream,
+                      size_t scratch_elems = 0);
+void nc_kquant_linear_f32(cublasHandle_t handle, const __nv_bfloat16* A, const uint8_t* A_act_img, const NcLinearWeight& W,
+                          float* C, int M, __nv_bfloat16* deq_scratch, uint8_t* act_scratch, cudaStream_t stream,
+                          size_t scratch_elems = 0);
+
+// ---- NANO: dense Q8_0 linears on the Qwen4 engine's kernels (nano_kernels.cu, end): native_mmvq for T <= 8, dequant_bf16 +
+// strata_wmma_gemm_bf16 (STRATA_WMMA_GEMM) above.  false = not taken (F32 weight, no WMMA, too small a scratch): run nc_linear.
+inline constexpr int kNanoNarrowT = 8;            ///< strata::kernels::kVerifyNarrowT, native_mmvq's column limit
+struct NanoLinBufs {
+    __nv_bfloat16* deq = nullptr;   ///< bf16 weight scratch (row slices when N * K is larger)
+    size_t deq_elems = 0;
+    float* f32 = nullptr;           ///< FP32 product rows before the bf16 rounding (row tiles when T * N is larger)
+    size_t f32_elems = 0;
+    void* xq = nullptr;             ///< q8_1 blocks of up to 8 activation rows
+    size_t xq_bytes = 0;
+};
+/// `C` (bf16 [T][N]) or, when `Cf` is given, FP32 [T][N] straight from the kernels.  `xq_ready`: b.xq already holds A's
+/// q8_1 blocks (T <= 8, the same input as the previous call).
+bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
+                    cudaStream_t stream, bool xq_ready = false);
+void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream);
+/// -1 (default): T <= 8 native_mmvq, larger T the WMMA GEMM when STRATA_WMMA_GEMM is on; 0: UP's path everywhere (tests);
+/// 1: the Qwen4 kernels everywhere (tests).
+void nano_linear_set_mode(int mode);
+int nano_linear_mode();
+
+// ---- GDP.  NANO: `ro` (StateMode::window_ro_save) reads the conv / ssm state and never writes it.
+void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out, __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,
+                        int T, int C, cudaStream_t stream, __nv_bfloat16* conv_hist = nullptr);
+void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                            int dq, const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st,
+                            const __nv_bfloat16* k_w, int dk, const __nv_bfloat16* v_in, __nv_bfloat16* v_out,
+                            __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv, int T, cudaStream_t stream,
+                            __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr,
+                            __nv_bfloat16* v_hist = nullptr, bool ro = false);
+void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                       const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log,
+                       const float* dt_bias, float* ssm_state, __nv_bfloat16* out, int T, int n_heads, int dk, int dv,
+                       int n_hh, float decay_lower_bound, cudaStream_t stream, float* ssm_hist = nullptr,
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false, bool ro = false);
+size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
+bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes, const __nv_bfloat16* q,
+                       const __nv_bfloat16* k, const __nv_bfloat16* v, const __nv_bfloat16* decay_raw,
+                       const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias, float* ssm_state,
+                       __nv_bfloat16* out, int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false);
+void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z, const __nv_bfloat16* w, __nv_bfloat16* out, int T,
+                         int n_heads, int head_v_dim, float eps, cudaStream_t stream, uint8_t* out_act_q8 = nullptr);
+void nano_gdp_replay_pack(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                          const __nv_bfloat16* decay, const __nv_bfloat16* beta, void* replay, int row0, int T, int dq,
+                          int dk, int dv, int dd, int db, size_t row_bytes, cudaStream_t stream);
+void nano_gdp_replay_unpack(const void* replay, int row0, int T, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
+                            __nv_bfloat16* decay, __nv_bfloat16* beta, int dq, int dk, int dv, int dd, int db,
+                            size_t row_bytes, cudaStream_t stream);
+
+// ---- DSA
+enum class NcKvType : uint8_t { BF16 = 0, Q8_0 = 1, Q4_0 = 2 };
+void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v, void* k_cache, void* v_cache, int pos_start, int T,
+                        int head_dim, cudaStream_t stream, NcKvType kv_type = NcKvType::BF16,
+                        const int32_t* pos_d = nullptr);
+void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache, int pos_start, int T, int idx_dim,
+                           cudaStream_t stream, const int32_t* pos_d = nullptr);
+void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache,
+                         float* score_scratch, int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                         cudaStream_t stream, uint32_t* topk_scratch = nullptr, bool use_tc = false,
+                         bool scores_only = false);
+/// NANO: the top-k selection over scores already in `score_scratch` ([T][pos_start + T], row t causal to pos_start + t),
+/// index-ordered and deterministic (ties at the threshold: lowest positions first).
+/// NANO: scores + ordered top-k with the position read from pos_d[0] (rows pos_d[0] + t); grid sizes from `capacity`
+/// (score row stride = capacity).  For captured windows.
+void nano_dsa_indexer_topk_dev(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache,
+                               float* score_scratch, int32_t* topk_out, const int32_t* pos_d, int T, int capacity, int idx_heads,
+                               int idx_dim, int topk, cudaStream_t stream);
+void nano_dsa_topk_select(float* score_scratch, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t stream,
+                          uint32_t* topk_scratch);
+void nc_mqa_attention(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk,
+                      __nv_bfloat16* out, float* split_out_scratch, float* split_ml_scratch, int pos_start, int T,
+                      int n_heads, int head_dim, cudaStream_t stream, uint8_t* out_act_q8 = nullptr,
+                      NcKvType kv_type = NcKvType::BF16, bool use_tc = false,
+                      const int32_t* pos_d = nullptr);
+
+// ---- Router and the reference MXFP4 experts (split OCP layout: packed [rows][K/2] + UE8M0 scales [rows][K/32])
+void nc_moe_router_topk(const float* router_logits, const float* router_biases, int32_t* topk_ids, float* topk_weights, int T,
+                        int E, int K, float routed_scale, bool bias_in_score_space, cudaStream_t stream);
+
+struct GpuExpertGroup {
+    const uint8_t* w1_packed;
+    const uint8_t* w1_scale;
+    const uint8_t* w2_packed;
+    const uint8_t* w2_scale;
+    int32_t tok_offset;
+    int32_t count;   // 1..8 tokens in this group
+};
+void nc_mxfp4_experts_gpu_batched(const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs,
+                                  const uint8_t* const* d_s1_ptrs, const uint8_t* const* d_w2_ptrs,
+                                  const uint8_t* const* d_s2_ptrs, const int32_t* d_tok_idx, const float* d_weights,
+                                  __nv_bfloat16* inter_scratch, float* latent_accum, int n_tasks, int latent_dim,
+                                  int inter_dim, float clamp_scale, cudaStream_t stream);
+void nc_mxfp4_w1_act_grouped(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups,
+                             const int32_t* d_group_tok_ids, __nv_bfloat16* inter_out, int latent_dim, int inter_dim,
+                             float clamp_scale, cudaStream_t stream);
+void nc_mxfp4_experts_gpu_grouped(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups,
+                                  const int32_t* d_group_tok_ids, const float* d_group_weights, __nv_bfloat16* inter_scratch,
+                                  float* latent_accum, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
+                                  bool use_tc = false);
+
+}  // namespace strata::nano::nk

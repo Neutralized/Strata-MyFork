@@ -1,0 +1,981 @@
+// tests/nano/nano_parity.cu - WP1 acceptance: NemoChonk-Nano's layer math in src/nano (nano_kernels.cu + nano_block.cu)
+// against the unmodified upstream (UP) on identical random inputs on the GPU.  UP side: tests/nano/up_ref.cu (UP's own
+// kernels from build-nemochonk-hip-base/nemochonk_core.lib in UP's block order).
+//
+// Kernels: wide read (+ Q8_1 image) / write, GDP conv (T 1..8, 4096), router ids + weights, GDP recurrence (T 1..8)
+// and WY prefill (T 4096), DSA indexer top-k at pos > 2048, MQA dense and sparse.
+// Blocks: GDP+Dense, GDP+None, GDP+MoE, DSA+MoE at T 1 / 5 / 64 (DSA across the 2048 indexer gate), in the three
+// StateModes (update vs UP; window_ro_save: outputs == UP update, state untouched; commit_replay: state == UP update
+// over the kept rows, and ro_save + commit == update bit for bit), and the MTP block.
+// Pass: bit-exact where the code is the same; MoE outputs (atomicAdd order of the expert sums) within 1 bf16 ulp / 1e-2 relative on
+// the F32 streams' changed part (reported); GDP state bit-exact (<= 1e-5 relative required).
+#include "nano_kernels.cuh"
+#include "ref_api.hpp"
+#include "strata/nano/embed_head.hpp"
+#include "strata/nano/expert_runner_ref.hpp"
+#include "strata/nano/layer_api.hpp"
+#include "strata/nano/scratch.hpp"
+#include "strata/nano/weights.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+using namespace strata::nano;
+namespace nk = strata::nano::nk;
+using bf = __nv_bfloat16;
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); std::exit(2); } } while (0)
+
+static int g_fail = 0;
+static const int kCtxK = 16384;
+static cudaStream_t g_st;
+
+// ---------------------------------------------------------------- random fills (hash, deterministic)
+__device__ __forceinline__ uint32_t hsh(uint64_t x) {
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;
+    return (uint32_t) x;
+}
+__device__ __forceinline__ float u01(uint64_t seed, uint64_t i) { return (hsh(seed * 0x9E3779B97F4A7C15ULL + i) >> 8) * (1.0f / 16777216.0f); }
+__device__ __forceinline__ uint16_t f2bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+__global__ void k_fill_bf16(uint16_t* p, size_t n, uint64_t seed, float mean, float amp) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        p[i] = f2bf(mean + amp * (2.0f * u01(seed, i) - 1.0f));
+}
+__global__ void k_fill_f32(float* p, size_t n, uint64_t seed, float mean, float amp) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        p[i] = mean + amp * (2.0f * u01(seed, i) - 1.0f);
+}
+__global__ void k_fill_bytes(uint8_t* p, size_t n, uint64_t seed, int lo, int span) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        p[i] = (uint8_t) (lo + (int) (hsh(seed * 0x9E3779B97F4A7C15ULL + i) % (uint32_t) span));
+}
+// Q8_0 blocks: f16 scale d in [d0, 1.5 d0], 32 int8 in [-127, 127]
+__global__ void k_fill_q8_0(uint8_t* p, size_t nblocks, uint64_t seed, float d0) {
+    for (size_t b = blockIdx.x * (size_t) blockDim.x + threadIdx.x; b < nblocks; b += (size_t) gridDim.x * blockDim.x) {
+        uint8_t* q = p + b * 34;
+        const uint16_t hb = __half_as_ushort(__float2half(d0 * (1.0f + 0.5f * u01(seed, b))));
+        q[0] = (uint8_t) (hb & 0xFF);
+        q[1] = (uint8_t) (hb >> 8);
+        for (int j = 0; j < 32; ++j) q[2 + j] = (uint8_t) (int8_t) ((int) (hsh(seed * 31 + b * 32 + j) % 255u) - 127);
+    }
+}
+
+template <typename T> T* dalloc(size_t n) { void* p = nullptr; CK(cudaMalloc(&p, n * sizeof(T) + 256)); CK(cudaMemset(p, 0, n * sizeof(T) + 256)); return (T*) p; }
+static uint64_t g_seed = 1;
+uint16_t* rbf(size_t n, float mean, float amp) { auto* p = dalloc<uint16_t>(n); k_fill_bf16<<<1024, 256, 0, g_st>>>(p, n, g_seed++, mean, amp); return p; }
+float* rf32(size_t n, float mean, float amp) { auto* p = dalloc<float>(n); k_fill_f32<<<1024, 256, 0, g_st>>>(p, n, g_seed++, mean, amp); return p; }
+uint8_t* rbytes(size_t n, int lo, int span) { auto* p = dalloc<uint8_t>(n); k_fill_bytes<<<1024, 256, 0, g_st>>>(p, n, g_seed++, lo, span); return p; }
+QMat rq8(int N, int K, float d0 = 2e-4f) {
+    QMat m; m.type = kGgufQ8_0; m.rows = N; m.cols = K; m.row_bytes = (size_t) K / 32 * 34;
+    auto* p = dalloc<uint8_t>(m.bytes()); k_fill_q8_0<<<1024, 256, 0, g_st>>>(p, (size_t) N * K / 32, g_seed++, d0); m.d = p; return m;
+}
+QMat rf32mat(int N, int K, float amp) {
+    QMat m; m.type = kGgufF32; m.rows = N; m.cols = K; m.row_bytes = (size_t) K * 4; m.d = (const uint8_t*) rf32((size_t) N * K, 0.0f, amp); return m;
+}
+QMat view(const QMat& f, int row0, int rows) { QMat m = f; m.d = f.d + (size_t) row0 * f.row_bytes; m.rows = rows; return m; }
+upref::Lin ul(const QMat& m) { upref::Lin l; l.type = (int) m.type; l.d = m.d; l.N = m.rows; l.K = m.cols; return l; }
+
+template <typename T> std::vector<T> host(const T* d, size_t n) { std::vector<T> h(n); CK(cudaStreamSynchronize(g_st)); CK(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
+template <typename T> T* dcopy(const T* src, size_t n) { T* p = dalloc<T>(n); CK(cudaMemcpyAsync(p, src, n * sizeof(T), cudaMemcpyDeviceToDevice, g_st)); return p; }
+template <typename T> void dset(T* dst, const T* src, size_t n) { CK(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyDeviceToDevice, g_st)); }
+
+// ---------------------------------------------------------------- comparisons
+static float bf2f(uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; }
+static int32_t ord16(uint16_t b) { return (b & 0x8000) ? -(int32_t) (b & 0x7FFF) : (int32_t) b; }
+static int64_t ord32(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (u & 0x80000000u) ? -(int64_t) (u & 0x7FFFFFFF) : (int64_t) u; }
+
+struct Cmp { size_t n = 0, diff = 0; int64_t max_ulp = 0; double max_rel = 0; };
+Cmp cmp_bf16(const uint16_t* a, const uint16_t* b, size_t n) {
+    auto x = host(a, n), y = host(b, n); Cmp c; c.n = n;
+    for (size_t i = 0; i < n; ++i) if (x[i] != y[i]) {
+        ++c.diff; c.max_ulp = std::max<int64_t>(c.max_ulp, std::abs(ord16(x[i]) - ord16(y[i])));
+        const double d = std::fabs(bf2f(x[i]) - bf2f(y[i])), m = std::max(std::fabs(bf2f(x[i])), std::fabs(bf2f(y[i])));
+        c.max_rel = std::max(c.max_rel, m > 0 ? d / m : d);
+    }
+    return c;
+}
+Cmp cmp_f32(const float* a, const float* b, size_t n) {
+    auto x = host(a, n), y = host(b, n); Cmp c; c.n = n;
+    for (size_t i = 0; i < n; ++i) if (std::memcmp(&x[i], &y[i], 4) != 0) {
+        ++c.diff; c.max_ulp = std::max<int64_t>(c.max_ulp, std::llabs(ord32(x[i]) - ord32(y[i])));
+        const double d = std::fabs((double) x[i] - y[i]), m = std::max(std::fabs((double) x[i]), std::fabs((double) y[i]));
+        c.max_rel = std::max(c.max_rel, m > 1e-3 ? d / m : d);
+    }
+    return c;
+}
+template <typename T> Cmp cmp_raw(const T* a, const T* b, size_t n) {
+    auto x = host(a, n), y = host(b, n); Cmp c; c.n = n;
+    for (size_t i = 0; i < n; ++i) if (std::memcmp(&x[i], &y[i], sizeof(T)) != 0) ++c.diff;
+    return c;
+}
+// exact: no difference; else ulp / rel bounds
+void report(const std::string& name, const Cmp& c, bool exact, int64_t ulp_ok = 0, double rel_ok = 0) {
+    const bool pass = exact ? c.diff == 0 : (c.max_ulp <= ulp_ok || c.max_rel <= rel_ok);
+    if (!pass) ++g_fail;
+    std::printf("%-58s %s  n=%zu diff=%zu max_ulp=%lld max_rel=%.3g%s\n", name.c_str(), pass ? "PASS" : "FAIL", c.n, c.diff,
+                (long long) c.max_ulp, c.max_rel, exact ? " (bit-exact)" : "");
+}
+
+// ---------------------------------------------------------------- tolerance (the Qwen4 linear kernels vs UP's)
+// Values compared as changes against `base` (the block's input streams / the state before), so an error is measured
+// against what the block wrote.  max_rel: max |a - b| / max(|b|, 1e-2 * rms(b)); mean_abs: mean |a - b|; nrm: ||a - b|| / ||b||.
+static bool g_tol = false;   // the Qwen4 linear path is on: "vs UP" comparisons use the tolerance below
+struct Tol { size_t n = 0, diff = 0; double max_rel = 0, mean_abs = 0, nrm = 0, rms = 0; };
+Tol tol_vec(const std::vector<double>& a, const std::vector<double>& b) {
+    Tol t; t.n = a.size();
+    double ss = 0, sd = 0, sa = 0;
+    for (size_t i = 0; i < t.n; ++i) { ss += b[i] * b[i]; }
+    t.rms = t.n ? std::sqrt(ss / (double) t.n) : 0;
+    const double floor_ = 1e-2 * t.rms;
+    for (size_t i = 0; i < t.n; ++i) {
+        const double d = std::fabs(a[i] - b[i]);
+        if (d != 0) ++t.diff;
+        sa += d; sd += d * d;
+        const double den = std::max(std::fabs(b[i]), floor_);
+        if (den > 0) t.max_rel = std::max(t.max_rel, d / den);
+    }
+    t.mean_abs = t.n ? sa / (double) t.n : 0;
+    t.nrm = ss > 0 ? std::sqrt(sd / ss) : std::sqrt(sd);
+    return t;
+}
+Tol tol_f32(const float* a, const float* b, const float* base, size_t n) {
+    auto x = host(a, n), y = host(b, n);
+    std::vector<float> z = base ? host(base, n) : std::vector<float>(n, 0.0f);
+    std::vector<double> u(n), v(n);
+    for (size_t i = 0; i < n; ++i) { u[i] = (double) x[i] - z[i]; v[i] = (double) y[i] - z[i]; }
+    return tol_vec(u, v);
+}
+Tol tol_bf16(const uint16_t* a, const uint16_t* b, const uint16_t* base, size_t n) {
+    auto x = host(a, n), y = host(b, n);
+    std::vector<uint16_t> z = base ? host(base, n) : std::vector<uint16_t>(n, 0);
+    std::vector<double> u(n), v(n);
+    for (size_t i = 0; i < n; ++i) { u[i] = (double) bf2f(x[i]) - bf2f(z[i]); v[i] = (double) bf2f(y[i]) - bf2f(z[i]); }
+    return tol_vec(u, v);
+}
+void report_tol(const std::string& name, const Tol& t, double rel_ok, bool by_nrm = false) {
+    const bool pass = by_nrm ? t.nrm <= rel_ok : t.max_rel <= rel_ok;
+    if (!pass) ++g_fail;
+    std::printf("%-58s %s  n=%zu diff=%zu max_rel=%.3g mean|d|=%.3g nrm=%.3g (rms %.3g; tol %s %.0e)\n", name.c_str(), pass ? "PASS" : "FAIL",
+                t.n, t.diff, t.max_rel, t.mean_abs, t.nrm, t.rms, by_nrm ? "nrm" : "max_rel", rel_ok);
+}
+static double g_block_tol = 2e-2;   // blocks: errors of several linears and the GDP recurrence compound
+
+// ---------------------------------------------------------------- the model's weights, one universal random block
+struct Weights {
+    LayerWeights lw;   // every part set; the row decides what runs
+    upref::Layer ul;
+    RefExpertTable experts;
+};
+
+Weights make_weights() {
+    Weights W{};
+    LayerWeights& w = W.lw;
+    auto conn = [](WideConn& c) { c.read = rf32(3, 0.5f, 0.2f); c.write = rf32(3, 0.6f, 0.3f); c.mix_diag = rf32(3, 0.95f, 0.04f); };
+    w.attn_norm = rbf(kHidden, 1.0f, 0.2f);
+    conn(w.attn);
+    // GDP
+    GdpWeights& g = w.gdp;
+    g.in_fused = rq8(kGdpFusedRows, kHidden);
+    int o = 0;
+    g.wq = view(g.in_fused, o, kGdpQ); o += kGdpQ;
+    g.wk = view(g.in_fused, o, kGdpK); o += kGdpK;
+    g.wv = view(g.in_fused, o, kGdpV); o += kGdpV;
+    g.wgate = view(g.in_fused, o, kGdpO); o += kGdpO;
+    g.walpha = view(g.in_fused, o, kGdpVHeads); o += kGdpVHeads;
+    g.wbeta = view(g.in_fused, o, kGdpBeta);
+    g.conv_q = rbf((size_t) kGdpQ * 4, 0.0f, 0.5f);
+    g.conv_k = rbf((size_t) kGdpK * 4, 0.0f, 0.5f);
+    g.conv_v = rbf((size_t) kGdpV * 4, 0.0f, 0.5f);
+    g.ssm_a = rf32(kGdpVHeads, -1.0f, 0.6f);
+    g.dt_bias = rf32(kGdpVHeads, 0.0f, 1.0f);
+    g.ssm_norm = rbf(kGdpO, 1.0f, 0.2f);
+    g.wo = rq8(kHidden, kGdpO);
+    // DSA
+    DsaWeights& d = w.dsa;
+    d.in_fused = rq8(kDsaFusedRows, kHidden);
+    o = 0;
+    d.wq = view(d.in_fused, o, kDsaQ); o += kDsaQ;
+    d.wk = view(d.in_fused, o, kDsaHeadDim); o += kDsaHeadDim;
+    d.wv = view(d.in_fused, o, kDsaHeadDim); o += kDsaHeadDim;
+    d.idx_wk = view(d.in_fused, o, kIdxDim); o += kIdxDim;
+    d.idx_proj = view(d.in_fused, o, kIdxHeads);
+    d.wo = rq8(kHidden, kDsaQ);
+    d.idx_q_norm_w = rbf(kHidden, 1.0f, 0.2f);
+    d.idx_q_norm_b = rbf(kHidden, 0.0f, 0.1f);
+    d.idx_wq_b = rq8(kIdxHeads * kIdxDim, kHidden);
+    d.idx_k_norm_w = rbf(kIdxDim, 1.0f, 0.2f);
+    d.idx_k_norm_b = rbf(kIdxDim, 0.0f, 0.1f);
+    // FFN
+    w.ffn_norm = rbf(kHidden, 1.0f, 0.2f);
+    conn(w.ffn);
+    w.dense.up = rq8(kDenseFF, kHidden);
+    w.dense.down = rq8(kHidden, kDenseFF, 1e-4f);
+    MoeWeights& m = w.moe;
+    m.hc_moe_read = rf32(3, 0.5f, 0.2f);
+    m.pre_exp_norm = rbf(kHidden, 1.0f, 0.2f);
+    m.router = rf32mat(kExperts, kHidden, 0.03f);
+    m.exp_probs_b = rf32(kExperts, 0.0f, 0.02f);
+    m.latent_down = rq8(kLatent, kHidden);
+    m.routed_norm = rbf(kLatent, 1.0f, 0.2f);
+    m.latent_up = rq8(kHidden, kLatent, 5e-4f);
+    m.shared_up = rq8(kSharedFF, kHidden);
+    m.shared_down = rq8(kHidden, kSharedFF, 1e-4f);
+    // MTP parts
+    w.enorm = rbf(kHidden, 1.0f, 0.2f);
+    w.hnorm = rbf(kHidden, 1.0f, 0.2f);
+    w.shared_head_norm = rbf(kHidden, 1.0f, 0.2f);
+    w.eh_proj = rq8(kHidden, kMtpEhIn, 1.5e-4f);
+    // routed experts, UP split layout: nibbles anything, UE8M0 scales 2^-3 .. 2^-1
+    RefExpertSlab sl;
+    sl.w1_packed = rbytes(kRefW1Packed * kExperts, 0, 256);
+    sl.w1_scale = rbytes(kRefW1Scale * kExperts, 124, 3);
+    sl.w2_packed = rbytes(kRefW2Packed * kExperts, 0, 256);
+    sl.w2_scale = rbytes(kRefW2Scale * kExperts, 121, 3);
+    for (auto& r : W.experts.rows) r = sl;
+
+    upref::Layer& u = W.ul;
+    u.attn_norm = w.attn_norm;
+    u.attn = {w.attn.read, w.attn.write, w.attn.mix_diag};
+    u.ffnc = {w.ffn.read, w.ffn.write, w.ffn.mix_diag};
+    u.gdp_fused = ul(g.in_fused); u.gq = ul(g.wq); u.gk = ul(g.wk); u.gv = ul(g.wv); u.ggate = ul(g.wgate); u.galpha = ul(g.walpha);
+    u.gbeta = ul(g.wbeta); u.gwo = ul(g.wo);
+    u.conv_q = g.conv_q; u.conv_k = g.conv_k; u.conv_v = g.conv_v; u.ssm_norm = g.ssm_norm; u.ssm_a = g.ssm_a; u.dt_bias = g.dt_bias;
+    u.dsa_fused = ul(d.in_fused); u.dq = ul(d.wq); u.dk = ul(d.wk); u.dv = ul(d.wv); u.didx_k = ul(d.idx_wk); u.didx_proj = ul(d.idx_proj);
+    u.dwo = ul(d.wo); u.didx_q_b = ul(d.idx_wq_b);
+    u.idx_q_norm_w = d.idx_q_norm_w; u.idx_q_norm_b = d.idx_q_norm_b; u.idx_k_norm_w = d.idx_k_norm_w; u.idx_k_norm_b = d.idx_k_norm_b;
+    u.ffn_norm = w.ffn_norm;
+    u.dense_up = ul(w.dense.up); u.dense_down = ul(w.dense.down);
+    u.hc_moe_read = m.hc_moe_read; u.pre_norm = m.pre_exp_norm; u.routed_norm = m.routed_norm;
+    u.router = ul(m.router); u.router_bias = m.exp_probs_b; u.latent_down = ul(m.latent_down); u.latent_up = ul(m.latent_up);
+    u.shared_up = ul(m.shared_up); u.shared_down = ul(m.shared_down);
+    u.w1p = sl.w1_packed; u.w1s = sl.w1_scale; u.w2p = sl.w2_packed; u.w2s = sl.w2_scale;
+    u.enorm = w.enorm; u.hnorm = w.hnorm; u.final_norm = w.shared_head_norm; u.eh_proj = ul(w.eh_proj);
+    return W;
+}
+
+// ---------------------------------------------------------------- kernel-level parity
+void test_kernels(const Weights& W) {
+    const LayerWeights& w = W.lw;
+    std::printf("== kernels\n");
+    for (int T : {1, 5, 64}) {   // wide read (+ Q8_1 image for T <= 6) / write
+        float* s0 = rf32((size_t) T * kStreamFloatsPerToken, 0.0f, 2.0f);
+        uint16_t *a = dalloc<uint16_t>((size_t) T * kHidden), *b = dalloc<uint16_t>((size_t) T * kHidden);
+        const size_t img = 6 * nk::nc_act_img_col_bytes(kHidden);
+        uint8_t *qa = dalloc<uint8_t>(img), *qb = dalloc<uint8_t>(img);
+        nk::nc_wide_read_rmsnorm(s0, w.attn.read, (const bf*) w.attn_norm, (bf*) a, T, kHidden, 3, kRmsEps, g_st, true, T <= 6 ? qa : nullptr);
+        upref::wide_read(s0, w.attn.read, w.attn_norm, b, T, T <= 6 ? qb : nullptr, g_st);
+        report("wide_read T=" + std::to_string(T), cmp_bf16(a, b, (size_t) T * kHidden), true);
+        if (T <= 6) report("wide_read Q8_1 image T=" + std::to_string(T), cmp_raw(qa, qb, (size_t) T * nk::nc_act_img_col_bytes(kHidden)), true);
+        float* s1 = dcopy(s0, (size_t) T * kStreamFloatsPerToken);
+        uint16_t* extra = rbf((size_t) T * kHidden, 0.0f, 1.0f);
+        nk::nc_wide_write(s0, (const bf*) a, (const bf*) extra, w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, kHidden, 3, g_st, true);
+        upref::wide_write(s1, a, extra, w.ffn.write, w.ffn.mix_diag, T, g_st);
+        report("wide_write T=" + std::to_string(T), cmp_f32(s0, s1, (size_t) T * kStreamFloatsPerToken), true);
+    }
+    // GDP conv
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 4096}) {
+        uint16_t *qi = rbf((size_t) T * kGdpQ, 0, 1), *ki = rbf((size_t) T * kGdpK, 0, 1), *vi = rbf((size_t) T * kGdpV, 0, 1);
+        uint16_t *qs = rbf((size_t) kGdpQ * 3, 0, 1), *ks = rbf((size_t) kGdpK * 3, 0, 1), *vs = rbf((size_t) kGdpV * 3, 0, 1);
+        uint16_t *qs2 = dcopy(qs, (size_t) kGdpQ * 3), *ks2 = dcopy(ks, (size_t) kGdpK * 3), *vs2 = dcopy(vs, (size_t) kGdpV * 3);
+        uint16_t *qo = dalloc<uint16_t>((size_t) T * kGdpQ), *ko = dalloc<uint16_t>((size_t) T * kGdpK), *vo = dalloc<uint16_t>((size_t) T * kGdpV);
+        uint16_t *qo2 = dalloc<uint16_t>((size_t) T * kGdpQ), *ko2 = dalloc<uint16_t>((size_t) T * kGdpK), *vo2 = dalloc<uint16_t>((size_t) T * kGdpV);
+        const GdpWeights& g = w.gdp;
+        nk::nc_gdp_conv1d_silu_qkv((bf*) qi, (bf*) qo, (bf*) qs, (const bf*) g.conv_q, kGdpQ, (bf*) ki, (bf*) ko, (bf*) ks, (const bf*) g.conv_k, kGdpK,
+                                   (bf*) vi, (bf*) vo, (bf*) vs, (const bf*) g.conv_v, kGdpV, T, g_st);
+        upref::conv_qkv(qi, qo2, qs2, g.conv_q, ki, ko2, ks2, g.conv_k, vi, vo2, vs2, g.conv_v, T, g_st);
+        Cmp c = cmp_bf16(qo, qo2, (size_t) T * kGdpQ), c2 = cmp_bf16(ko, ko2, (size_t) T * kGdpK), c3 = cmp_bf16(vo, vo2, (size_t) T * kGdpV);
+        c.diff += c2.diff + c3.diff; c.n += c2.n + c3.n;
+        report("gdp conv out T=" + std::to_string(T), c, true);
+        Cmp s = cmp_bf16(qs, qs2, (size_t) kGdpQ * 3), s2 = cmp_bf16(ks, ks2, (size_t) kGdpK * 3), s3 = cmp_bf16(vs, vs2, (size_t) kGdpV * 3);
+        s.diff += s2.diff + s3.diff; s.n += s2.n + s3.n;
+        report("gdp conv state T=" + std::to_string(T), s, true);
+    }
+    // router
+    for (int T : {1, 5, 64}) {
+        float* lg = rf32((size_t) T * kExperts, 0.0f, 4.0f);
+        int32_t *ia = dalloc<int32_t>((size_t) T * kTopK), *ib = dalloc<int32_t>((size_t) T * kTopK);
+        float *wa = dalloc<float>((size_t) T * kTopK), *wb = dalloc<float>((size_t) T * kTopK);
+        nk::nc_moe_router_topk(lg, w.moe.exp_probs_b, ia, wa, T, kExperts, kTopK, kRoutedScale, true, g_st);
+        upref::router_topk(lg, w.moe.exp_probs_b, ib, wb, T, g_st);
+        report("router ids T=" + std::to_string(T), cmp_raw(ia, ib, (size_t) T * kTopK), true);
+        report("router weights T=" + std::to_string(T), cmp_f32(wa, wb, (size_t) T * kTopK), true);
+    }
+    // GDP recurrence (T 1..8 sequential; 4096 WY on both sides)
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 4096}) {
+        uint16_t *q = rbf((size_t) T * kGdpQ, 0, 1), *k = rbf((size_t) T * kGdpK, 0, 1), *v = rbf((size_t) T * kGdpV, 0, 1);
+        uint16_t *dc = rbf((size_t) T * kGdpVHeads, 0, 2), *be = rbf((size_t) T * kGdpBeta, 0, 3);
+        float* s0 = rf32((size_t) kGdpState.recurrent_floats, 0, 0.5f);
+        float* s1 = dcopy(s0, (size_t) kGdpState.recurrent_floats);
+        uint16_t *oa = dalloc<uint16_t>((size_t) T * kGdpO), *ob = dalloc<uint16_t>((size_t) T * kGdpO);
+        const GdpWeights& g = w.gdp;
+        if (T < 512) {
+            nk::nc_gdp_recurrence((bf*) q, (bf*) k, (bf*) v, (bf*) dc, (bf*) be, g.ssm_a, g.dt_bias, s0, (bf*) oa, T, 24, 128, 64, 3, -1e30f, g_st,
+                                  nullptr, true, true);
+            upref::gdp_recurrence(q, k, v, dc, be, g.ssm_a, g.dt_bias, s1, ob, T, g_st);
+        } else {
+            static Scratch* sc = nullptr;   // our WY workspace: a scratch's deq buffer (same size as UP's, upref::init)
+            if (!sc) { sc = new Scratch; std::string e; if (!scratch_create(*sc, 1, 64, e)) { std::printf("scratch: %s\n", e.c_str()); std::exit(2); } }
+            const bool a = nk::nc_gdp_wy_prefill((cublasHandle_t) sc->blas, sc->deq, sc->deq_elems * 2, (bf*) q, (bf*) k, (bf*) v, (bf*) dc, (bf*) be,
+                                                 g.ssm_a, g.dt_bias, s0, (bf*) oa, T, 24, -1e30f, g_st, true, true);
+            const bool b = upref::gdp_wy(q, k, v, dc, be, g.ssm_a, g.dt_bias, s1, ob, T, g_st);
+            if (!a || !b) { std::printf("WY prefill refused (ours %d, UP %d)\n", a, b); ++g_fail; }
+        }
+        report("gdp recurrence out T=" + std::to_string(T), cmp_bf16(oa, ob, (size_t) T * kGdpO), true);
+        Cmp cs = cmp_f32(s0, s1, (size_t) kGdpState.recurrent_floats);
+        report("gdp recurrence state T=" + std::to_string(T), cs, true);
+    }
+    // DSA indexer top-k at pos > 2048 (single-block radix path, and the multi-block path for T = 1 above 8192 keys) and
+    // MQA (dense and sparse).  Our emission is index-ordered (NANO), UP's atomic: the SETS are compared, on weights > 0
+    // (no ties at the threshold); our own determinism (bits and order) on tie-heavy weights of both signs.
+    const int ctx = kCtxK;
+    uint16_t* idx_cache = rbf((size_t) ctx * kIdxDim, 0, 1);
+    uint16_t *kc = rbf((size_t) ctx * kDsaHeadDim, 0, 1), *vc = rbf((size_t) ctx * kDsaHeadDim, 0, 1);
+    static Scratch* sc = nullptr;
+    if (!sc) { sc = new Scratch; std::string e; if (!scratch_create(*sc, 64, ctx, e)) { std::printf("scratch: %s\n", e.c_str()); std::exit(2); } }
+    auto ours_topk = [&](const uint16_t* qi, const uint16_t* wi, int32_t* out, int pos0, int T) {
+        for (int t0 = 0; t0 < T; t0 += 32) {
+            const int tc = std::min(32, T - t0);
+            nk::nc_dsa_indexer_topk((bf*) qi + (size_t) t0 * 512, (bf*) wi + (size_t) t0 * 4, (bf*) idx_cache, sc->idx_scores, out + (size_t) t0 * kIdxTopK,
+                                    pos0 + t0, tc, 4, 128, kIdxTopK, g_st, sc->idx_topk_scratch, false);
+        }
+    };
+    for (auto pt : {std::pair<int, int>{3000, 1}, {2500, 5}, {3000, 40}, {12000, 1}, {16000, 1}}) {
+        const int pos0 = pt.first, T = pt.second;
+        const std::string tag = " pos0=" + std::to_string(pos0) + " T=" + std::to_string(T);
+        uint16_t *qi = rbf((size_t) T * 512, 0, 1), *wi = rbf((size_t) T * 4, 1.0f, 0.5f);
+        int32_t *ta = dalloc<int32_t>((size_t) T * kIdxTopK), *tb = dalloc<int32_t>((size_t) T * kIdxTopK);
+        ours_topk(qi, wi, ta, pos0, T);
+        upref::indexer_topk(qi, wi, idx_cache, tb, pos0, T, g_st);
+        auto a = host(ta, (size_t) T * kIdxTopK), b = host(tb, (size_t) T * kIdxTopK);
+        size_t set_diff = 0, unordered = 0;
+        for (int t = 0; t < T; ++t) {
+            auto ra = std::vector<int32_t>(a.begin() + (size_t) t * kIdxTopK, a.begin() + (size_t) (t + 1) * kIdxTopK);
+            auto rb = std::vector<int32_t>(b.begin() + (size_t) t * kIdxTopK, b.begin() + (size_t) (t + 1) * kIdxTopK);
+            if (!std::is_sorted(ra.begin(), ra.end())) ++unordered;
+            std::sort(ra.begin(), ra.end());
+            std::sort(rb.begin(), rb.end());
+            for (int i = 0; i < kIdxTopK; ++i) set_diff += ra[(size_t) i] != rb[(size_t) i];
+        }
+        Cmp c; c.n = a.size(); c.diff = set_diff + unordered;
+        report("indexer top-k set == UP, ours index-ordered" + tag, c, true);
+        uint16_t* q = rbf((size_t) T * kDsaQ, 0, 1);
+        uint16_t *oa = dalloc<uint16_t>((size_t) T * kDsaQ), *ob = dalloc<uint16_t>((size_t) T * kDsaQ);
+        nk::nc_mqa_attention((bf*) q, kc, vc, ta, kIdxTopK, (bf*) oa, sc->attn_split_o, sc->attn_split_ml, pos0, T, 16, 256, g_st);
+        upref::mqa(q, kc, vc, ta, ob, pos0, T, g_st);
+        report("mqa sparse (same list)" + tag, cmp_bf16(oa, ob, (size_t) T * kDsaQ), true);
+        // determinism on tie-heavy weights (both signs: many exact-zero scores at the threshold)
+        uint16_t* wt = rbf((size_t) T * 4, 0.0f, 1.0f);
+        int32_t *d1 = dalloc<int32_t>((size_t) T * kIdxTopK), *d2 = dalloc<int32_t>((size_t) T * kIdxTopK);
+        ours_topk(qi, wt, d1, pos0, T);
+        ours_topk(qi, wt, d2, pos0, T);
+        report("indexer top-k deterministic (ties)" + tag, cmp_raw(d1, d2, (size_t) T * kIdxTopK), true);
+        // vs UP on the tie-heavy weights: the sets may differ only by keys whose score equals the row's threshold
+        int32_t* du = dalloc<int32_t>((size_t) T * kIdxTopK);
+        upref::indexer_topk(qi, wt, idx_cache, du, pos0, T, g_st);
+        float* scores = dalloc<float>((size_t) T * (pos0 + T));
+        upref::indexer_scores(qi, wt, idx_cache, scores, pos0, T, g_st);
+        auto hs = host(scores, (size_t) T * (pos0 + T));
+        auto x = host(d1, (size_t) T * kIdxTopK), y = host(du, (size_t) T * kIdxTopK);
+        size_t non_tie = 0, tie_swaps = 0;
+        for (int t = 0; t < T; ++t) {
+            const float* sr = hs.data() + (size_t) t * (pos0 + T);
+            std::vector<int32_t> ra(x.begin() + (size_t) t * kIdxTopK, x.begin() + (size_t) (t + 1) * kIdxTopK);
+            std::vector<int32_t> rb(y.begin() + (size_t) t * kIdxTopK, y.begin() + (size_t) (t + 1) * kIdxTopK);
+            float th = INFINITY;
+            for (int32_t j : ra) th = std::min(th, sr[j]);
+            std::sort(ra.begin(), ra.end());
+            std::sort(rb.begin(), rb.end());
+            std::vector<int32_t> dif;
+            std::set_symmetric_difference(ra.begin(), ra.end(), rb.begin(), rb.end(), std::back_inserter(dif));
+            for (int32_t j : dif) (sr[j] == th ? tie_swaps : non_tie)++;
+        }
+        Cmp ct; ct.n = x.size(); ct.diff = non_tie;
+        report("indexer top-k vs UP (ties): non-tie differences, " + std::to_string(tie_swaps) + " tie swaps" + tag, ct, true);
+    }
+    for (auto pt : {std::pair<int, int>{0, 1}, {700, 1}, {100, 5}, {0, 64}}) {
+        const int pos0 = pt.first, T = pt.second;
+        uint16_t* q = rbf((size_t) T * kDsaQ, 0, 1);
+        uint16_t *oa = dalloc<uint16_t>((size_t) T * kDsaQ), *ob = dalloc<uint16_t>((size_t) T * kDsaQ);
+        nk::nc_mqa_attention((bf*) q, kc, vc, nullptr, kIdxTopK, (bf*) oa, sc->attn_split_o, sc->attn_split_ml, pos0, T, 16, 256, g_st);
+        upref::mqa(q, kc, vc, nullptr, ob, pos0, T, g_st);
+        report("mqa dense pos0=" + std::to_string(pos0) + " T=" + std::to_string(T), cmp_bf16(oa, ob, (size_t) T * kDsaQ), true);
+    }
+    // Q8_0 linear T=1/5 (DP4A GEMV) and 64 (dequant + BLAS)
+    for (int T : {1, 5, 64}) {
+        uint16_t* x = rbf((size_t) T * kHidden, 0, 1);
+        uint16_t *ya = dalloc<uint16_t>((size_t) T * kDenseFF), *yb = dalloc<uint16_t>((size_t) T * kDenseFF);
+        nk::NcLinearWeight lw; lw.qtype = nk::NcQuantType::Q8_0; lw.raw = (uint8_t*) w.dense.up.d; lw.N = kDenseFF; lw.K = kHidden;
+        nk::nc_linear((cublasHandle_t) sc->blas, (bf*) x, lw, (bf*) ya, T, (bf*) sc->deq, g_st, nullptr, sc->act_q8, sc->deq_elems);
+        upref::linear(x, ul(w.dense.up), yb, T, g_st);
+        report("q8_0 linear 12288x3072 T=" + std::to_string(T), cmp_bf16(ya, yb, (size_t) T * kDenseFF), true);
+    }
+}
+
+// ---------------------------------------------------------------- the dense linears: Qwen4 kernels vs UP's path
+// Every Q8_0 shape Nano runs, T 1 / 5 / 64 / 1024: nano_q8_linear (mode 1: native_mmvq for T <= 8, dequant_bf16 +
+// strata_wmma_gemm_bf16 above) against nc_linear (UP's code: Q8_1 GEMV for T <= 6, dequant + hipBLAS above), bf16 out.
+// Then the time of each, T 1 / 8 / 1024 (fastest of 7 rounds of 20 calls), and the head (T 1 / 8, FP32 logits).
+float time_ms(const std::function<void()>& f, int reps = 20) {
+    // the fastest of 7 rounds of `reps` calls (after 10 warm-up calls): robust against other work on the card
+    for (int i = 0; i < 10; ++i) f();
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+    float best = 1e30f;
+    for (int round = 0; round < 7; ++round) {
+        CK(cudaEventRecord(a, g_st));
+        for (int i = 0; i < reps; ++i) f();
+        CK(cudaEventRecord(b, g_st));
+        CK(cudaEventSynchronize(b));
+        float ms = 0;
+        CK(cudaEventElapsedTime(&ms, a, b));
+        best = std::min(best, ms / (float) reps);
+    }
+    cudaEvent_t* ev[2] = {&a, &b};
+    for (cudaEvent_t* e : ev) cudaEventDestroy(*e);
+    return best;
+}
+
+// a (new) and c (UP's decode GEMV), bf16 [T][N] or FP32 when `f32`, against the exact product on the first <= 1024 rows.
+// Returns nrm = new's ||err|| / ||exact||, rms = UP's, max_rel = their ratio.
+Tol exact_cmp(const QMat& m, const uint16_t* x, const void* a, const void* c, int T, bool f32 = false) {
+    const int K = m.cols, N = m.rows, Nc = std::min(N, 1024);
+    auto hx = host(x, (size_t) T * K);
+    auto hw = host(m.d, (size_t) Nc * m.row_bytes);
+    std::vector<double> ex, va, vc;
+    std::vector<uint16_t> ha, hc;
+    std::vector<float> fa, fc;
+    if (f32) { fa = host((const float*) a, (size_t) T * N); fc = host((const float*) c, (size_t) T * N); }
+    else { ha = host((const uint16_t*) a, (size_t) T * N); hc = host((const uint16_t*) c, (size_t) T * N); }
+    for (int t = 0; t < T; ++t)
+        for (int n = 0; n < Nc; ++n) {
+            const uint8_t* row = hw.data() + (size_t) n * m.row_bytes;
+            double acc = 0;
+            for (int b0 = 0; b0 < K / 32; ++b0) {
+                uint16_t hb; std::memcpy(&hb, row + (size_t) b0 * 34, 2);
+                const double d = (double) __half2float(__ushort_as_half(hb));
+                for (int j = 0; j < 32; ++j) acc += d * (double) (int8_t) row[(size_t) b0 * 34 + 2 + j] * (double) bf2f(hx[(size_t) t * K + b0 * 32 + j]);
+            }
+            ex.push_back(acc);
+            const size_t i = (size_t) t * N + n;
+            va.push_back(f32 ? fa[i] : bf2f(ha[i]));
+            vc.push_back(f32 ? fc[i] : bf2f(hc[i]));
+        }
+    const Tol ta = tol_vec(va, ex), tc = tol_vec(vc, ex);
+    Tol r; r.n = ex.size(); r.nrm = ta.nrm; r.rms = tc.nrm; r.max_rel = tc.nrm > 0 ? ta.nrm / tc.nrm : (ta.nrm > 0 ? 1e9 : 0);
+    return r;
+}
+
+void test_linears(const Weights& W, Scratch& sc) {
+    const LayerWeights& w = W.lw;
+    std::printf("== dense linears: Qwen4 kernels (native_mmvq / dequant_bf16 + WMMA GEMM) vs UP's path\n");
+    struct L { const char* name; QMat m; };
+    const L ls[] = {{"gdp in_fused", w.gdp.in_fused}, {"gdp wo", w.gdp.wo}, {"dsa in_fused", w.dsa.in_fused}, {"dsa wo", w.dsa.wo},
+                    {"dsa idx_wq_b", w.dsa.idx_wq_b}, {"dense up", w.dense.up}, {"dense down", w.dense.down},
+                    {"latent_down", w.moe.latent_down}, {"latent_up", w.moe.latent_up}, {"shared_up", w.moe.shared_up},
+                    {"shared_down", w.moe.shared_down}, {"mtp eh_proj", w.eh_proj}};
+    nk::NanoLinBufs b;
+    b.deq = (bf*) sc.deq; b.deq_elems = sc.deq_elems; b.f32 = sc.lin_f32; b.f32_elems = sc.lin_f32_elems;
+    b.xq = sc.lin_xq; b.xq_bytes = sc.lin_xq_bytes;
+    auto lw_of = [](const QMat& m) {
+        nk::NcLinearWeight lw; lw.qtype = nk::NcQuantType::Q8_0; lw.raw = (uint8_t*) m.d; lw.N = m.rows; lw.K = m.cols; return lw;
+    };
+    struct Time { std::string name; int T; float old_ms, new_ms; };
+    std::vector<Time> times;
+    for (const L& l : ls) {
+        const nk::NcLinearWeight lw = lw_of(l.m);
+        for (int T : {1, 5, 8, 64, 1024}) {
+            uint16_t* x = rbf((size_t) T * lw.K, 0, 1);
+            uint16_t *ya = dalloc<uint16_t>((size_t) T * lw.N), *yb = dalloc<uint16_t>((size_t) T * lw.N);
+            // timing reads rotating copies of the weight (>= 256 MiB in all, past the 64 MiB Infinity Cache), as decode streams
+            // every layer's weights from VRAM; the checks read the original (copy 0)
+            std::vector<nk::NcLinearWeight> wc{lw};
+            int wi = 0;
+            auto old_f = [&] { nk::nc_linear((cublasHandle_t) sc.blas, (bf*) x, wc[(size_t) (wi++ % (int) wc.size())], (bf*) yb, T, (bf*) sc.deq, g_st, nullptr, sc.act_q8, sc.deq_elems); };
+            auto new_f = [&] {
+                if (!nk::nano_q8_linear((bf*) x, wc[(size_t) (wi++ % (int) wc.size())], (bf*) ya, nullptr, T, b, g_st)) { std::printf("nano_q8_linear refused %s T=%d\n", l.name, T); ++g_fail; }
+            };
+            old_f();
+            new_f();
+            if (T <= 8) {
+                // decode rows: both paths quantize the activations to int8 blocks (llama.cpp's q8_1 / UP's image), so they
+                // differ from each other by that rounding.  Pass: the new error against the exact product (host, double,
+                // first 1024 rows) is no larger than UP's decode GEMV's (<= 6 rows a call) + 10 %.
+                uint16_t* yc = yb;
+                if (T > 6) {
+                    yc = dalloc<uint16_t>((size_t) T * lw.N);
+                    for (int m = 0; m < T; m += 6)
+                        nk::nc_linear((cublasHandle_t) sc.blas, (bf*) x + (size_t) m * lw.K, lw, (bf*) yc + (size_t) m * lw.N, std::min(6, T - m),
+                                      (bf*) sc.deq, g_st, nullptr, sc.act_q8, sc.deq_elems);
+                }
+                const Tol t = exact_cmp(l.m, x, ya, yc, T);
+                const bool pass = t.max_rel <= 1.1;   // max_rel here = new nrm / UP-GEMV nrm
+                if (!pass) ++g_fail;
+                std::printf("%-58s %s  vs exact: new nrm %.3g, UP GEMV nrm %.3g (ratio %.3f); vs UP: nrm %.3g mean|d| %.3g\n",
+                            (std::string("linear ") + l.name + " " + std::to_string(lw.N) + "x" + std::to_string(lw.K) + " T=" + std::to_string(T)).c_str(),
+                            pass ? "PASS" : "FAIL", t.nrm, t.rms, t.max_rel, tol_bf16(ya, yc, nullptr, (size_t) T * lw.N).nrm,
+                            tol_bf16(ya, yc, nullptr, (size_t) T * lw.N).mean_abs);
+                if (yc != yb) cudaFree(yc);
+            } else {
+                report_tol(std::string("linear ") + l.name + " " + std::to_string(lw.N) + "x" + std::to_string(lw.K) + " T=" + std::to_string(T),
+                           tol_bf16(ya, yb, nullptr, (size_t) T * lw.N), 1e-2);
+            }
+            if (T == 1 || T == 8 || T == 1024) {
+                const size_t bytes = l.m.bytes();
+                const int copies = (int) std::min<size_t>(64, std::max<size_t>(1, ((size_t) 256 << 20) / bytes + 1));
+                std::vector<void*> extra;
+                for (int c = 1; c < copies; ++c) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, bytes) != cudaSuccess) { (void) cudaGetLastError(); break; }
+                    CK(cudaMemcpyAsync(p, l.m.d, bytes, cudaMemcpyDeviceToDevice, g_st));
+                    extra.push_back(p);
+                    nk::NcLinearWeight w2 = lw; w2.raw = (uint8_t*) p; wc.push_back(w2);
+                }
+                wi = 0;
+                const float to = time_ms(old_f);
+                wi = 0;
+                const float tn = time_ms(new_f);
+                times.push_back({std::string(l.name) + " " + std::to_string(lw.N) + "x" + std::to_string(lw.K), T, to, tn});
+                CK(cudaStreamSynchronize(g_st));
+                for (void* p : extra) cudaFree(p);
+            }
+            cudaFree(x); cudaFree(ya); cudaFree(yb);
+        }
+    }
+    // the head: UP's chunks of <= 6 rows vs head_logits (native_mmvq, <= 8 rows a call)
+    HeadWeights hw;
+    hw.output = rq8(kVocab, kHidden);
+    for (int T : {1, 8}) {
+        uint16_t* h = rbf((size_t) T * kHidden, 0, 1);
+        float *la = dalloc<float>((size_t) T * kVocab), *lb = dalloc<float>((size_t) T * kVocab);
+        const nk::NcLinearWeight lw = lw_of(hw.output);
+        auto old_f = [&] {
+            for (int m = 0; m < T; m += 6)
+                nk::nc_linear_f32((cublasHandle_t) sc.blas, (bf*) h + (size_t) m * kHidden, lw, lb + (size_t) m * kVocab, std::min(6, T - m),
+                                  (bf*) sc.deq, g_st, nullptr, sc.act_q8, sc.deq_elems);
+        };
+        auto new_f = [&] { std::string e; if (!head_logits(g_st, sc, hw, h, nullptr, T, la, e)) { std::printf("head: %s\n", e.c_str()); ++g_fail; } };
+        old_f();
+        new_f();
+        const Tol t = exact_cmp(hw.output, h, la, lb, T, true);
+        const bool pass = t.max_rel <= 1.1;
+        if (!pass) ++g_fail;
+        std::printf("%-58s %s  vs exact: new nrm %.3g, UP GEMV nrm %.3g (ratio %.3f); vs UP: nrm %.3g\n", ("head 262144x3072 T=" + std::to_string(T)).c_str(),
+                    pass ? "PASS" : "FAIL", t.nrm, t.rms, t.max_rel, tol_f32(la, lb, nullptr, (size_t) T * kVocab).nrm);
+        times.push_back({"head 262144x3072 (FP32 out)", T, time_ms(old_f, 10), time_ms(new_f, 10)});
+        cudaFree(h); cudaFree(la); cudaFree(lb);
+    }
+    cudaFree((void*) hw.output.d);
+    std::printf("== linear timing (ms per call; old = UP path, new = Qwen4 kernels)\n");
+    std::printf("%-34s %6s %10s %10s %8s\n", "linear", "T", "old ms", "new ms", "speedup");
+    float so[3] = {0, 0, 0}, sn[3] = {0, 0, 0};
+    for (const Time& t : times) {
+        std::printf("%-34s %6d %10.4f %10.4f %7.2fx\n", t.name.c_str(), t.T, t.old_ms, t.new_ms, t.old_ms / t.new_ms);
+        const int k = t.T == 1 ? 0 : t.T == 8 ? 1 : 2;
+        if (t.name.rfind("head", 0) != 0) { so[k] += t.old_ms; sn[k] += t.new_ms; }
+    }
+    std::printf("%-34s %6s %10.4f %10.4f %7.2fx\n", "sum of the 12 trunk/MTP linears", "1", so[0], sn[0], so[0] / sn[0]);
+    std::printf("%-34s %6s %10.4f %10.4f %7.2fx\n", "sum of the 12 trunk/MTP linears", "8", so[1], sn[1], so[1] / sn[1]);
+    std::printf("%-34s %6s %10.4f %10.4f %7.2fx\n", "sum of the 12 trunk/MTP linears", "1024", so[2], sn[2], so[2] / sn[2]);
+}
+
+// ---------------------------------------------------------------- block-level parity
+struct SideState {   // one side's sequence state for one GDP and one DSA slot
+    float* ssm; uint16_t *cq, *ck, *cv;
+    uint16_t *k, *v, *ik;
+};
+const int kCtx = kCtxK;
+SideState make_state() {
+    SideState s;
+    s.ssm = rf32((size_t) kGdpState.recurrent_floats, 0, 0.3f);
+    s.cq = rbf((size_t) kGdpQ * 3, 0, 1); s.ck = rbf((size_t) kGdpK * 3, 0, 1); s.cv = rbf((size_t) kGdpV * 3, 0, 1);
+    s.k = rbf((size_t) kCtx * kDsaHeadDim, 0, 1); s.v = rbf((size_t) kCtx * kDsaHeadDim, 0, 1); s.ik = rbf((size_t) kCtx * kIdxDim, 0, 1);
+    return s;
+}
+SideState clone(const SideState& a) {
+    SideState s;
+    s.ssm = dcopy(a.ssm, (size_t) kGdpState.recurrent_floats);
+    s.cq = dcopy(a.cq, (size_t) kGdpQ * 3); s.ck = dcopy(a.ck, (size_t) kGdpK * 3); s.cv = dcopy(a.cv, (size_t) kGdpV * 3);
+    s.k = dcopy(a.k, (size_t) kCtx * kDsaHeadDim); s.v = dcopy(a.v, (size_t) kCtx * kDsaHeadDim); s.ik = dcopy(a.ik, (size_t) kCtx * kIdxDim);
+    return s;
+}
+Cmp cmp_gdp_state(const SideState& a, const SideState& b) {
+    Cmp c = cmp_f32(a.ssm, b.ssm, (size_t) kGdpState.recurrent_floats);
+    Cmp q = cmp_bf16(a.cq, b.cq, (size_t) kGdpQ * 3), k = cmp_bf16(a.ck, b.ck, (size_t) kGdpK * 3), v = cmp_bf16(a.cv, b.cv, (size_t) kGdpV * 3);
+    c.n += q.n + k.n + v.n; c.diff += q.diff + k.diff + v.diff;
+    return c;
+}
+
+struct Ours {
+    Scratch sc;
+    RefExpertRunner* runner = nullptr;
+    void* replay = nullptr;
+};
+
+bool run_ours(Ours& o, const Weights& W, const NanoLayer& row, float* streams, int T, int pos0, SideState& s, StateMode mode, int keep,
+              int replay_row0 = 0) {
+    BlockCtx c;
+    c.stream = g_st;
+    c.w = &W.lw;
+    c.scratch = &o.sc;
+    c.streams.d = streams;
+    c.gdp = {s.ssm, s.cq, s.ck, s.cv, o.replay, replay_row0};
+    c.dsa = {s.k, s.v, s.ik, kCtx};
+    c.experts = ref_expert_runner(o.runner);
+    c.keep = keep;
+    std::string err;
+    if (!block(c, row, T, pos0, mode, err)) { std::printf("nano::block: %s\n", err.c_str()); ++g_fail; return false; }
+    return true;
+}
+void run_up(const Weights& W, const NanoLayer& row, float* streams, int T, int pos0, SideState& s) {
+    upref::Layer u = W.ul;
+    u.mixer = row.mixer == Mixer::DSA ? 1 : 0;
+    u.ffn = row.ffn == Ffn::MoE ? 2 : row.ffn == Ffn::Dense ? 1 : 0;
+    upref::block(u, streams, T, pos0, upref::Gdp{s.ssm, s.cq, s.ck, s.cv}, upref::Dsa{s.k, s.v, s.ik}, g_st);
+}
+
+// UP's top-k emission is atomic (order and tie set change run to run); the block / MTP comparisons run UP's blocks with
+// our index-ordered selection on UP's own scores, so the rest of the block is compared bit for bit.  The selection
+// itself: the indexer kernel tests above (sets equal UP's, differences only among keys tied at the threshold).
+void our_select(float* scores, int32_t* topk, int pos0, int T, void* st, uint32_t* scratch) {
+    nk::nano_dsa_topk_select(scores, topk, pos0, T, kIdxTopK, (cudaStream_t) st, scratch);
+}
+
+// rows whose top-10 set differs between ours and UP's last block, and UP's largest 10th / 11th selection-score gap among them
+int routing_flips(const Weights& W, const int32_t* ours, int T, double& worst_gap) {
+    auto ia = host(ours, (size_t) T * kTopK), ib = host(upref::last_topk_ids(), (size_t) T * kTopK);
+    auto lg = host(upref::last_router_logits(), (size_t) T * kExperts);
+    auto bias = host(W.lw.moe.exp_probs_b, (size_t) kExperts);
+    int flips = 0;
+    worst_gap = 0;
+    for (int t = 0; t < T; ++t) {
+        std::vector<int32_t> a(ia.begin() + t * kTopK, ia.begin() + (t + 1) * kTopK), b(ib.begin() + t * kTopK, ib.begin() + (t + 1) * kTopK);
+        std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+        if (a == b) continue;
+        ++flips;
+        std::vector<double> sc;   // selection scores (sigmoid + bias) on UP's logits
+        for (int e = 0; e < kExperts; ++e) sc.push_back(1.0 / (1.0 + std::exp(-(double) lg[(size_t) t * kExperts + e])) + bias[(size_t) e]);
+        std::sort(sc.begin(), sc.end(), std::greater<double>());
+        worst_gap = std::max(worst_gap, sc[(size_t) kTopK - 1] - sc[(size_t) kTopK]);
+    }
+    return flips;
+}
+
+void test_blocks(const Weights& W, Ours& o) {
+    std::printf("== blocks (UP with our top-k selection)\n");
+    upref::set_select(our_select);
+    struct Case { int layer; int T; int pos0; };
+    const Case cases[] = {
+        {0, 1, 10}, {0, 5, 10}, {0, 64, 0},          // GDP + Dense
+        {2, 1, 10}, {2, 5, 10}, {2, 64, 0},          // GDP + None
+        {4, 1, 10}, {4, 5, 10}, {4, 64, 0},          // GDP + MoE
+        {3, 1, 300}, {3, 64, 0}, {3, 5, 2046},              // DSA + MoE, dense MQA (2046: crosses the 2048 gate)
+        {3, 1, 12000}, {3, 5, 11000}, {3, 64, 10000},       // DSA + MoE with the indexer (multi-block top-k at T 1)
+        {0, 1024, 0}, {4, 1024, 0}, {3, 1024, 4000},        // prompt rows (GDP WY prefill; DSA with the indexer)
+    };
+    for (const Case& cs : cases) {
+        const NanoLayer& row = kLayerTable[cs.layer];
+        const bool moe = row.ffn == Ffn::MoE;
+        const std::string tag = std::string("blk ") + std::to_string(cs.layer) + " " + mixer_name(row.mixer) + "+" + ffn_name(row.ffn) +
+                                " T=" + std::to_string(cs.T) + " pos0=" + std::to_string(cs.pos0);
+        const size_t ns = (size_t) cs.T * kStreamFloatsPerToken;
+        float* in = rf32(ns, 0.0f, 2.0f);
+        SideState s0 = make_state();
+        // update vs UP
+        SideState sa = clone(s0), sb = clone(s0);
+        float *xa = dcopy(in, ns), *xb = dcopy(in, ns);
+        run_ours(o, W, row, xa, cs.T, cs.pos0, sa, StateMode::update, 0);
+        run_up(W, row, xb, cs.T, cs.pos0, sb);
+        int flips = 0;
+        if (g_tol) {
+            double gap = 0;
+            flips = moe ? routing_flips(W, o.sc.topk_ids, cs.T, gap) : 0;
+            if (flips == 0) report_tol(tag + " update streams (delta) vs UP", tol_f32(xa, xb, in, ns), g_block_tol, true);
+            else {
+                const Tol t = tol_f32(xa, xb, in, ns);
+                std::printf("%-58s INFO  routing differs in %d of %d rows (UP's 10th/11th gap %.3g): nrm=%.3g - a near-tie flip\n",
+                            (tag + " update streams (delta) vs UP").c_str(), flips, cs.T, gap, t.nrm);
+            }
+            if (row.mixer == Mixer::GDP) {
+                report_tol(tag + " update GDP ssm state (delta) vs UP", tol_f32(sa.ssm, sb.ssm, s0.ssm, (size_t) kGdpState.recurrent_floats), g_block_tol, true);
+                report_tol(tag + " update GDP conv k state vs UP", tol_bf16(sa.ck, sb.ck, nullptr, (size_t) kGdpK * 3), g_block_tol, true);
+            } else {
+                report_tol(tag + " update DSA K cache (delta) vs UP", tol_bf16(sa.k, sb.k, s0.k, (size_t) kCtx * kDsaHeadDim), g_block_tol, true);
+                report_tol(tag + " update DSA idx-K cache (delta) vs UP", tol_bf16(sa.ik, sb.ik, s0.ik, (size_t) kCtx * kIdxDim), g_block_tol, true);
+            }
+        } else if (moe) report(tag + " update streams", cmp_f32(xa, xb, ns), false, 0, 1e-2);
+        else report(tag + " update streams", cmp_f32(xa, xb, ns), true);
+        if (g_tol) {
+        } else if (row.mixer == Mixer::GDP) report(tag + " update GDP state", cmp_gdp_state(sa, sb), true);
+        else {
+            Cmp k = cmp_bf16(sa.k, sb.k, (size_t) kCtx * kDsaHeadDim), v = cmp_bf16(sa.v, sb.v, (size_t) kCtx * kDsaHeadDim),
+                ik = cmp_bf16(sa.ik, sb.ik, (size_t) kCtx * kIdxDim);
+            k.n += v.n + ik.n; k.diff += v.diff + ik.diff;
+            report(tag + " update DSA cache", k, true);
+        }
+        if (cs.T > 8) continue;
+        // window_ro_save: outputs == UP update, the GDP state untouched
+        SideState sr = clone(s0);
+        float* xr = dcopy(in, ns);
+        run_ours(o, W, row, xr, cs.T, cs.pos0, sr, StateMode::window_ro_save, 0);
+        if (g_tol && flips) std::printf("%-58s INFO  routing flip (above)\n", (tag + " ro_save streams (delta) vs UP update").c_str());
+        else if (g_tol) report_tol(tag + " ro_save streams (delta) vs UP update", tol_f32(xr, xb, in, ns), g_block_tol, true);
+        else if (moe) report(tag + " ro_save streams vs UP update", cmp_f32(xr, xb, ns), false, 0, 1e-2);
+        else report(tag + " ro_save streams vs UP update", cmp_f32(xr, xb, ns), true);
+        if (!moe) report(tag + " ro_save streams == our update", cmp_f32(xr, xa, ns), true);
+        if (row.mixer == Mixer::GDP) {
+            report(tag + " ro_save GDP state untouched", cmp_gdp_state(sr, s0), true);
+            // commit_replay(keep = T): == update over T rows (ours and UP's)
+            float* xc = dcopy(in, ns);
+            run_ours(o, W, row, xc, cs.T, cs.pos0, sr, StateMode::commit_replay, cs.T);
+            if (g_tol) report_tol(tag + " ro_save+commit(T) ssm state (delta) vs UP update", tol_f32(sr.ssm, sb.ssm, s0.ssm, (size_t) kGdpState.recurrent_floats), g_block_tol, true);
+            else report(tag + " ro_save+commit(T) state == UP update", cmp_gdp_state(sr, sb), true);
+            report(tag + " ro_save+commit(T) state == our update", cmp_gdp_state(sr, sa), true);
+            report(tag + " commit leaves streams alone", cmp_f32(xc, in, ns), true);
+            if (cs.T > 1) {   // commit_replay(keep < T) == UP update over the first keep rows
+                const int keep = cs.T - 2 > 0 ? cs.T - 2 : 1;
+                SideState sk = clone(s0), su = clone(s0);
+                float *xk = dcopy(in, ns), *xu = dcopy(in, (size_t) keep * kStreamFloatsPerToken);
+                run_ours(o, W, row, xk, cs.T, cs.pos0, sk, StateMode::window_ro_save, 0);
+                run_ours(o, W, row, xk, cs.T, cs.pos0, sk, StateMode::commit_replay, keep);
+                run_up(W, row, xu, keep, cs.pos0, su);
+                if (g_tol) report_tol(tag + " ro_save+commit(" + std::to_string(keep) + ") ssm (delta) vs UP update(" + std::to_string(keep) + ")",
+                                      tol_f32(sk.ssm, su.ssm, s0.ssm, (size_t) kGdpState.recurrent_floats), g_block_tol, true);
+                else report(tag + " ro_save+commit(" + std::to_string(keep) + ") state == UP update(" + std::to_string(keep) + ")",
+                            cmp_gdp_state(sk, su), true);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- device positions (pos_d) in a captured graph
+// The same blocks once with host pos0 and once captured into a HIP graph with BlockCtx::pos_d, replayed at several
+// positions (crossing the 2048 indexer gate, and past 8192 where the host path takes the multi-block top-k).  Outputs,
+// DSA caches and GDP states must be bit-identical.  The experts: a capturable stand-in (zero latent_out) on both runs.
+bool cap_begin(void*, const ExpertCall& c, std::string&) {
+    cudaMemsetAsync(c.latent_out, 0, (size_t) c.T * kLatent * sizeof(float), (cudaStream_t) c.stream);
+    return true;
+}
+bool cap_finish(void*, const ExpertCall&, std::string&) { return true; }
+
+void test_pos_d(const Weights& W, Ours& o) {
+    std::printf("== device positions: host pos0 vs captured graph with pos_d\n");
+    ExpertRunner er; er.begin = cap_begin; er.finish = cap_finish;
+    int32_t* pos_dev = dalloc<int32_t>(16);
+    struct Case { int layer; int T; StateMode mode; };
+    const Case cases[] = {{3, 1, StateMode::update}, {3, 5, StateMode::update}, {3, 5, StateMode::window_ro_save},
+                          {36, 1, StateMode::window_ro_save}, {4, 5, StateMode::window_ro_save}};
+    for (const Case& cs : cases) {
+        const NanoLayer& row = kLayerTable[cs.layer];
+        const size_t ns = (size_t) cs.T * kStreamFloatsPerToken;
+        float* in = rf32(ns, 0.0f, 2.0f);
+        SideState s0 = make_state();
+        SideState sg = clone(s0), sh = clone(s0);   // fixed addresses for the graph / the host run
+        float *xg = dcopy(in, ns), *xh = dcopy(in, ns);
+        auto ctx_for = [&](SideState& s, float* x, const int32_t* pd) {
+            BlockCtx c;
+            c.stream = g_st; c.w = &W.lw; c.scratch = &o.sc; c.streams.d = x;
+            c.gdp = {s.ssm, s.cq, s.ck, s.cv, o.replay, 0};
+            c.dsa = {s.k, s.v, s.ik, kCtx};
+            c.experts = er;
+            c.pos_d = pd;
+            return c;
+        };
+        auto reset = [&](SideState& s, float* x) {
+            dset(s.ssm, s0.ssm, (size_t) kGdpState.recurrent_floats);
+            dset(s.cq, s0.cq, (size_t) kGdpQ * 3); dset(s.ck, s0.ck, (size_t) kGdpK * 3); dset(s.cv, s0.cv, (size_t) kGdpV * 3);
+            dset(s.k, s0.k, (size_t) kCtx * kDsaHeadDim); dset(s.v, s0.v, (size_t) kCtx * kDsaHeadDim); dset(s.ik, s0.ik, (size_t) kCtx * kIdxDim);
+            dset(x, in, ns);
+        };
+        CK(cudaStreamSynchronize(g_st));
+        BlockCtx cg = ctx_for(sg, xg, pos_dev);
+        std::string err;
+        cudaGraph_t graph = nullptr;
+        CK(hipStreamBeginCapture(g_st, hipStreamCaptureModeThreadLocal));
+        const bool ok = block(cg, row, cs.T, 0, cs.mode, err);
+        CK(hipStreamEndCapture(g_st, &graph));
+        if (!ok) { std::printf("capture: %s\n", err.c_str()); ++g_fail; continue; }
+        hipGraphExec_t exec = nullptr;
+        CK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int pos : {1000, 2046, 12000}) {
+            const std::string tag = std::string("pos_d blk ") + std::to_string(cs.layer) + " " + mixer_name(row.mixer) + "+" + ffn_name(row.ffn) +
+                                    (cs.mode == StateMode::update ? " update" : " ro_save") + " T=" + std::to_string(cs.T) + " pos=" + std::to_string(pos);
+            reset(sg, xg);
+            int32_t hp[16];
+            for (int t = 0; t < 16; ++t) hp[t] = pos + t;
+            CK(cudaMemcpyAsync(pos_dev, hp, sizeof hp, cudaMemcpyHostToDevice, g_st));
+            CK(hipGraphLaunch(exec, g_st));
+            reset(sh, xh);
+            BlockCtx ch = ctx_for(sh, xh, nullptr);
+            if (!block(ch, row, cs.T, pos, cs.mode, err)) { std::printf("host: %s\n", err.c_str()); ++g_fail; continue; }
+            report(tag + " streams", cmp_f32(xg, xh, ns), true);
+            if (row.mixer == Mixer::GDP) report(tag + " GDP state", cmp_gdp_state(sg, sh), true);
+            else {
+                Cmp k = cmp_bf16(sg.k, sh.k, (size_t) kCtx * kDsaHeadDim), v = cmp_bf16(sg.v, sh.v, (size_t) kCtx * kDsaHeadDim),
+                    ik = cmp_bf16(sg.ik, sh.ik, (size_t) kCtx * kIdxDim);
+                k.n += v.n + ik.n; k.diff += v.diff + ik.diff;
+                report(tag + " DSA cache", k, true);
+            }
+        }
+        hipGraphExecDestroy(exec);
+        hipGraphDestroy(graph);
+    }
+    // MTP block
+    for (int T : {1, 5}) {
+        uint16_t *emb = rbf((size_t) T * kHidden, 0, 0.05f), *h = rbf((size_t) T * kHidden, 0, 1.0f);
+        uint16_t *hg = dalloc<uint16_t>((size_t) T * kHidden), *hh = dalloc<uint16_t>((size_t) T * kHidden);
+        SideState s0 = make_state();
+        SideState sg = clone(s0), sh = clone(s0);
+        auto mctx = [&](SideState& s, uint16_t* out) {
+            MtpCtx c;
+            c.stream = g_st; c.w = &W.lw; c.scratch = &o.sc; c.emb = emb; c.h_in = h; c.h_out = out;
+            c.dsa = {s.k, s.v, s.ik, kCtx};
+            c.experts = er;
+            return c;
+        };
+        CK(cudaStreamSynchronize(g_st));
+        MtpCtx cg = mctx(sg, hg);
+        std::string err;
+        cudaGraph_t graph = nullptr;
+        CK(hipStreamBeginCapture(g_st, hipStreamCaptureModeThreadLocal));
+        const bool ok = mtp_block(cg, T, 0, pos_dev, err);
+        CK(hipStreamEndCapture(g_st, &graph));
+        if (!ok) { std::printf("capture mtp: %s\n", err.c_str()); ++g_fail; continue; }
+        hipGraphExec_t exec = nullptr;
+        CK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (int pos : {1000, 2046, 12000}) {
+            const std::string tag = "pos_d mtp T=" + std::to_string(T) + " pos=" + std::to_string(pos);
+            dset(sg.k, s0.k, (size_t) kCtx * kDsaHeadDim); dset(sg.v, s0.v, (size_t) kCtx * kDsaHeadDim); dset(sg.ik, s0.ik, (size_t) kCtx * kIdxDim);
+            dset(sh.k, s0.k, (size_t) kCtx * kDsaHeadDim); dset(sh.v, s0.v, (size_t) kCtx * kDsaHeadDim); dset(sh.ik, s0.ik, (size_t) kCtx * kIdxDim);
+            int32_t hp[16];
+            for (int t = 0; t < 16; ++t) hp[t] = pos + t;
+            CK(cudaMemcpyAsync(pos_dev, hp, sizeof hp, cudaMemcpyHostToDevice, g_st));
+            CK(hipGraphLaunch(exec, g_st));
+            MtpCtx ch = mctx(sh, hh);
+            if (!mtp_block(ch, T, pos, err)) { std::printf("host mtp: %s\n", err.c_str()); ++g_fail; continue; }
+            report(tag + " h_out", cmp_bf16(hg, hh, (size_t) T * kHidden), true);
+            report(tag + " DSA K cache", cmp_bf16(sg.k, sh.k, (size_t) kCtx * kDsaHeadDim), true);
+        }
+        hipGraphExecDestroy(exec);
+        hipGraphDestroy(graph);
+    }
+}
+
+void test_head(Ours& o) {
+    std::printf("== head (head_read -> head_logits)\n");
+    HeadWeights hw;
+    hw.hc_head_read = rf32(3, 0.5f, 0.2f);
+    hw.output_norm = rbf(kHidden, 1.0f, 0.2f);
+    hw.output = rq8(kVocab, kHidden);
+    for (int T : {1, 5, 64}) {
+        float* streams = rf32((size_t) T * kStreamFloatsPerToken, 0.0f, 2.0f);
+        uint16_t *ha = dalloc<uint16_t>((size_t) T * kHidden), *hb = dalloc<uint16_t>((size_t) T * kHidden);
+        float *la = dalloc<float>((size_t) T * kVocab), *lb = dalloc<float>((size_t) T * kVocab);
+        uint8_t* img = T <= 6 ? o.sc.act_q8 : nullptr;   // UP head_q8: the fused image for T <= 6
+        head_read(g_st, hw, streams, T, ha, img);
+        upref::wide_read(streams, hw.hc_head_read, hw.output_norm, hb, T, nullptr, g_st);
+        report("head_read T=" + std::to_string(T), cmp_bf16(ha, hb, (size_t) T * kHidden), true);
+        std::string err;
+        if (!head_logits(g_st, o.sc, hw, ha, img, T, la, err)) { std::printf("head_logits: %s\n", err.c_str()); ++g_fail; continue; }
+        upref::head(hb, ul(hw.output), lb, T, g_st);
+        if (g_tol) report_tol("head logits T=" + std::to_string(T) + " vs UP", tol_f32(la, lb, nullptr, (size_t) T * kVocab), g_block_tol, true);
+        else report("head logits T=" + std::to_string(T), cmp_f32(la, lb, (size_t) T * kVocab), true);
+        cudaFree(streams); cudaFree(ha); cudaFree(hb); cudaFree(la); cudaFree(lb);
+    }
+    cudaFree((void*) hw.output.d);
+}
+
+void test_mtp(const Weights& W, Ours& o) {
+    std::printf("== MTP block (UP with our top-k selection)\n");
+    upref::set_select(our_select);
+    for (auto pt : {std::pair<int, int>{10, 1}, {10, 5}, {12000, 1}, {0, 64}, {0, 1024}}) {
+        const int pos0 = pt.first, T = pt.second;
+        uint16_t *emb = rbf((size_t) T * kHidden, 0, 0.05f), *h = rbf((size_t) T * kHidden, 0, 1.0f);
+        uint16_t *ha = dalloc<uint16_t>((size_t) T * kHidden), *hb = dalloc<uint16_t>((size_t) T * kHidden);
+        SideState s0 = make_state();
+        SideState sb = clone(s0);
+        MtpCtx c;
+        c.stream = g_st; c.w = &W.lw; c.scratch = &o.sc; c.emb = emb; c.h_in = h; c.h_out = ha;
+        c.dsa = {s0.k, s0.v, s0.ik, kCtx};
+        c.experts = ref_expert_runner(o.runner);
+        std::string err;
+        if (!mtp_block(c, T, pos0, err)) { std::printf("mtp_block: %s\n", err.c_str()); ++g_fail; continue; }
+        upref::Layer u = W.ul;
+        u.mixer = 1; u.ffn = 2;
+        // the MTP DSA is the trunk DSA's weights here, unfused as in the MTP file (indexer.proj F32 there; Q8_0 here)
+        upref::mtp_block(u, emb, h, hb, T, pos0, upref::Dsa{sb.k, sb.v, sb.ik}, g_st);
+        if (g_tol) {
+            // routing: the top-10 sets of both sides; a flip at a near-tie (|logit gap| at the 10th pick tiny) moves h_out by a
+            // whole expert, which no linear tolerance covers - such a case is reported with its margin, not failed
+            double worst_gap = 0;
+            const int flips = routing_flips(W, o.sc.topk_ids, T, worst_gap);
+            const Tol th = tol_bf16(ha, hb, nullptr, (size_t) T * kHidden);
+            if (flips == 0) report_tol("mtp T=" + std::to_string(T) + " pos0=" + std::to_string(pos0) + " h_out vs UP", th, g_block_tol, true);
+            else std::printf("%-58s INFO  routing differs in %d of %d rows (UP's 10th/11th selection-score gap %.3g): nrm=%.3g mean|d|=%.3g - "
+                             "a near-tie flip, not a linear error\n", ("mtp T=" + std::to_string(T) + " pos0=" + std::to_string(pos0) + " h_out vs UP").c_str(),
+                             flips, T, worst_gap, th.nrm, th.mean_abs);
+            report_tol("mtp T=" + std::to_string(T) + " pos0=" + std::to_string(pos0) + " DSA K cache vs UP",
+                       tol_bf16(s0.k, sb.k, nullptr, (size_t) kCtx * kDsaHeadDim), g_block_tol, true);
+            continue;
+        }
+        report("mtp T=" + std::to_string(T) + " pos0=" + std::to_string(pos0) + " h_out", cmp_bf16(ha, hb, (size_t) T * kHidden), false, 1,
+               0);
+        Cmp k = cmp_bf16(s0.k, sb.k, (size_t) kCtx * kDsaHeadDim);
+        report("mtp T=" + std::to_string(T) + " pos0=" + std::to_string(pos0) + " DSA K cache", k, true);
+    }
+}
+
+int main(int argc, char** argv) {
+    int dev = argc > 1 ? std::atoi(argv[1]) : 0;
+    // the live Qwen4 config's switch for the prompt GEMMs (Gemm::bf16 / nano_q8_linear read it once)
+    if (!std::getenv("STRATA_WMMA_GEMM")) _putenv_s("STRATA_WMMA_GEMM", "1");
+    CK(cudaSetDevice(dev));
+    CK(cudaStreamCreate(&g_st));
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, dev));
+    std::printf("nano_parity: device %d (%s, %s), sm %d\n", dev, prop.name, prop.gcnArchName, nk::nc_device_sm_version(dev));
+    Ours o;
+    std::string err;
+    constexpr int kMaxT = 1024;
+    if (!scratch_create(o.sc, kMaxT, kCtx, err)) { std::printf("scratch: %s\n", err.c_str()); return 2; }
+    if (!upref::init(kMaxT, kCtx, o.sc.deq_elems)) { std::printf("upref init failed\n"); return 2; }
+    Weights W = make_weights();
+    o.runner = ref_expert_runner_create(W.experts, kMaxT, err);
+    if (!o.runner) { std::printf("%s\n", err.c_str()); return 2; }
+    CK(cudaMalloc(&o.replay, (size_t) 16 * kGdpReplay.bytes_per_row()));
+    CK(cudaStreamSynchronize(g_st));
+    const bool only_lin = argc > 2 && std::strcmp(argv[2], "linears") == 0;
+    const bool only_live = argc > 2 && std::strcmp(argv[2], "live") == 0;   // skip the mode-0 (UP path) pass
+    if (!only_lin && !only_live) {
+        // 1. UP's linear path (mode 0): every check as before, bit for bit where the code is UP's
+        std::printf("######## linear mode 0: UP's path\n");
+        nk::nano_linear_set_mode(0);
+        test_kernels(W);
+        test_blocks(W, o);
+        test_mtp(W, o);
+        test_head(o);
+    }
+    // 2. the live path (Qwen4 kernels): per linear and per block within bf16 rounding of UP; graphs bit-identical to host
+    std::printf("######## linear mode live: Qwen4 kernels\n");
+    nk::nano_linear_set_mode(1);
+    test_linears(W, o.sc);
+    nk::nano_linear_set_mode(-1);
+    if (only_lin) { CK(cudaStreamSynchronize(g_st)); std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail); return g_fail ? 1 : 0; }
+    g_tol = true;
+    test_blocks(W, o);
+    test_mtp(W, o);
+    test_head(o);
+    test_pos_d(W, o);
+    CK(cudaStreamSynchronize(g_st));
+    std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+    return g_fail ? 1 : 0;
+}

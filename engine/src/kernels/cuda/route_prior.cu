@@ -11,6 +11,8 @@
 
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace strata::kernels {
 namespace {
@@ -87,6 +89,12 @@ __global__ void route_prior_k(const float* __restrict__ logits, const int32_t* _
 
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                              int n_tok, void* stream) {
+#if defined(STRATA_NANO)
+    // STRATA_ROUTE_PRIOR is a softmax routing: never in a NemoChonk-Nano build
+    (void) logits; (void) res_layer; (void) lambda; (void) ids; (void) weights; (void) n_tok; (void) stream;
+    std::fprintf(stderr, "route_prior_top10: STRATA_ROUTE_PRIOR is not available for NemoChonk-Nano\n");
+    std::abort();
+#endif
     if (n_tok <= 0) return;
     route_prior_k<<<n_tok, 32, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
 }

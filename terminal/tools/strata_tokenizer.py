@@ -129,6 +129,105 @@ LING32_PATTERN = (
 )
 
 
+def _tekken_class(*ranges, chars: str = "", negate: bool = False) -> str:
+    """A `regex` character class from (lo, hi) code point ranges (tools/tekken_unicode.py) and literal escapes."""
+    body = chars + "".join("\\U%08X-\\U%08X" % (lo, hi) if lo != hi else "\\U%08X" % lo for rs in ranges for lo, hi in rs)
+    return "[" + ("^" if negate else "") + body + "]"
+
+
+def _tekken_pattern() -> str:
+    """The NemoChonk-Nano (Mistral Tekken v15, GGUF tokenizer.ggml.pre "tekken-num3") pre-tokenizer, as the upstream engine splits.
+
+    Ported from the upstream engine's matcher (src-nemochonk-base nc_tekken.hpp match_tekken_v15_piece, 364-430) with its own
+    Unicode tables (nc_tekken_unicode.hpp -> tools/tekken_unicode.py).  The source regex is
+        [^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+
+        |[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*
+        |\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+
+    and the upstream matcher differs from it in ONE place, kept here on purpose (the ids must be the upstream engine's): in the
+    first alternative the upper run is taken whole and gives back at most its last character (`U*+L+ | U++(?<=L)`), where
+    a backtracking regex could give back more (e.g. "中A": the regex splits "中" "A", upstream keeps "中A").  A character no
+    alternative takes is a piece of its own, as upstream's `return i + 1`."""
+    from tekken_unicode import CAT_L, CAT_N, CAT_UPPER_MIX, CAT_LOWER_MIX, WHITE_SPACE
+    pre = _tekken_class(CAT_L, CAT_N, chars="\\r\\n", negate=True)          # [^\r\n\p{L}\p{N}]
+    up = _tekken_class(CAT_UPPER_MIX)
+    lo = _tekken_class(CAT_LOWER_MIX)
+    num = _tekken_class(CAT_N)
+    ws = _tekken_class(WHITE_SPACE)
+    not_ws = _tekken_class(WHITE_SPACE, negate=True)
+    punct = _tekken_class(WHITE_SPACE, CAT_L, CAT_N, negate=True)           # [^\s\p{L}\p{N}]
+    return (f"{pre}?(?:{up}*+{lo}++|{up}++(?<={lo}))"
+            f"|{pre}?{up}++{lo}*+"
+            f"|{num}{{1,3}}(?=(?:{num}{{3}})*+(?!{num}))"
+            f"|{num}{{1,2}}"
+            f"| ?{punct}++[\\r\\n/]*+"
+            f"|{ws}*[\\r\\n]+"
+            f"|{ws}+(?!{not_ws})"
+            f"|{ws}+"
+            f"|(?s:.)")
+
+
+_TEKKEN_FAST: list = []
+
+
+def _tekken_fast_pattern():
+    """The same split as _tekken_pattern(), about 6x faster (0.04 s instead of 0.26 s for 133K characters): the `regex` module's
+    own \\p{} classes, less the code points its (newer) Unicode assigns and the upstream table does not.  Used only when each
+    class, scanned over every code point, matches exactly the upstream table's set; None otherwise (the table pattern is then
+    used, slower, same pieces).  Computed once per process (~0.3 s)."""
+    if _TEKKEN_FAST:
+        return _TEKKEN_FAST[0]
+    from tekken_unicode import CAT_L, CAT_N, CAT_UPPER_MIX, CAT_LOWER_MIX, WHITE_SPACE
+    every = "".join(chr(c) for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF)
+
+    def table_chars(table):
+        return "".join(chr(c) for lo, hi in table for c in range(lo, hi + 1) if not 0xD800 <= c <= 0xDFFF)
+
+    def exact(pclass, table):
+        have = table_chars(table)
+        hs = set(have)
+        extra = []
+        for m in regex.finditer(pclass + "+", every):
+            extra.extend(ord(ch) for ch in m.group() if ch not in hs)
+        rs: list[list[int]] = []
+        for c in extra:
+            if rs and c == rs[-1][1] + 1:
+                rs[-1][1] = c
+            else:
+                rs.append([c, c])
+        cls = ("[" + pclass + "--[" + "".join("\\U%08X-\\U%08X" % (a, b) for a, b in rs) + "]]") if rs else pclass
+        ok = "".join(regex.findall(cls + "+", every, flags=regex.V1)) == have
+        return cls if ok else None
+
+    try:
+        L = exact(r"\p{L}", CAT_L)
+        N = exact(r"\p{N}", CAT_N)
+        U = exact(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", CAT_UPPER_MIX)
+        LW = exact(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]", CAT_LOWER_MIX)
+        ws = _tekken_class(WHITE_SPACE)
+        pat = None
+        if None not in (L, N, U, LW):
+            pre, punct, not_ws = f"[^\\r\\n{L}{N}]", f"[^{ws}{L}{N}]", _tekken_class(WHITE_SPACE, negate=True)
+            pat = (f"{pre}?(?:{U}*+{LW}++|{U}++(?<={LW}))"
+                   f"|{pre}?{U}++{LW}*+"
+                   f"|{N}{{1,3}}(?=(?:{N}{{3}})*+(?!{N}))"
+                   f"|{N}{{1,2}}"
+                   f"| ?{punct}++[\\r\\n/]*+"
+                   f"|{ws}*[\\r\\n]+"
+                   f"|{ws}+(?!{not_ws})"
+                   f"|{ws}+"
+                   f"|(?s:.)")
+            # (the same alternatives as _tekken_pattern with exact classes; serve/test_nano_dialect.py compares the two splits on every code point)
+    except regex.error:
+        pat = None
+    _TEKKEN_FAST.append(pat)
+    return pat
+
+
+TEKKEN_PRES = ("tekken-num3",)
+# bytes -> the byte-level alphabet in one str.translate (a latin-1 decode keeps one character per byte)
+_BYTE_TRANS = {b: BYTE_TO_UNICODE[b] for b in range(256)}
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
     matches and the unmatched spans between them."""
@@ -153,8 +252,8 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
-    None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k",
+    "tekken" (NemoChonk-Nano's "tekken-num3"), or None for a type this file does not know (the server refuses to start then: never another rule).  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p in ("qwen35", "qwen4"):
         # llama.cpp maps "qwen4" to the same LLAMA_VOCAB_PRE_TYPE_QWEN35 rule as "qwen35" (src/llama-vocab.cpp,
@@ -168,6 +267,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "deepseek3"
     if p in O200K_PRES:
         return "o200k"
+    if p in TEKKEN_PRES:
+        return "tekken"
     return None
 
 
@@ -190,7 +291,11 @@ class Tokenizer:
                                       "running it with the wrong rule would change what it reads." % (pre,))
         self.token_types = token_types
         self.special_ids = special_ids or {}
-        if pre == "hy_v4":
+        self.tekken = pre_tokenizer_kind(pre) == "tekken"
+        # Whether a prompt starts with the BOS token: per model (NemoChonk-Nano's Tekken prompts start with <s>, id 1; the
+        # Qwen family's never did).  Read by the prompt renderer (serve/nano_dialect.py), written into tokenizer/tokenizer.json.
+        self.add_bos = self.tekken
+        if pre == "hy_v4" or self.tekken:
             # Hy4-Flash packs and GGUF metadata keep fully qualified token-id keys; both entry points present the same EOS/BOS contract
             # to the server (scoped to this family: every other model keeps the dict it was given).
             self.special_ids = dict(self.special_ids)
@@ -207,6 +312,18 @@ class Tokenizer:
         # model was trained with, so both are checked here rather than discovered as a bad answer later.
         self.ranks: dict[tuple[str, str], int] = {}
         ids_get = self.ids.get
+        if self.tekken:
+            # Tekken (tiktoken-style) BPE, as the upstream engine runs it (nc_tekken.hpp bpe_encode_piece): a pair merges by
+            # the RANK OF THE MERGED BYTES (its token id), not by a merge list, so the GGUF's merges are not read.  Only
+            # ordinary tokens take part: the leading control tokens (type 3; 1000 in Tekken v15) are never a BPE result.
+            n_spec = 0
+            if token_types:
+                while n_spec < len(tokens) and token_types[n_spec] == 3:
+                    n_spec += 1
+            self.n_special = n_spec or 1000
+            self._tk_ids = {t: i for i, t in enumerate(tokens)
+                            if i >= self.n_special and not (token_types and i < len(token_types) and token_types[i] == 3)}
+            merges = ()
         for i, m in enumerate(merges):
             parts = m.split(" ")
             if len(parts) != 2:
@@ -219,7 +336,11 @@ class Tokenizer:
             p0 = self.tokens[i0] if i0 is not None else sys.intern(p0)
             p1 = self.tokens[i1] if i1 is not None else sys.intern(p1)
             self.ranks[(p0, p1)] = i
-        if pre_tokenizer_kind(pre) == "deepseek3":
+        if self.tekken:
+            fast = _tekken_fast_pattern()
+            self._re = regex.compile(fast, regex.V1) if fast else regex.compile(_tekken_pattern())
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
         elif pre_tokenizer_kind(pre) == "o200k":
@@ -288,9 +409,12 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+        tk = cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
+                 list(md.get("tokenizer.ggml.token_type") or []) or None,
+                 md.get("tokenizer.ggml.pre", "qwen35"), special)
+        if "tokenizer.ggml.add_bos_token" in md:          # the GGUF says it (NemoChonk-Nano: true)
+            tk.add_bos = bool(md["tokenizer.ggml.add_bos_token"])
+        return tk
 
     @classmethod
     def from_hf(cls, tokenizer_json, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> "Tokenizer":
@@ -410,7 +534,88 @@ class Tokenizer:
         """Drop cached piece encodings when a model unloads."""
         self._piece_ids.clear()
 
+    def _bpe_tekken(self, mapped: str) -> list[int]:
+        """One pre-token piece (byte-mapped) -> ids, exactly as the upstream engine's bpe_encode_piece: the whole piece when it is
+        a token; else merge the adjacent pair whose concatenation has the lowest rank (leftmost on a tie) until none is a token;
+        a part that is no token falls back to its single bytes (UNK 0 for a byte that is none either)."""
+        tk = self._tk_ids
+        got = tk.get(mapped)
+        if got is not None:
+            return [got]
+        if len(mapped) > self.HEAP_MIN:
+            import heapq
+            parts = list(mapped)
+            n = len(parts)
+            nxt = list(range(1, n)) + [-1]
+            prv = list(range(-1, n - 1))
+            heap = []
+            for i in range(n - 1):
+                r = tk.get(parts[i] + parts[i + 1])
+                if r is not None:
+                    heap.append((r, i, parts[i], parts[i + 1]))
+            heapq.heapify(heap)
+            while heap:
+                r, i, left, right = heapq.heappop(heap)
+                j = nxt[i]
+                if parts[i] != left or j < 0 or parts[j] != right:
+                    continue
+                parts[i] = left + right
+                parts[j] = None
+                k = nxt[j]
+                nxt[i] = k
+                if k >= 0:
+                    prv[k] = i
+                    r2 = tk.get(parts[i] + parts[k])
+                    if r2 is not None:
+                        heapq.heappush(heap, (r2, i, parts[i], parts[k]))
+                p = prv[i]
+                if p >= 0:
+                    r2 = tk.get(parts[p] + parts[i])
+                    if r2 is not None:
+                        heapq.heappush(heap, (r2, p, parts[p], parts[i]))
+            parts = [s for s in parts if s is not None]
+        else:
+            parts = list(mapped)
+            while len(parts) > 1:
+                best, best_rank = -1, None
+                for i in range(len(parts) - 1):
+                    r = tk.get(parts[i] + parts[i + 1])
+                    if r is not None and (best_rank is None or r < best_rank):
+                        best, best_rank = i, r
+                if best < 0:
+                    break
+                parts[best:best + 2] = [parts[best] + parts[best + 1]]
+        out = []
+        for s in parts:
+            i = tk.get(s)
+            if i is not None:
+                out.append(i)
+            else:
+                out.extend(tk.get(ch, 0) for ch in s)
+        return out
+
+    def _encode_tekken(self, text: str) -> list[int]:
+        """Plain text -> ids with the upstream engine's encode_plain: no special-token matching at all (a "[INST]" in a message is
+        text), the tekken-num3 split, Tekken BPE.  A lone surrogate (a JSON "\\ud800") is encoded as upstream does: its three bytes."""
+        out: list[int] = []
+        cache = self._piece_ids
+        for piece in self._split(text):
+            got = cache.get(piece)
+            if got is None:
+                got = self._bpe_tekken(piece.encode("utf-8", "surrogatepass").decode("latin-1").translate(_BYTE_TRANS))
+                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
+                    cache[piece] = got
+            out.extend(got)
+        return out
+
+    def encode_plain(self, text: str) -> list[int]:
+        """Text with no special-token matching (the upstream Tekken engine's encode_plain).  The prompt renderer of a Tekken
+        model (serve/nano_dialect.py) builds the prompt from these and the control ids it places itself."""
+        return self._encode_tekken(text) if self.tekken else self._encode_plain(text)
+
     def _encode_plain(self, text: str) -> list[int]:
+        if self.tekken:
+            return self._encode_tekken(text)
         out: list[int] = []
         if self.nfc:
             import unicodedata
@@ -626,9 +831,9 @@ class PromptEncoder:
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    out = pathlib.Path(out_dir) / "tokenizer"
+def extract(gguf_path, out_dir, dest=None) -> dict:
+    """Write the tokenizer into `<out_dir>/tokenizer/` (or into `dest` itself) so the engine never opens the weight shards for it."""
+    out = pathlib.Path(dest) if dest is not None else pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
     is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
@@ -638,12 +843,15 @@ def extract(gguf_path, out_dir) -> dict:
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,
-        "add_bos_token": False,
+        # per model: NemoChonk-Nano's Tekken prompts start with BOS (<s>, id 1); the Qwen family's never did
+        "add_bos_token": bool(tk.add_bos),
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern": _tekken_pattern() if tk.tekken else O200K_PATTERN if is_o200k else QWEN35_PATTERN,
+        "pre_pattern_source": ("src-nemochonk-base nc_tekken.hpp match_tekken_v15_piece (tekken-num3), Tekken BPE by merged-bytes rank"
+                               if tk.tekken else "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+                               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in

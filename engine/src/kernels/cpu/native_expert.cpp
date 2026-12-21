@@ -22,6 +22,9 @@
 
 #include <algorithm>
 #include <cmath>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -362,50 +365,38 @@ bool kq512_ok(int type) {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
-    // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
-    // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
-    // are known here, and their rows run on tq_cpu.hpp.
-    const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
-    const Tr tg = tq_g ? Tr{} : traits(gu_type);
-    const Tr td = tq_d ? Tr{} : traits(d_type);
-    if ((!tq_g && !tg.has_dot()) || (!tq_d && !td.has_dot())) {
-        err = "native experts: " STRATA_POOL_LIB " has no dot product for type " + std::to_string(!tq_g && !tg.has_dot() ? gu_type : d_type);
+    // Nano-only build: gate-less MXFP4 up [n_embd -> n_ff] and MXFP4 down [n_ff -> n_embd] (kExpertShape in
+    // strata/nano/layer_api.hpp: 768 -> 4096 -> 768).  The blob is [up rows | down rows] unless a job's own fmt points
+    // the offsets into the mapping.
+    if (gu_type != kMxfp4Type || d_type != kMxfp4Type) {
+        err = "native experts: the Nano build runs MXFP4 (type 39) up / down experts only, got types " +
+              std::to_string(gu_type) + " / " + std::to_string(d_type);
         return false;
     }
-    const int vdt_g = tq_g ? kTQ8_0 : tg.vec_dot_type;
-    const int vdt_d = tq_d ? kTQ8_0 : td.vec_dot_type;
-    const Tr ag = traits(vdt_g);
-    const Tr ad = traits(vdt_d);
-    if (!ag.has_from_float() || !ad.has_from_float()) {
-        err = "native experts: " STRATA_POOL_LIB " cannot quantize an activation for this layer";
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % 32 || n_ff % 32) {
+        err = "native experts: expert geometry is not whole MXFP4 blocks";
         return false;
     }
-    if ((tq_g ? n_embd % kTqBlock : n_embd % blck_size_of(gu_type)) ||
-        (tq_d ? n_ff % kTqBlock : n_ff % blck_size_of(d_type)) ||
-        n_embd % blck_size_of(vdt_g) || n_ff % blck_size_of(vdt_d)) {
-        err = "native experts: expert geometry is not whole blocks";
+    if (n_ff > FF) {   // the pool's ff rows (SplitBufMulti::ff, FF = the compiled n_ff) hold the intermediate
+        err = "native experts: expert width " + std::to_string(n_ff) + " exceeds the pool's FF scratch " + std::to_string(FF);
         return false;
     }
     f.gu_type = gu_type;
     f.d_type = d_type;
-    f.gu_act = (int) vdt_g;
-    f.d_act = (int) vdt_d;
+    f.gu_act = kNativeActF32;
+    f.d_act = kNativeActF32;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
-    f.gu_row = tq_g ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type) : row_size_of(gu_type, n_embd);
-    f.d_row = tq_d ? (size_t) (n_ff / kTqBlock) * tq_block_bytes(d_type) : row_size_of(d_type, n_ff);
-    f.up_off = f.gu_row * (size_t) n_ff;
-    f.down_off = 2 * f.up_off;
+    f.gu_row = (size_t) (n_embd / 32) * kMxfp4BlockBytes;
+    f.d_row = (size_t) (n_ff / 32) * kMxfp4BlockBytes;
+    f.up_off = 0;
+    f.down_off = f.gu_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
-    // NVFP4 in any projection: one scale tail per blob; a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has 1.0 for
-    // the other projection's scale (tools/iq_pack.py), so every path below multiplies by the tail unconditionally
-    if (gu_type == kNvfp4Type || d_type == kNvfp4Type) {
-        f.tail_off = f.bytes;
-        f.bytes += kNvfp4Tail;
-    }
-    f.act_bytes = row_size_of(vdt_g, n_embd);
-    f.h_bytes = row_size_of(vdt_d, n_ff);
-    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+    f.act_bytes = (size_t) n_embd * sizeof(float);
+    f.h_bytes = (size_t) n_ff * sizeof(float);
+    f.tail_off = 0;
+    f.h_f32 = true;
+    if (f.act_bytes > kNativeActBytes) {
         err = "native experts: activation larger than the pool's buffers";
         return false;
     }
@@ -512,6 +503,10 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.gu_type == kMxfp4Type) {   // Nano: the F32 latent as it is
+        std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float));
+        return;
+    }
     if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
@@ -525,6 +520,10 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.d_type == kMxfp4Type) {   // Nano: the F32 intermediate as it is (the pool passes its ff rows instead)
+        if (dst != h) std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float));
+        return;
+    }
     if (f.had_d) {
         thread_local std::vector<float> tmp;
         tmp.assign(h, h + f.n_ff);
@@ -556,9 +555,229 @@ int native_gu_mt_min(int gu_type) {
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
+
+// ---- NemoChonk-Nano routed experts: MXFP4 up -> ClampedReLU2(16) -> MXFP4 down, F32 activations -------------------
+// UP's arithmetic (src-nemochonk-base engine/src/nemochonk/nc_cpu_mxfp4_avx2.cpp / nc_cpu_mxfp4.cpp), read from the GGUF
+// blocks in place.  UP repacks a type-39 block into OCP order first (convert_mxfp4_blk_to_ocp); its unpacklo / unpackhi
+// of the low / high nibble lookups then hold values 0..15 / 16..31 - exactly the low / high nibble lookups of the GGUF
+// block itself, so the same registers, the same FMA order and the same horizontal sum give UP's bits.
+namespace {
+
+inline float mx_e8m0(uint8_t e) noexcept {   // UP's e8m0_to_f32: 0 for e == 0 (the block is skipped)
+    if (e == 0) return 0.0f;
+    const uint32_t bits = (uint32_t) e << 23;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float mx_bf16_round(float x) noexcept {   // UP's bf16_round_f32
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof(float));
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    u &= 0xFFFF0000u;
+    std::memcpy(&x, &u, sizeof(float));
+    return x;
+}
+
+inline float mx_clamped_relu2(float x) noexcept {   // UP's clamped_relu2_scalar, clamp 16
+    if (x <= 0.0f) return 0.0f;
+    float c = kNanoActClamp * std::tanh(x / kNanoActClamp);
+    c = mx_bf16_round(c);
+    return c > 0.0f ? mx_bf16_round(c * c) : 0.0f;
+}
+
+// Portable rows (a CPU without AVX2/FMA): same block order, scalar sums - not UP's bits, never taken on the target PCs.
+constexpr float kMxE2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                               -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+float mx_dot_scalar(const uint8_t* row, const float* x, int K) noexcept {
+    float total = 0.0f;
+    for (int b = 0; b < K / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * kMxfp4BlockBytes;
+        const float sc = mx_e8m0(blk[0]);
+        if (sc == 0.0f) continue;
+        const float* xb = x + b * 32;
+        float bacc = 0.0f;
+        for (int j = 0; j < 16; ++j)
+            bacc += kMxE2M1[blk[1 + j] & 0x0F] * xb[j] + kMxE2M1[blk[1 + j] >> 4] * xb[j + 16];
+        total += bacc * sc;
+    }
+    return total;
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#define STRATA_MX_AVX2 1
+#define MX_AVX2 __attribute__((target("avx2,fma")))
+
+MX_AVX2 inline float mx_hsum(__m256 v) noexcept {   // UP's hsum256_ps_avx2
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+// One block's 32 doubled E2M1 values in element order: q0 = values 0..15, q1 = values 16..31 (int8)
+MX_AVX2 inline void mx_block_q(const uint8_t* blk, __m128i& q0, __m128i& q1) noexcept {
+    const __m128i lut_2x = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 1));
+    q0 = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo));
+    q1 = _mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+}
+
+// UP's nc_mxfp4_dot_f32_avx2_impl (= each row of nc_mxfp4_gemv_4rows_avx2_impl): per block mul + 3 fmadd, then
+// fmadd(block, 0.5 * scale, total); four rows interleaved for the loads, each row's arithmetic unchanged.
+MX_AVX2 void mx_dot4_avx2(const uint8_t* const* rows, int nr, const float* x, int K, float* out) noexcept {
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int b = 0; b < K / 32; ++b) {
+        const float* xb = x + b * 32;
+        const __m256 x0 = _mm256_loadu_ps(xb + 0), x1 = _mm256_loadu_ps(xb + 8);
+        const __m256 x2 = _mm256_loadu_ps(xb + 16), x3 = _mm256_loadu_ps(xb + 24);
+        for (int i = 0; i < nr; ++i) {
+            const uint8_t* blk = rows[i] + (size_t) b * kMxfp4BlockBytes;
+            const uint8_t e = blk[0];
+            if (e == 0) continue;
+            const __m256 vs = _mm256_set1_ps(0.5f * mx_e8m0(e));
+            __m128i q0, q1;
+            mx_block_q(blk, q0, q1);
+            __m256 ba = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), x0);
+            ba = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), x1, ba);
+            ba = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), x2, ba);
+            ba = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), x3, ba);
+            acc[i] = _mm256_fmadd_ps(ba, vs, acc[i]);
+        }
+    }
+    for (int i = 0; i < nr; ++i) out[i] = mx_hsum(acc[i]);
+}
+
+// UP's nc_mxfp4_row_multi_tok_avx2_impl: the block's weights scaled once (w = q * 0.5 scale), then per token 4 fmadd.
+MX_AVX2 void mx_row_multi_avx2(const uint8_t* row, const float* const* x, int cnt, int K, float* out) noexcept {
+    __m256 acc[8];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+    for (int b = 0; b < K / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * kMxfp4BlockBytes;
+        const uint8_t e = blk[0];
+        if (e == 0) continue;
+        const __m256 vs = _mm256_set1_ps(0.5f * mx_e8m0(e));
+        __m128i q0, q1;
+        mx_block_q(blk, q0, q1);
+        const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), vs);
+        const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), vs);
+        const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), vs);
+        const __m256 w3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), vs);
+        const int off = b * 32;
+        for (int m = 0; m < cnt; ++m) {
+            const float* xb = x[m] + off;
+            __m256 a = acc[m];
+            a = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb + 0), a);
+            a = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8), a);
+            a = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), a);
+            a = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), a);
+            acc[m] = a;
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out[m] = mx_hsum(acc[m]);
+}
+// WindowInvariant for 2..MAXT tokens: mx_dot4_avx2's per-token arithmetic bit for bit (mul + 3 fmadd per block, then
+// fmadd(block, 0.5 * scale, total), same hsum), with the block's weights decoded once for all tokens.  A row's value
+// is then the same in a 1-token decode window and in an N-token verify window (spec == no-spec).
+MX_AVX2 void mx_row_multi_inv_avx2(const uint8_t* row, const float* const* x, int cnt, int K, float* out) noexcept {
+    __m256 acc[MAXT];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+    for (int b = 0; b < K / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * kMxfp4BlockBytes;
+        const uint8_t e = blk[0];
+        if (e == 0) continue;
+        const __m256 vs = _mm256_set1_ps(0.5f * mx_e8m0(e));
+        __m128i q0, q1;
+        mx_block_q(blk, q0, q1);
+        const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0));
+        const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8)));
+        const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1));
+        const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8)));
+        const int off = b * 32;
+        for (int m = 0; m < cnt; ++m) {
+            const float* xb = x[m] + off;
+            __m256 ba = _mm256_mul_ps(w0, _mm256_loadu_ps(xb + 0));
+            ba = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8), ba);
+            ba = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), ba);
+            ba = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), ba);
+            acc[m] = _mm256_fmadd_ps(ba, vs, acc[m]);
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out[m] = mx_hsum(acc[m]);
+}
+#undef MX_AVX2
+#endif
+
+// Rows [r0, r1) of one MXFP4 matrix (row_bytes apart from `w`) against `nt` F32 inputs of K values: y[t][r - r0 + 0]
+// via `put(t, r, value)`.  multi: UP's multi-token row for 2..8 tokens; otherwise every token takes the single-row dot.
+template <class Put>
+void mx_rows(const uint8_t* w, size_t row_bytes, int K, const float* const* x, int nt, int r0, int r1, bool multi,
+             Put put) {
+#if defined(STRATA_MX_AVX2)
+    static const bool avx2 = cpu_avx2_ok();
+    if (avx2) {
+        if (multi && nt > 1) {
+            float om[MAXT];
+            for (int r = r0; r < r1; ++r) {
+                mx_row_multi_avx2(w + (size_t) r * row_bytes, x, nt, K, om);
+                for (int t = 0; t < nt; ++t) put(t, r, om[t]);
+            }
+            return;
+        }
+        if (nt > 1) {   // WindowInvariant: the single-token arithmetic, weights decoded once per row
+            float om[MAXT];
+            for (int r = r0; r < r1; ++r) {
+                mx_row_multi_inv_avx2(w + (size_t) r * row_bytes, x, nt, K, om);
+                for (int t = 0; t < nt; ++t) put(t, r, om[t]);
+            }
+            return;
+        }
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; r += 4) {
+                const int nr = (std::min)(4, r1 - r);
+                const uint8_t* rows[4];
+                for (int i = 0; i < nr; ++i) rows[i] = w + (size_t) (r + i) * row_bytes;
+                float o4[4];
+                mx_dot4_avx2(rows, nr, x[t], K, o4);
+                for (int i = 0; i < nr; ++i) put(t, r + i, o4[i]);
+            }
+        return;
+    }
+#endif
+    (void) multi;
+    for (int t = 0; t < nt; ++t)
+        for (int r = r0; r < r1; ++r) put(t, r, mx_dot_scalar(w + (size_t) r * row_bytes, x[t], K));
+}
+
+template <NativeArithmetic Arithmetic>
+void nano_up_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
+                  int r1) {
+    const float* x[MAXT];
+    for (int t = 0; t < nt; ++t) x[t] = static_cast<const float*>(act[t]);
+    mx_rows(blob + f.up_off, f.gu_row, (int) f.n_embd, x, nt, r0, r1, Arithmetic == NativeArithmetic::Default,
+            [ff](int t, int r, float v) { ff[t][r] = mx_clamped_relu2(v); });
+}
+
+template <NativeArithmetic Arithmetic>
+void nano_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
+                    int r1) {
+    const float* h[MAXT];
+    for (int t = 0; t < nt; ++t) h[t] = static_cast<const float*>(hq[t]);
+    mx_rows(blob + f.down_off, f.d_row, (int) f.n_ff, h, nt, r0, r1, Arithmetic == NativeArithmetic::Default,
+            [out](int t, int r, float v) { out[t][r] = v; });
+}
+
+}  // namespace
+
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.gu_type == kMxfp4Type) { nano_up_rows<Arithmetic>(f, blob, act, nt, ff, r0, r1); return; }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -792,6 +1011,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.d_type == kMxfp4Type) { nano_down_rows<Arithmetic>(f, blob, hq, nt, out, r0, r1); return; }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;

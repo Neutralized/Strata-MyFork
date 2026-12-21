@@ -344,6 +344,8 @@ from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
+from serve import nano_kind  # noqa: E402   (NemoChonk-Nano: this branch's model, serve/nano_kind.py)
+from serve import nano_dialect  # noqa: E402   (its prompt as token ids, its output parser)
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -528,7 +530,8 @@ class MockEngine:
     def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
                  cycle: bool = False):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
-        end = tokenizer.encode(IM_END, parse_special=True)
+        end = ([int((tokenizer.special_ids or {}).get("eos", 2))] if getattr(tokenizer, "tekken", False)   # NemoChonk-Nano: </s> (2)
+               else tokenizer.encode(IM_END, parse_special=True))
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
@@ -813,7 +816,9 @@ class ConvCacheLog:
         return dict(self.state)
 
 
-EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
+# NemoChonk-Nano (this branch's only model): </s> (2) ends a turn.  The engine's own default (--eos-ids) is still Qwen's 248044/248046
+# until WP7, so the run config passes --eos-ids 2; this set is what the batch slots read.
+EOS_IDS = set(nano_dialect.EOS_IDS)
 
 
 def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -> None:
@@ -3368,7 +3373,10 @@ class Vision:
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
-        self.elastic = cfg.get("elastic") is True
+        # "stream": true: a reader that puts its weights on the card for the picture alone (NemoChonk-Nano's): started for a request's
+        # pictures, stopped right after them; it goes into the VRAM that is free, the expert cache is not asked
+        self.stream = cfg.get("stream") is True
+        self.elastic = cfg.get("elastic") is True or self.stream
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
@@ -4751,6 +4759,12 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+        if family == nano_kind.FAMILY:                        # NemoChonk-Nano (serve/nano_dialect.py): </s> ends a turn, the output is read token by token
+            self.stop_ids = set(nano_dialect.EOS_IDS)
+            if isinstance(self.engine, StrataEngine):
+                self.engine._model_eos_ids = set(self.stop_ids)
+            self.parser_cls = nano_dialect.NanoOutputParser
+            self.think_end = nano_dialect.THINK_END
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5047,7 +5061,8 @@ class Service:
         or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False))
+                    and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -5141,13 +5156,14 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or v.alive():
             return
-        if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
+        if getattr(v, "cpu_only", False) or getattr(v, "stream", False):   # a CPU reader needs no VRAM, so the cache is not asked
             t0 = time.time()
             try:
                 v.restart()
             except Exception as e:
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
-            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, on the CPU", flush=True)
+            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, "
+                  f"{'for this request' if getattr(v, 'stream', False) else 'on the CPU'}", flush=True)
             return
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
@@ -5222,7 +5238,7 @@ class Service:
 
     def start_vision_idle(self):
         v = self.vision
-        if not getattr(v, "elastic", False):
+        if not getattr(v, "elastic", False) or getattr(v, "stream", False):
             return
         print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
               f"without one", flush=True)
@@ -5956,6 +5972,8 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if self.family == nano_kind.FAMILY:           # NemoChonk-Nano: ids, never a rendered template (serve/nano_dialect.py)
+            return self.encode_nano(messages, tools, kwargs)[0]
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
@@ -6007,8 +6025,14 @@ class Service:
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                stream = getattr(self.vision, "stream", False)
+                                if not (stream and self.vision.all_cached([src])):   # (a resent history: no start for a known picture)
+                                    self._vision_up()     # an elastic encoder is not running until a picture needs it
+                                try:
+                                    self.vision.encode(src)
+                                finally:
+                                    if stream:
+                                        self.vision.unload()
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -6018,6 +6042,21 @@ class Service:
                     print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         return fetched
+
+    def encode_nano(self, messages, tools, kwargs, req=None) -> tuple[list[int], str]:
+        """NemoChonk-Nano's prompt ids and the effort it was built with.  An OpenAI chat request the server did not change (no MCP
+        tools added, no response_format instruction) is read from the request itself, exactly as the upstream server reads it
+        (nano_dialect.encode_request: the ids are upstream's); any other route (Anthropic, Responses, a changed request) from the
+        server's own message form (nano_dialect.messages_from_internal)."""
+        default = self.effort_default() or nano_dialect.DEFAULT_EFFORT
+        if (isinstance(req, dict) and isinstance(req.get("messages"), list) and not req.get("strata_mcp")
+                and req.get("response_format") in (None, {"type": "text"})
+                # (a picture the server took out of `messages`, one it cannot read, is a note in their text: read those then)
+                and nano_dialect.request_pictures(req) == len(images_of(messages))):
+            return nano_dialect.encode_request(self.tok, req, default), nano_dialect.request_effort(req, default)
+        msgs, tools_json = nano_dialect.messages_from_internal(messages, tools)
+        effort = "none" if kwargs.get("enable_thinking") is False else kwargs.get("reasoning_effort") or default
+        return nano_dialect.encode(self.tok, msgs, effort, tools_json), effort
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -6051,7 +6090,16 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        if self.family == nano_kind.FAMILY:           # NemoChonk-Nano: the prompt as upstream builds it, as ids (serve/nano_dialect.py)
+            ids, effort = self.encode_nano(messages, tools, kwargs, req)
+            encoded_ids = ids
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
+            kwargs["reasoning_effort"] = effort       # (the effort the prompt was built with: thinking_enabled below reads it)
+            if isinstance(req, dict) and req.get("strata_prefix"):
+                print("[strata] strata_prefix ignored: not available for NemoChonk-Nano yet", flush=True)
+                req["strata_prefix"] = {}
+        else:
+            ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -6122,9 +6170,11 @@ class Service:
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
+        nano = self.family == nano_kind.FAMILY
         if images:
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
+            if not nano:
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
@@ -6139,12 +6189,16 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    if getattr(self.vision, "stream", False):
+                        self.vision.unload()          # the card is the engine's again before the prompt is read
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+                literal = self.tok.encode(IMAGE_PAD, parse_special=False) if not nano else []
                 out, k = [], 0
-                for j, t in enumerate(ids):
+                if nano:                                # NemoChonk-Nano: [IMG] rows, [IMG_BREAK] between them, [IMG_END]
+                    out, k = nano_dialect.expand_pictures(ids, [nano_dialect.picture_grid(p) for p, _ in encoded]), len(encoded)
+                for j, t in enumerate(ids if not nano else ()):
                     if t == pad and j > 0 and ids[j - 1] == start:
                         # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                         if k == len(encoded):
@@ -6495,6 +6549,7 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        nano_ids = hasattr(parser, "feed_id")          # NemoChonk-Nano's parser reads the generated ids themselves
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -6735,6 +6790,8 @@ class Service:
                                 tail = (tail + piece)[-2:]
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
+                                elif nano_ids:                  # NemoChonk-Nano: its control tokens are read by id (serve/nano_dialect.py)
+                                    evs = cut(parser.feed_id(t, piece))
                                 else:
                                     evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)
@@ -8278,6 +8335,8 @@ def make_handler(svc: Service):
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
                                               "output_modalities": ["text"]}}
+                    if svc.family == nano_kind.FAMILY:      # NemoChonk-Nano: its reasoning efforts here too (/props has them in chat_template_caps)
+                        model["reasoning_effort_levels"] = list(nano_dialect.EFFORT_LEVELS)
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
@@ -8606,6 +8665,8 @@ def make_handler(svc: Service):
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
+            if svc.family == nano_kind.FAMILY:         # the upstream NemoChonk server's field
+                props["arch"] = nano_kind.ARCH
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
                 props["build_info"] = "Strata " + str(version)
@@ -9610,7 +9671,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
 
 
 def arch_from_tokenizer(arch, pre):
-    return arch or ("hy4-flash" if pre == "hy_v4" else None)
+    return arch or ("hy4-flash" if pre == "hy_v4" else nano_kind.ARCH if nano_kind.is_nano_tokenizer(pre) else None)
 
 
 #: AMD (HIP): the rule works there (the HIP reader starts on the first picture, +5.4 s on an R9700, and stops when idle) but is OFF by default: with no shrinking
@@ -9745,6 +9806,22 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         return True
     if not isinstance(cfg, dict):
         return False
+    if nano_kind.is_nano(cfg):
+        # NemoChonk-Nano: the tokenizer (vocab, Tekken control tokens, add_bos) and the template text come from the GGUF's metadata,
+        # read here once into the config's "tokenizer" directory (the header only: ~1 s, no tensor is read)
+        args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+        raw = next((str(args[i + 1]) for i, t in enumerate(args) if t in ("--native", "--model") and i + 1 < len(args)), None)
+        gguf = Path(raw) if raw else None
+        if gguf is not None and not gguf.is_absolute():
+            gguf = Path(str(cfg.get("cwd") or ".")) / gguf
+        if gguf is not None and gguf.is_file() and gguf.suffix.lower() == ".gguf":
+            tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            import strata_tokenizer as ST
+            ST.extract(gguf, None, dest=tpath)
+            print(f"[strata] NemoChonk-Nano: tokenizer written from {gguf.name} -> {tpath}", flush=True)
+        return (tpath / "vocab.json").exists()
     is_hy4 = hy4_kind.is_hy4(cfg)
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
@@ -10078,6 +10155,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+        if "add_bos_token" in tcfg:                     # per model: NemoChonk-Nano's prompts start with <s> (1)
+            tok.add_bos = bool(tcfg["add_bos_token"])
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
@@ -10113,7 +10192,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
-            elastic = cfg["vision"].get("elastic") is True
+            elastic = cfg["vision"].get("elastic") is True or cfg["vision"].get("stream") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else
                   "vision encoder unloaded; it starts with the model ...", flush=True)
@@ -10215,10 +10294,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
+    # the model's own chat template (exported with its tokenizer).  NemoChonk-Nano's prompt is built as ids by serve/nano_dialect.py
+    # (NanoTemplate only carries the GGUF's template text and the capabilities for /props).  A strata engine never falls back to the
+    # Qwen template this package ships (it would render another model's prompt without a word); only the mock engine of the tests does.
     tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
-                  model_name=default_model_name(cfg), vision=vision,
+    nano = bool(getattr(tok, "tekken", False))
+    if nano:
+        template = nano_kind.NanoTemplate(tpl)
+    elif tpl.exists():
+        template = ChatTemplate(tpl)
+    elif a.engine == "strata":
+        raise SystemExit(f"[strata] {nano_kind.refuse_template(tpath)}")
+    else:
+        template = ChatTemplate(ROOT / "serve/chat_template.jinja")
+    svc = Service(engine, tok, template,
+                  model_name=default_model_name({**cfg, "arch": cfg.get("arch") or nano_kind.ARCH} if nano else cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
@@ -10228,10 +10318,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
-        svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
+        svc.model_arch = cfg.get("arch") or (nano_kind.ARCH if nano else "qwen4exp")
+        svc.set_family(nano_kind.FAMILY if nano else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
-        if svc.hy4:
+        if nano:
+            svc._force_text = nano_dialect.force_text
+        elif svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
@@ -10250,6 +10342,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         pass
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
+    if nano and a.engine != "strata":                   # the mock engine with NemoChonk-Nano's tokenizer (tests): the same prompt and parser
+        svc.model_arch = nano_kind.ARCH
+        svc.set_family(nano_kind.FAMILY)
+        svc._force_text = nano_dialect.force_text
     svc.answer_room = cfg.get("answer_room") is not False
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg
@@ -10300,7 +10396,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg)).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg) or nano).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling)

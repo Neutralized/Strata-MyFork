@@ -29,6 +29,11 @@ struct ExpertLayout {
     /// and up in shard 3 (native_experts.txt v4, the `gate,up,down` shard column).
     std::vector<std::string> gguf_file;
     int version = 0;                      ///< native_experts.txt's header version (0 = none given)
+    /// NemoChonk-Nano (expert_layout_load_nano): 2 roles, up and down, no gate.  The role slots stay three wide
+    /// (`3 * layer + role`, role 0 = gate) so every reader keeps its indexing; the gate slot spans 0 bytes
+    /// (fmt.up_off = 0).  A row whose layer has no routed experts (dense / no-FFN layers) has bytes 0 and empty spans.
+    int n_roles = 3;
+    std::vector<uint8_t> has_experts;     ///< per layer: 1 = routed experts (Nano: the 28 MoE layers and the MTP row)
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
@@ -106,6 +111,15 @@ const ExpertLayout& expert_layout();
 /// Reads `<pack_dir>/native_experts.txt` when it exists (a native pack), else sets the canonical layout.
 /// Versions up to kExpertLayoutVersion are read; a newer one is refused (a newer packer wrote it).
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+/// NemoChonk-Nano: the table straight from the GGUF (no pack, no native_experts.txt).  Rows 0..39 = the trunk's
+/// blocks; MoE rows hold gate-less MXFP4 (type 39) experts, blob [up 4096 x 768 | down 768 x 4096] = 3342336 B,
+/// io 768, ff 4096; the 12 dense / no-FFN rows are empty.  With `mtp_path` (the MTP GGUF beside the trunk) row 40
+/// holds the MTP block's experts (41 rows).  Offsets / files point into the GGUF files for
+/// FileExpertSource::open_gguf (files are names beside `trunk_shard`).  Sets the process-wide layout.
+bool expert_layout_load_nano(const std::string& trunk_shard, const std::string& mtp_path, std::string& err);
+/// The table as text (one line per row), for the load-only start.
+std::string expert_layout_describe(const ExpertLayout& L);
+
 /// The newest native_experts.txt this engine reads.  v4 = v3 plus the per-role shard column `gate,up,down`,
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models,

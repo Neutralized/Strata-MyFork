@@ -45,6 +45,38 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 
 }  // namespace
 
+#if defined(STRATA_NANO)
+namespace {
+/// NemoChonk-Nano: the mixer ordinals a stage [lo, hi) owns (ordinals follow layer order, so they are contiguous).
+void nano_ranges(int64_t lo, int64_t hi, NanoSeqState& n) {
+    using namespace strata::nano;
+    n.gdp_ord0 = n.dsa_ord0 = -1;
+    n.gdp_n = n.dsa_n = 0;
+    int gb = 0, db = 0;
+    for (int64_t l = 0; l < kLayers; ++l) {
+        const NanoLayer& r = kLayerTable[(int) l];
+        const bool in = l >= lo && l < hi;
+        if (r.mixer == Mixer::GDP) { if (!in && l < lo) ++gb; if (in) ++n.gdp_n; }
+        else { if (!in && l < lo) ++db; if (in) ++n.dsa_n; }
+    }
+    n.gdp_ord0 = gb;
+    n.dsa_ord0 = db;
+}
+uint64_t nano_bytes(const NanoSeqState& n, int64_t cells) {
+    using namespace strata::nano;
+    auto al = [](uint64_t b) { return (b + 255) / 256 * 256; };
+    uint64_t b = 0;
+    static_assert(kGdpState.bytes() % 256 == 0, "nano: GDP state rows stay 256-byte aligned");
+    b += al((uint64_t) n.gdp_n * kGdpState.bytes());
+    b += al((uint64_t) n.gdp_n * NanoSeqState::kReplayLayerBytes);
+    b += al((uint64_t) n.dsa_n * cells * kDsaState.k_bf16_per_token * 2);
+    b += al((uint64_t) n.dsa_n * cells * kDsaState.v_bf16_per_token * 2);
+    b += al((uint64_t) n.dsa_n * cells * kDsaState.idx_bf16_per_token * 2);
+    return b;
+}
+}  // namespace
+#endif
+
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
 static uint64_t ple_hist_bytes() {
@@ -54,6 +86,13 @@ static uint64_t ple_hist_bytes() {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano: only the GDP states, the window's GDP replay rows and the DSA caches (no Qwen state or scratch)
+    (void) k;
+    NanoSeqState ns;
+    nano_ranges(layer_lo, layer_hi, ns);
+    return align_up(nano_bytes(ns, max_cells), SESSION_STATE_ALIGN) + 4096;
+#endif
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
@@ -95,6 +134,30 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+#if defined(STRATA_NANO)
+    {
+        using namespace strata::nano;
+        NanoSeqState& n = s.nano;
+        n = NanoSeqState{};
+        nano_ranges(layer_lo, layer_hi, n);
+        n.cells = max_cells;
+        n.gdp_rows = take((uint64_t) n.gdp_n * kGdpState.bytes());
+        n.replay = take((uint64_t) n.gdp_n * NanoSeqState::kReplayLayerBytes);
+        n.dsa_k = (uint16_t*) take((uint64_t) n.dsa_n * max_cells * kDsaState.k_bf16_per_token * 2);
+        n.dsa_v = (uint16_t*) take((uint64_t) n.dsa_n * max_cells * kDsaState.v_bf16_per_token * 2);
+        n.dsa_idx = (uint16_t*) take((uint64_t) n.dsa_n * max_cells * kDsaState.idx_bf16_per_token * 2);
+        // the Qwen state is not allocated; one QsaState carries max_cells for the code that still asks the primary
+        // QSA state for the context (no arena, qsa_alloc 0: nothing iterates over it)
+        s.qsa_ord0 = 0;
+        s.qsa_alloc = 0;
+        s.gdn_ord0 = n.gdp_ord0;          // the GDP rows double as the GDN rows (conversation checkpoints copy them)
+        s.gdn_alloc = n.gdp_n;
+        s.gdn_state = (float*) n.gdp_rows;
+        s.qsa_states = new QsaState[1]();
+        s.qsa_states[0].max_cells = max_cells;
+        return used;
+    }
+#endif
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
 #ifdef STRATA_WITH_LOOP
@@ -153,6 +216,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
+#if defined(STRATA_NANO)
+    // (the one-entry QsaState placeholder is left as the Qwen path leaves its array: a copied SessionState may share it)
+    s.nano = NanoSeqState{};
+    return;
+#endif
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (s.qsa_states[j].owns_rope) {
             strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
@@ -179,6 +247,21 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     return;
 #endif
     cudaStream_t cs = (cudaStream_t) stream;
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano: a new sequence starts from zero GDP states (ssm and conv history).  The DSA cells need no reset:
+    // position p is written before any query reads it.  The replay rows are written by every window before its commit.
+    (void) g;
+    (void) R_init;
+    {
+        using namespace strata::nano;
+        const NanoSeqState& n = s.nano;
+        if (n.gdp_n > 0) cudaMemsetAsync(n.gdp_rows, 0, (size_t) n.gdp_n * kGdpState.bytes(), cs);
+    }
+    s.ple_prev[0] = -1;
+    s.ple_prev[1] = -1;
+    s.ple_token = -1;
+    return;
+#endif
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
     if (R_init != nullptr) {

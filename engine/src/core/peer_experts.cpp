@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/expert_cache.hpp"   // expert_row
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -300,6 +301,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     std::vector<int64_t> sizes;
     uint64_t used = 0;
     for (const auto& pr : ranked) {
+        if (!strata::core::expert_row(pr.first)) continue;   // NemoChonk-Nano: a dense / no-FFN block has no experts
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
         const uint64_t b = lay.blob_bytes(pr.first);
         const uint64_t b256 = lay.native ? (b + 255) / 256 * 256 : lay.max_blob;

@@ -40,6 +40,29 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
+#if defined(STRATA_NANO)
+    {
+        // NemoChonk-Nano: a DSA cache (nano_dsa_kv_view): bf16 K, V and indexer key, one row per cell.  The indexer key
+        // takes the `scales` part, so it follows the cells like K and V; there are no pooled rows, and the drafter's
+        // layer has an indexer like the trunk's (`index` says nothing here).  Whole pages, as below: a park that reuses
+        // the retained K/V copies the page with the first rewritten cell again.
+        (void) index;
+        using namespace strata::nano;
+        const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+        const int64_t cells = std::min((upto + page - 1) / page * page, st.max_cells);
+        constexpr int kFormatNanoDsa = 64;   // no other format's image restores into it, nor the reverse
+        l = {kFormatNanoDsa, cells, 0, page, 0, 0, 0, 0, 0};
+        using conversation_detail::product;
+        if (!product(l.data, {(uint64_t) cells, (uint64_t) kDsaState.k_bf16_per_token, 2}) ||
+            !product(l.value_data, {(uint64_t) cells, (uint64_t) kDsaState.v_bf16_per_token, 2}) ||
+            !product(l.scales, {(uint64_t) cells, (uint64_t) kDsaState.idx_bf16_per_token, 2})) {
+            error = "conversation snapshot: K/V byte count overflow";
+            return false;
+        }
+        (void) g;
+        return true;
+    }
+#endif
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
@@ -91,6 +114,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+#if defined(STRATA_NANO)
+    return {st.k_pool, st.v_pool, st.k_scale, nullptr, nullptr};
+#endif
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
@@ -104,6 +130,13 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+#if defined(STRATA_NANO)
+    if (upto < 0 || l.cells > st.max_cells || !st.k_pool || !st.v_pool || !st.k_scale) {
+        error = "conversation snapshot: invalid DSA cache";
+        return false;
+    }
+    return true;
+#endif
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -450,7 +483,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index && l.pooled_rows > 0 ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {

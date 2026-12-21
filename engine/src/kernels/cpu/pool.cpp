@@ -1380,7 +1380,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
                     mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else {
         const void* hq[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = nfmt->h_f32 ? (const void*) sb.ff[t] : (const void*) sb.hq[t];   // Nano: F32 ff rows
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
         else
@@ -1515,7 +1515,8 @@ void ExpertPool::dep_task(int i) {
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        if (!f.h_f32)   // Nano: the down rows read the F32 ff rows, nothing to quantize
+            for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
@@ -1524,7 +1525,7 @@ void ExpertPool::dep_task(int i) {
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
-    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = nfmt->h_f32 ? (const void*) sb.ff[t] : (const void*) sb.hq[t];   // Nano: F32 ff rows
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
@@ -1668,7 +1669,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+                else if (!f.h_f32) native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);   // Nano: down reads ff
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);

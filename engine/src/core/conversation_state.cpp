@@ -52,8 +52,14 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
 
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
 // [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
+#if defined(STRATA_NANO)
+// NemoChonk-Nano: the K/V layers are the stage's DSA caches [dsa_ord0, dsa_ord0 + dsa_n); a view of each, by value
+size_t owned_qsa(const SessionState& ss) { return (size_t) std::max(ss.nano.dsa_n, 0); }
+QsaState owned(const SessionState& ss, size_t j) { return nano_dsa_kv_view(ss.nano.dsa(ss.nano.dsa_ord0 + (int) j)); }
+#else
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
+#endif
 
 bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) {
     int64_t previous = -1;
@@ -69,6 +75,12 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+#if defined(STRATA_NANO)
+    // (no indexer tail, dead row or block position: the DSA caches are checked with the K/V image)
+    if (ss.nano.cells != ss.max_cells || (ss.nano.dsa_n > 0 && (!ss.nano.dsa_k || !ss.nano.dsa_v || !ss.nano.dsa_idx)))
+        return fail(error, "invalid DSA cache");
+    return true;
+#endif
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
         const auto block = strata::kernels::qsa_real_shapes().idx_block;
@@ -120,6 +132,15 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     const auto key = geometry_key(g);
     for (size_t i = 0; i < key.size(); ++i)
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano: the running state at a token prefix is the 32 GDP rows (kGdpState: ssm F32 + conv bf16, the
+    // session's gdn_state rows).  DSA has no indexer tail, dead row or block position (one idx-K cell per token, kept in
+    // place like the K/V cells), and there is no PLE history.
+    z.gdn = (size_t) strata::nano::kGdpStateBytesAll;
+    z.ple = 0;
+    z.tail = z.dead = z.block_pos = 0;
+    return true;
+#endif
     size_t recurrence = 0, convolution = 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
@@ -142,6 +163,13 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
 bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, ConversationStateSizes& z,
                                 std::string& error) {
     if (!conversation_state_sizes(g, z, error)) return false;
+#if defined(STRATA_NANO)
+    // the stage's GDP rows (session_init: gdn_state = NanoSeqState::gdp, gdn_alloc = gdp_n); no QSA state is allocated
+    if (ss.gdn_alloc != ss.nano.gdp_n || ss.nano.gdp_n < 0 || ss.nano.gdp_n > strata::nano::kGdpLayers || ss.qsa_alloc != 0)
+        return fail(error, "invalid Nano session layer carve");
+    z.gdn = (size_t) ss.nano.gdp_n * (size_t) strata::nano::kGdpState.bytes();
+    return true;
+#endif
     const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
 #ifdef STRATA_WITH_LOOP
     // a looped adapter's extra passes carve their own rows after the stage's base range
@@ -567,6 +595,34 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
     return true;
 }
 
+#if defined(STRATA_NANO)
+namespace {
+// STRATA_SNAPSHOT_VERIFY (diagnostic, slow): the card's DSA cells and GDP states against the image, right after it was
+// saved and right after it was restored.  The two lines of one conversation carry the same hashes when nothing changed.
+bool nano_verify_image(const char* what, const SavedConversation& image, const SessionState& ss, const ModelGeometry& g,
+                       const QsaState* draft, std::string& error) {
+    static const bool on = std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr;
+    if (!on) return true;
+    const int64_t upto = (int64_t) image.live.ids.size();
+    uint64_t trunk = 0, dr = 0, gdp = 1469598103934665603ull;
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        uint64_t h = 0;
+        if (!conversation_kv_verify(image.kv[j], owned(ss, j), g, upto, true, h, error)) return false;
+        trunk = trunk * 1099511628211ull ^ h;
+    }
+    if (draft && !conversation_kv_verify(image.kv.back(), *draft, g, upto, false, dr, error)) return false;
+    std::vector<uint8_t> back(image.live.gdn.size());
+    if (!copy(back.data(), ss.gdn_state, back.size(), error)) return false;
+    if (back != image.live.gdn) return fail(error, "the GDP states differ from the image");
+    for (const uint8_t b : back) { gdp ^= b; gdp *= 1099511628211ull; }
+    std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY %s layers %lld-%lld: %lld tokens, %zu DSA layers %016llx, drafter %016llx, GDP %016llx\n",
+                 what, (long long) ss.layer_lo, (long long) ss.layer_hi, (long long) upto, owned_qsa(ss),
+                 (unsigned long long) trunk, (unsigned long long) dr, (unsigned long long) gdp);
+    return true;
+}
+}  // namespace
+#endif
+
 // (conversation_snapshot.cpp) STRATA_PARK_TRACE: conversation_kv_save's time since the park's begin, by part (ms)
 void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& copy_ms);
 long conversation_kv_save_trace_faults();   // (E1) minor faults of the K/V buffer resizes of this park's saves
@@ -712,6 +768,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (slot != 0)
             for (auto& k : captured.kv) k.pending = token();
     }
+#if defined(STRATA_NANO)
+    if (!nano_verify_image("parked", captured, ss, g, draft, error)) return false;
+#endif
     image = std::move(captured);
     return true;
 }
@@ -937,6 +996,9 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+#if defined(STRATA_NANO)
+    if (!nano_verify_image("restored", image, ss, g, draft, error)) return ConversationRestore::transfer_failed;
+#endif
     return ConversationRestore::restored;
 }
 

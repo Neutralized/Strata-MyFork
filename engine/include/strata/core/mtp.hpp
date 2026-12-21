@@ -17,6 +17,16 @@
 //     below 2,051 cells - so speculative cells (draft steps, rejected window rows) never touch indexer state and
 //     are simply overwritten when their positions are processed again;
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
+//
+// NemoChonk-Nano build (STRATA_NANO, branch nano-on-qwen4): the Qwen head above is REPLACED by the Nano MTP block
+// (`nano::mtp_block`, UP nc_engine.cu run_mtp_batch:3009-3051) and the machinery around it stays: the round/step
+// graphs, spec depth, min_p / chain_rule window sizing, the pipelined chain (chain_launch / force tokens), the
+// drafter's own high-priority stream and the device token feed.  Cell i pairs the trunk's FINAL NORMED h at position
+// i (what the LM head reads, bf16 [3072]) with the token at i+1 and predicts the token at i+2; a draft step feeds the
+// block's own normed output h back in.  So every "R" row in this API (window_R, set_source_R, prefill's R_rows,
+// draft_first's R_row) is on Nano a bf16 [3072] h row (6144 bytes), passed as `const float*`.  The block's 512 routed
+// experts (expert-table row 40) are resident in VRAM and run on the WP3a GPU runner; its DSA K/V + idx-K cache is
+// the drafter's own; drafts come from the full Q8_0 output head (Tekken ids, no subset, no id filtered).
 #pragma once
 
 #include "strata/core/layer.hpp"
@@ -119,6 +129,12 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
               const MtpDrafter* shared = nullptr);
     void set_window_R(const float* window_R) { window_R_ = window_R; }
+#if defined(STRATA_NANO)
+    /// The request's picture rows (Prefill::embd_rows: one pointer per prompt position, null at a text token; float32
+    /// [n_embd]) for prefill(): a cell whose next position is a picture's takes that row in place of the token's own.
+    /// `n` positions; nullptr: no pictures.  The rows stay valid until the next call.
+    void set_embd_rows(const float* const* rows, int64_t n) { embd_rows_ = rows; embd_rows_n_ = rows ? n : 0; }
+#endif
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
@@ -436,6 +452,21 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano (mtp.cpp, "NEMOCHONK-NANO MTP"): the Nano block's weights, cache, buffers and expert runner
+    struct NanoMtp;
+    NanoMtp* nano_ = nullptr;
+    const float* const* embd_rows_ = nullptr;   ///< set_embd_rows
+    int64_t embd_rows_n_ = 0;
+    bool nano_embed(const int32_t* tok_d, int T, std::string& err);       ///< tokens (device) -> nano_->emb (bf16)
+    bool nano_enqueue_round(int T, std::string& err);                    ///< catch-up over T rows + draft 0
+    bool nano_enqueue_step(int j, std::string& err);                     ///< draft step j (1..max_t-2)
+    bool nano_launch_round(int T, std::string& err);                     ///< the graph if captured, else eager
+    bool nano_launch_step(int j, std::string& err);
+    bool nano_stage_rows(const float* src, int T, std::string& err);     ///< T h rows -> the round's input buffer
+    void nano_free();
+#endif
 };
 
 }  // namespace strata::core

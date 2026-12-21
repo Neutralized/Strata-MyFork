@@ -29,8 +29,122 @@
 #include <vector>
 
 #include "strata/core/vmm.hpp"
+#include "strata/nano/layer_table.hpp"
 
 namespace strata::core {
+
+// ---- NemoChonk-Nano (WP3c): the expert table's rows and roles.  The tiers (VRAM slots, resident RAM copy, split-pin,
+// adaptive swaps, CPU ring) index experts by (row, expert); rows 0..39 are the trunk blocks, row 40 the MTP block.
+// Only the 28 MoE blocks and the MTP row hold routed experts: the 4 dense and 8 no-FFN blocks are empty rows (0-byte
+// blobs) that get no slot, no complement bytes and no place in a swap/adapt loop.
+
+/// Whether expert-table row `row` holds routed experts.
+inline constexpr bool expert_row(int64_t row) {
+    return row >= strata::nano::kLayers ? true : row >= 0 && strata::nano::has_moe((int) row);
+}
+/// The first row >= `row` that holds experts (`row` itself when it does); the dispatch counter steps with it.
+inline constexpr int64_t next_expert_row(int64_t row) {
+    if (row < 0) row = 0;
+    while (row < strata::nano::kLayers && !strata::nano::has_moe((int) row)) ++row;
+    return row;
+}
+inline constexpr int64_t kFirstExpertRow = next_expert_row(0);   ///< 3
+/// Role slots stay `3 * row + role` (0 gate, 1 up, 2 down; expert_layout.hpp); Nano's experts are gate-less, so the
+/// role loops run [kRoleFirst, 3): up, down.
+inline constexpr int kRoleFirst = 1;
+inline constexpr int kRoleEnd = 3;
+/// The routed experts' io width: they read the 768-wide latent (latent_down's output) and write the latent back,
+/// summed into the latent before latent_up (not n_embd 3072).
+inline constexpr int64_t kExpertIo = strata::nano::kLatent;
+/// Gate-less MXFP4 expert blob [up 4096 x 768 | down 768 x 4096]: 17 B per 32 values.
+inline constexpr uint64_t kNanoUpBytes = (uint64_t) strata::nano::kExpertFF * (strata::nano::kLatent / 32 * 17);    // 1,671,168
+inline constexpr uint64_t kNanoDownBytes = (uint64_t) strata::nano::kLatent * (strata::nano::kExpertFF / 32 * 17);  // 1,671,168
+inline constexpr uint64_t kNanoBlobBytes = kNanoUpBytes + kNanoDownBytes;                                            // 3,342,336
+
+/// The rows `[0, n_rows)` that hold experts, in order.
+inline std::vector<int64_t> expert_rows(int64_t n_rows) {
+    std::vector<int64_t> r;
+    for (int64_t l = 0; l < n_rows; ++l)
+        if (expert_row(l)) r.push_back(l);
+    return r;
+}
+
+/// R4.2g per-layer admission over the expert rows only: of `slots`, expert row `row` owns `[lo, hi)` (q = slots / the
+/// expert rows in `[0, n_rows)`, the last expert row takes the remainder); an empty row owns nothing (lo = hi = 0).
+inline void per_row_slot_range(int64_t slots, int64_t n_rows, int64_t row, int64_t& lo, int64_t& hi) {
+    lo = hi = 0;
+    if (n_rows <= 0 || slots <= 0 || row < 0 || row >= n_rows || !expert_row(row)) return;
+    int64_t n = 0, ord = -1, last = -1;
+    for (int64_t l = 0; l < n_rows; ++l)
+        if (expert_row(l)) {
+            if (l == row) ord = n;
+            last = l;
+            ++n;
+        }
+    const int64_t q = slots / n;
+    lo = ord * q;
+    hi = row == last ? slots : (ord + 1) * q;
+}
+
+/// The VRAM tier's slot plan (WP3c), CPU-only so it can be checked without a GPU.  `slot_bytes` is what
+/// ExpertCache::open_sized takes; `pairs` (profile mode) the (row, expert) each slot is filled with, in slot order.
+struct ExpertSlotPlan {
+    std::vector<int64_t> slot_bytes;
+    std::vector<std::pair<int32_t, int32_t>> pairs;   ///< profile mode; empty in per-row mode
+    std::vector<int32_t> per_row;                     ///< slots per row, [n_rows]
+    int64_t quota = 0;                                ///< per-row mode: slots per expert row
+    int64_t skipped = 0;                              ///< profile pairs on rows without experts (passed over)
+    uint64_t bytes = 0;                               ///< arena bytes (ExpertCache::slot_stride of every slot)
+};
+
+/// Plans the slots for a VRAM budget.  `row_blob[l]`: the blob bytes of row l (0: no experts; must agree with
+/// `expert_row`).  `ranked` empty or `per_row` true: every expert row gets the same count q (as many as fit, at most
+/// `n_expert`), rows in order - what per-row admission (per_row_slot_range) expects.  Otherwise the profile's pairs in
+/// rank order until the first that no longer fits; pairs on empty rows are passed over.  `guard`: STRATA_MMQ_DIRECT's
+/// bytes after each blob.  False with `err` when the table disagrees with the Nano layer table.
+inline bool plan_expert_slots(const std::vector<uint64_t>& row_blob, int64_t n_expert,
+                              const std::vector<std::pair<int32_t, int32_t>>& ranked, uint64_t budget, int64_t guard,
+                              bool per_row, ExpertSlotPlan& plan, std::string& err) {
+    plan = ExpertSlotPlan{};
+    const int64_t n_rows = (int64_t) row_blob.size();
+    plan.per_row.assign((size_t) n_rows, 0);
+    auto stride = [guard](uint64_t b) { return (uint64_t) ((b + (uint64_t) (guard > 0 ? guard : 0) + 255) / 256 * 256); };
+    for (int64_t l = 0; l < n_rows; ++l)
+        if ((row_blob[(size_t) l] != 0) != expert_row(l)) {
+            err = "plan_expert_slots: row " + std::to_string(l) + (expert_row(l) ? " is a MoE row with no expert bytes"
+                                                                                : " is not a MoE row but has expert bytes");
+            return false;
+        }
+    if (per_row || ranked.empty()) {
+        uint64_t sum = 0;
+        for (int64_t l = 0; l < n_rows; ++l)
+            if (row_blob[(size_t) l] != 0) sum += stride(row_blob[(size_t) l]);
+        int64_t q = sum > 0 ? (int64_t) (budget / sum) : 0;
+        if (q > n_expert) q = n_expert;
+        plan.quota = q;
+        for (int64_t l = 0; l < n_rows && q > 0; ++l) {
+            if (row_blob[(size_t) l] == 0) continue;
+            for (int64_t s = 0; s < q; ++s) plan.slot_bytes.push_back((int64_t) row_blob[(size_t) l]);
+            plan.per_row[(size_t) l] = (int32_t) q;
+            plan.bytes += (uint64_t) q * stride(row_blob[(size_t) l]);
+        }
+        return true;
+    }
+    for (const auto& pr : ranked) {
+        if (pr.first < 0 || pr.first >= n_rows || pr.second < 0 || pr.second >= n_expert) {
+            err = "plan_expert_slots: a profile pair is outside the expert table";
+            return false;
+        }
+        const uint64_t b = row_blob[(size_t) pr.first];
+        if (b == 0) { ++plan.skipped; continue; }
+        if (plan.bytes + stride(b) > budget) break;
+        plan.bytes += stride(b);
+        plan.slot_bytes.push_back((int64_t) b);
+        plan.pairs.push_back(pr);
+        ++plan.per_row[(size_t) pr.first];
+    }
+    return true;
+}
 
 /// Where one expert's VRAM lives, or -1.  `int32_t` and not a bool because the slot index is what the kernel
 /// needs, and a table that has to be re-derived from a bitmask is a table that will be re-derived differently

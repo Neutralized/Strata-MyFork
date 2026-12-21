@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/nano_experts.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -5654,6 +5655,7 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 1
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
+        case 39: return mxfp4_row_bytes(n);   // NemoChonk-Nano MXFP4 experts (nano_experts.hpp)
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
@@ -5805,6 +5807,10 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    // NemoChonk-Nano: gate-less MXFP4 up / down (Fmt 39, nano_mxfp4_grouped); n_embd is the expert io width (768)
+    if (gu_type == kGgufMxfp4 || d_type == kGgufMxfp4)
+        return gu_type == kGgufMxfp4 && d_type == kGgufMxfp4 && n_embd > 0 && n_ff > 0 && n_embd % 256 == 0 && n_ff % 32 == 0 &&
+               n_ff % 16 == 0 && n_embd % 4 == 0;
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -5821,6 +5827,10 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
     L.down_off = 2 * L.up_off;
+    if (gu_type == kGgufMxfp4) {   // NemoChonk-Nano: no gate rows, the blob is [up rows | down rows]
+        L.up_off = 0;
+        L.down_off = (size_t) n_ff * L.gu_row;
+    }
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
@@ -7142,6 +7152,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
+    if (L.gu_type == kGgufMxfp4) {
+        // NemoChonk-Nano (Fmt 39): gate-less MXFP4 up -> ClampedReLU2(16) -> down on UP's grouped arithmetic.  The
+        // activations are bf16 rows (`x_q8_1` carries bf16 [*][n_embd] here, as UP feeds them), `out` gets each entry's
+        // unweighted row; the inter rows go to `scratch` as bf16 [cap_entries][n_ff].  One block row per group (grid_groups
+        // is not used: the call's results never depended on it)
+        (void) grid_groups;
+        nano_mxfp4_grouped(grp_ptr, nullptr, L.down_off, grp_start, n_groups, ent_tok, ent_dst,
+                           cap_groups, (const uint16_t*) x_q8_1,
+                           (uint16_t*) scratch, out, (int) L.n_embd, (int) L.n_ff, (int) L.n_embd, 16.0f, stream);
+        return;
+    }
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
     // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.

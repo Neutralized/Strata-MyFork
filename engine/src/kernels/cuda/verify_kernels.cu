@@ -1492,6 +1492,22 @@ __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint3
 }
 }  // namespace
 
+__global__ void count_nonfinite_rows_kernel(const float* __restrict__ x, int64_t per, uint32_t* out) {
+    __shared__ uint32_t c;
+    if (threadIdx.x == 0) c = 0;
+    __syncthreads();
+    uint32_t mine = 0;
+    const float* r = x + (int64_t) blockIdx.x * per;
+    for (int64_t i = threadIdx.x; i < per; i += blockDim.x) mine += !isfinite(r[i]);
+    if (mine) atomicAdd(&c, mine);
+    __syncthreads();
+    if (threadIdx.x == 0) { *(volatile uint32_t*) (out + blockIdx.x) = c; __threadfence_system(); }
+}
+void count_nonfinite_rows(const float* x, int T, int64_t per, uint32_t* out, void* stream) {
+    count_nonfinite_rows_kernel<<<T, 256, 0, (cudaStream_t) stream>>>(x, per, out);
+    check("count_nonfinite_rows");
+}
+
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {
     wait_handoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err, timeout_ns);
     check("wait_handoff");

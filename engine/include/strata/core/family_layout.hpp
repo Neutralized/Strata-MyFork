@@ -8,15 +8,17 @@
 //     qwen35moe every key is required (check_architecture_qwen35moe).
 //   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
 //     are built for (the expert count and top-k are run-time values and are not compared).
-//   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
-//     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
-//   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
-//     size; and, for a family whose table is complete (qwen35moe), no blk.* tensor the table does not name.
+//   * layer_tensors / global_tensors: the layout tables, NemoChonk-Nano's only (branch nano-on-qwen4).  Names are
+//     GGUF names (blk.N.<suffix>), with the GGUF type and shape (dim 0 contiguous), as tools/gguf_reader.py prints them.
+//   * check_gguf_layout: every table entry present (in any shard) with its type and shape, inside its file; and no
+//     tensor the table does not name.
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/nano/layer_table.hpp"
+#include "strata/nano/shape.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -26,9 +28,38 @@
 
 namespace strata::core {
 
+/// NemoChonk-Nano (`nemochonk`): the shape and the layer pattern are checked against the compiled Nano constants
+/// (strata/nano/shape.hpp, layer_table.hpp), then `g` gets the machinery fields (geometries/nano.hpp's set: hidden,
+/// layers, vocab, eps, experts, top-k, expert / shared FF).  The Qwen-only fields keep ModelGeometry's defaults, as in
+/// geometries/nano.hpp, so compiled_geometry_mismatch has nothing to report for them.  Nano's own dimensions are read
+/// from strata::nano, never from `g`.
+inline bool nano_geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
+    err = strata::check_architecture(meta);   // gguf_reader.hpp's Nano branch (read_geometry_nano)
+    if (!err.empty()) { err = meta.path() + ": " + err; return false; }
+    strata::nano::NanoShape shape;
+    if (!strata::nano::read_nano_shape(meta, shape, err)) { err = meta.path() + ": " + err; return false; }
+    if (shape.is_trunk()) {
+        strata::nano::NanoLayerTable table;
+        if (!strata::nano::read_layer_table(meta, table, err)) { err = meta.path() + ": " + err; return false; }
+    }
+    g = ModelGeometry{};
+    g.family = strata::ModelFamily::Nano;
+    g.n_embd = strata::nano::kHidden;
+    g.n_layers = strata::nano::kLayers;
+    g.n_mtp_layers = shape.nextn_layers;
+    g.n_vocab = strata::nano::kVocab;
+    g.rms_eps = strata::nano::kRmsEps;
+    g.n_expert = strata::nano::kExperts;
+    g.n_expert_used = top_k = strata::nano::kTopK;
+    g.n_ff = strata::nano::kExpertFF;
+    g.n_ff_shexp = strata::nano::kSharedFF;
+    return true;
+}
+
 /// Fills `g` (and `top_k`, the experts per token) from the metadata shard `meta`.  False with `err` when the
 /// architecture guard refuses the file or a key has an impossible value.
 inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
+    if (strata::model_family(meta) == strata::ModelFamily::Nano) return nano_geometry_from_gguf(meta, g, top_k, err);
     err = strata::check_architecture(meta);
     if (!err.empty()) return false;
     const strata::ModelFamily family = strata::model_family(meta);
@@ -114,6 +145,14 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(c.family);
+    if (g.family == strata::ModelFamily::Nano) {
+        // Nano: only the machinery fields of geometries/nano.hpp; the shape itself was checked by read_nano_shape.  The
+        // MTP head is its own file (n_mtp_layers 1 there), so it is not compared.
+        if (g.n_embd != c.n_embd || g.n_layers != c.n_layers || g.n_vocab != c.n_vocab || g.n_ff != c.n_ff ||
+            g.n_ff_shexp != c.n_ff_shexp)
+            return "the NemoChonk-Nano machinery fields differ from geometries/nano.hpp";
+        return {};
+    }
     struct F {
         const char* what;
         int64_t got, want;
@@ -159,120 +198,130 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     return {};
 }
 
-enum class LayerKind { Gdn, Attention, Mtp };
+// ---- the NemoChonk-Nano layout tables (the Nano build runs no other family; the Qwen tables are gone)
+//
+// Every tensor of the trunk (1048 over its shards) and of the MTP file (29), by name, GGUF type and GGUF shape
+// (dim 0 contiguous, trailing 1s dropped: the Nano files write 4 dims for every tensor).  check_gguf_layout also
+// refuses a tensor the table does not name, so the tables are complete.
 
-inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {
-    if (layer >= g.n_layers) return LayerKind::Mtp;
-    return is_qsa_layer(g, layer) ? LayerKind::Attention : LayerKind::Gdn;
-}
-
-/// One tensor of the layout table: its name (a blk.N. suffix for a layer's, the full name for a global one) and
-/// its GGUF shape.
+/// One tensor of the layout table: its name (a blk.N. suffix for a layer's, the full name for a global one), its
+/// GGUF type id and its GGUF shape.
 struct TensorWant {
     std::string name;
+    uint32_t type = 0;
     std::vector<int64_t> shape;
 };
 
-/// Every tensor of layer `layer` (kind from `layer_kind`), by family.
+inline constexpr uint32_t kNanoF32 = 0, kNanoF16 = 1, kNanoQ8_0 = 8, kNanoMxfp4 = 39;
+
+/// Every tensor of block `layer` (0..39 the trunk; 40 the MTP file's block).  `g` is unused (the Nano shape is
+/// compiled); it stays in the signature the callers know.
 inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t layer) {
-    const LayerKind kind = layer_kind(g, layer);
-    const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
+    (void) g;
+    namespace n = strata::nano;
+    const bool mtp = layer >= n::kLayers;
+    const bool dsa = mtp || n::is_dsa((int) layer);
+    const n::Ffn ffn = mtp ? n::Ffn::MoE : n::ffn_of((int) layer);
+    const int64_t H = n::kHidden;
     std::vector<TensorWant> t;
-    auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
-    // MoE, every layer (the MTP block's too)
-    add("ffn_gate_inp.weight", {N, NE});
-    add("ffn_gate_inp_shexp.weight", {N});
-    add("ffn_gate_shexp.weight", {N, FS});
-    add("ffn_up_shexp.weight", {N, FS});
-    add("ffn_down_shexp.weight", {FS, N});
-    add("ffn_gate_exps.weight", {N, FF, NE});
-    add("ffn_up_exps.weight", {N, FF, NE});
-    add("ffn_down_exps.weight", {FF, N, NE});
-    if (g.has_hyper_connections()) {
-        // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
-        const int64_t H = g.hc_dim();
-        add("hc_attn_down.weight", {H, g.hc_lr});
-        add("hc_attn_up.weight", {g.hc_lr, H});
-        add("hc_attn_inject.weight", {H, g.hc});
-        add("hc_attn_norm.weight", {H});
-        add("hc_ffn_down.weight", {H, g.hc_lr});
-        add("hc_ffn_up.weight", {g.hc_lr, H});
-        add("hc_ffn_inject.weight", {H, g.hc});
-        add("hc_ffn_norm.weight", {H});
-    } else {
-        // plain pre-norm residual (qwen35moe): x += mixer(rms(x)); x += moe(rms(x))
-        add("attn_norm.weight", {N});
-        add("post_attention_norm.weight", {N});
+    auto add = [&](const char* s, uint32_t type, std::vector<int64_t> shape) { t.push_back({s, type, std::move(shape)}); };
+    add("attn_norm.weight", kNanoF32, {H});
+    if (!mtp) {
+        add("hc_attn_read.weight", kNanoF32, {n::kStreams});
+        add("hc_attn_write.weight", kNanoF32, {n::kStreams});
+        add("hc_attn_mix.weight", kNanoF16, {n::kStreams, n::kStreams});
     }
-    if (kind == LayerKind::Gdn) {
-        add("attn_qkv.weight", {N, g.ssm_conv_channels});
-        add("attn_gate.weight", {N, g.ssm_value_dim});
-        add("ssm_out.weight", {g.ssm_value_dim, N});
-        add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
-        add("ssm_alpha.weight", {N, g.ssm_v_heads});
-        add("ssm_beta.weight", {N, g.ssm_v_heads});
-        add("ssm_a", {g.ssm_v_heads});
-        add("ssm_dt.bias", {g.ssm_v_heads});
-        add("ssm_norm.weight", {g.ssm_state_size});
+    if (!dsa) {
+        add("attn_q.weight", kNanoQ8_0, {H, n::kGdpQ});
+        add("attn_k.weight", kNanoQ8_0, {H, n::kGdpK});
+        add("attn_v.weight", kNanoQ8_0, {H, n::kGdpV});
+        add("attn_gate.weight", kNanoQ8_0, {H, n::kGdpO});
+        add("attn_output.weight", kNanoQ8_0, {n::kGdpO, H});
+        add("ssm_a.weight", kNanoF32, {n::kGdpVHeads});
+        add("ssm_alpha.weight", kNanoQ8_0, {H, n::kGdpVHeads});
+        add("ssm_beta.weight", kNanoQ8_0, {H, n::kGdpBeta});
+        add("ssm_conv1d.weight", kNanoF32, {n::kGdpConvK, n::kGdpConvCh});
+        add("ssm_dt.bias", kNanoF32, {n::kGdpVHeads});
+        add("ssm_norm.weight", kNanoF32, {n::kGdpO});
     } else {
-        // attention (query + output gate in attn_q), also the MTP block's
-        add("attn_q.weight", {N, 2 * g.n_head * g.head_dim});
-        add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
-        add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
-        add("attn_output.weight", {g.n_head * g.head_dim, N});
-        add("attn_q_norm.weight", {g.head_dim});
-        add("attn_k_norm.weight", {g.head_dim});
-        if (g.has_indexer() && (kind == LayerKind::Attention || kind == LayerKind::Mtp)) {
-            // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
-            add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
-            add("indexer.k_proj.weight", {N, g.idx_key_dim});
-            add("indexer.q_norm.weight", {g.idx_key_dim});
-            add("indexer.k_norm.weight", {g.idx_key_dim});
+        add("attn_q.weight", kNanoQ8_0, {H, n::kDsaQ});
+        add("attn_k.weight", kNanoQ8_0, {H, n::kDsaHeadDim});
+        add("attn_v.weight", kNanoQ8_0, {H, n::kDsaHeadDim});
+        add("attn_output.weight", kNanoQ8_0, {n::kDsaQ, H});
+        add("indexer.attn_k.weight", kNanoQ8_0, {H, n::kIdxDim});
+        add("indexer.attn_q_b.weight", kNanoQ8_0, {H, n::kIdxHeads * n::kIdxDim});
+        add("indexer.k_norm.weight", kNanoF32, {n::kIdxDim});
+        add("indexer.k_norm.bias", kNanoF32, {n::kIdxDim});
+        add("indexer.proj.weight", mtp ? kNanoF32 : kNanoQ8_0, {H, n::kIdxHeads});   // the MTP file keeps it F32
+        add("indexer.q_norm.weight", kNanoF32, {H});
+        add("indexer.q_norm.bias", kNanoF32, {H});
+    }
+    if (ffn != n::Ffn::None) {
+        add("ffn_norm.weight", kNanoF32, {H});
+        if (!mtp) {
+            add("hc_ffn_read.weight", kNanoF32, {n::kStreams});
+            add("hc_ffn_write.weight", kNanoF32, {n::kStreams});
+            add("hc_ffn_mix.weight", kNanoF16, {n::kStreams, n::kStreams});
         }
     }
-    if (kind == LayerKind::Mtp) {
-        // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
-        add("nextn.eh_proj.weight", {2 * N, N});
-        add("nextn.enorm.weight", {N});
-        if (g.has_hyper_connections()) {
-            const int64_t H = g.hc_dim();
-            add("nextn.hnorm.weight", {H});
-            add("nextn.hc_head_norm.weight", {H});
-            add("nextn.hc_head_down.weight", {H, g.hc_lr});
-            add("nextn.hc_head_up.weight", {g.hc_lr, H});
-        } else {
-            add("nextn.hnorm.weight", {N});
-            add("nextn.shared_head_norm.weight", {N});
-        }
+    if (ffn == n::Ffn::Dense) {
+        add("ffn_up.weight", kNanoQ8_0, {H, n::kDenseFF});
+        add("ffn_down.weight", kNanoQ8_0, {n::kDenseFF, H});
+    } else if (ffn == n::Ffn::MoE) {
+        if (!mtp) add("hc_moe_read.weight", kNanoF32, {n::kStreams});
+        add("ffn_pre_exp_norm.weight", kNanoF32, {H});
+        add("ffn_gate_inp.weight", kNanoF32, {H, n::kExperts});
+        add("exp_probs_b.bias", kNanoF32, {n::kExperts});
+        add("ffn_latent_down.weight", kNanoQ8_0, {H, n::kLatent});
+        add("ffn_routed_norm.weight", kNanoF32, {n::kLatent});
+        add("ffn_latent_up.weight", kNanoQ8_0, {n::kLatent, H});
+        add("ffn_up_shexp.weight", kNanoQ8_0, {H, n::kSharedFF});
+        add("ffn_down_shexp.weight", kNanoQ8_0, {n::kSharedFF, H});
+        add("ffn_up_exps.weight", kNanoMxfp4, {n::kLatent, n::kExpertFF, n::kExperts});
+        add("ffn_down_exps.weight", kNanoMxfp4, {n::kExpertFF, n::kLatent, n::kExperts});
+    }
+    if (mtp) {
+        add("nextn.eh_proj.weight", kNanoQ8_0, {n::kMtpEhIn, H});
+        add("nextn.enorm.weight", kNanoF32, {H});
+        add("nextn.hnorm.weight", kNanoF32, {H});
+        add("nextn.shared_head_norm.weight", kNanoF32, {H});
     }
     return t;
 }
 
-/// The tensors outside the layers, by family.  (Flash-Next's output_norm, PLE and n-gram tables are not listed:
-/// the published files place them differently, and their loaders check them.)
+/// The tensors outside the blocks: the trunk's (`g.n_mtp_layers == 0`) or the MTP file's.
 inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
+    namespace n = strata::nano;
     std::vector<TensorWant> t;
-    t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
-    t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
-    if (g.has_hyper_connections()) {
-        t.push_back({"output_hc_down.weight", {g.hc_dim(), g.hc_lr}});
-        t.push_back({"output_hc_up.weight", {g.hc_lr, g.hc_dim()}});
-        t.push_back({"output_hc_norm.weight", {g.hc_dim()}});
-    } else {
-        t.push_back({"output_norm.weight", {g.n_embd}});
+    t.push_back({"token_embd.weight", kNanoQ8_0, {n::kHidden, n::kVocab}});
+    t.push_back({"output.weight", kNanoQ8_0, {n::kHidden, n::kVocab}});
+    if (g.n_mtp_layers == 0) {
+        t.push_back({"hc_head_read.weight", kNanoF32, {n::kStreams}});
+        t.push_back({"output_norm.weight", kNanoF32, {n::kHidden}});
     }
     return t;
 }
 
-/// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
-inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe; }
+/// Whether the family's table names every tensor its files carry (then an unnamed one is an error): Nano's does.
+inline bool layout_table_complete(const ModelGeometry&) { return true; }
 
-/// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
+/// Checks the model `m` (all shards) against the Nano layout: every table entry present in some shard with its type
+/// and shape, inside its file, and no tensor the table does not name.  `g.n_mtp_layers` 0 = the trunk (blocks
+/// 0..39), 1 = the MTP file (block 40 only).  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,
                               size_t* checked = nullptr) {
     std::set<std::string> named;
     size_t n = 0;
-    auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
+    auto dims = [](std::vector<int64_t> d) {
+        while (d.size() > 1 && d.back() == 1) d.pop_back();
+        return d;
+    };
+    auto text = [](const std::vector<int64_t>& d) {
+        std::string s;
+        for (int64_t x : d) s += (s.empty() ? "" : ", ") + std::to_string(x);
+        return "[" + s + "]";
+    };
+    auto check = [&](const std::string& name, uint32_t type, const std::vector<int64_t>& shape) {
         named.insert(name);
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
@@ -280,13 +329,14 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
             err = "missing " + name;
             return false;
         }
-        bool same = t->shape.size() == shape.size();
-        for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
-        if (!same) {
-            std::string got, want;
-            for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
-            for (int64_t d : shape) want += (want.empty() ? "" : ", ") + std::to_string(d);
-            err = name + " is [" + got + "], the " + strata::model_family_title(g.family) + " layout wants [" + want + "]";
+        const std::vector<int64_t> got = dims(std::vector<int64_t>(t->shape.begin(), t->shape.end()));
+        if (got != dims(shape)) {
+            err = name + " is " + text(got) + ", the NemoChonk-Nano layout wants " + text(dims(shape));
+            return false;
+        }
+        if (t->type != type) {
+            err = name + " is " + t->type_name() + " (type " + std::to_string(t->type) + "), the NemoChonk-Nano layout wants type " +
+                  std::to_string(type);
             return false;
         }
         if (!m.in_bounds(*t, s)) {
@@ -297,15 +347,17 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         return true;
     };
     for (const TensorWant& w : global_tensors(g))
-        if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+        if (!check(w.name, w.type, w.shape)) return false;
+    const int64_t first = g.n_mtp_layers > 0 ? strata::nano::kLayers : 0;
+    const int64_t end = g.n_mtp_layers > 0 ? strata::nano::kLayers + 1 : strata::nano::kLayers;
+    for (int64_t l = first; l < end; ++l)
         for (const TensorWant& w : layer_tensors(g, l))
-            if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
+            if (!check("blk." + std::to_string(l) + "." + w.name, w.type, w.shape)) return false;
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())
                 if (!named.count(t.name)) {
-                    err = t.name + " is not in the " + std::string(strata::model_family_title(g.family)) + " layout";
+                    err = t.name + " is not in the NemoChonk-Nano layout";
                     return false;
                 }
     }

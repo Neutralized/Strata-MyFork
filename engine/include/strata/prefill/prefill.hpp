@@ -437,6 +437,24 @@ private:
 
 #endif
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano (WP5): the Qwen layer body of the prompt path is replaced by nano::block; the machinery around it
+    // (chunks, the layer-major walk, the layer split's pipelined hand-off, the expert tiers: VRAM cache, staged blobs,
+    // CPU share) is this path's.  The hand-off between stages is the 3 F32 streams (nano::kHandoffFloatsPerToken a
+    // row).  `on_chunk`'s R_rows on Nano: the last stage's DEVICE rows F32 [T][3][3072] (the streams after block 39).
+    struct NanoPf;
+    std::unique_ptr<NanoPf> nano_;
+    int64_t nano_dump_pos_ = -1;   ///< STRATA_NANO_PF_DUMP: the run's last position (set on every stage of the chain)
+    const int64_t* nano_lp_tokens_ = nullptr;   ///< STRATA_LOGPOS: this run's tokens (targets), their first position and count
+    int64_t nano_lp_pos0_ = 0, nano_lp_n_ = 0;
+    bool nano_init(core::SessionState& ss, core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res,
+                   int64_t chunk, void* stream, std::string& err, void* borrow, uint64_t borrow_bytes);
+    bool nano_run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool nano_stage(const int64_t* tokens, const float* hand_in, int64_t n, int64_t pos0, std::string& err);
+    bool nano_rows(int64_t rows, std::string& err);
+    void nano_free();
+    static uint64_t nano_bytes(const core::SessionState& ss, int64_t chunk, bool owned_pages);
+#endif
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
