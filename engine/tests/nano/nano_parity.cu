@@ -934,6 +934,201 @@ void test_mtp(const Weights& W, Ours& o) {
     }
 }
 
+// ---------------------------------------------------------------- the DSA prompt kernels (nano_dsa.cu) vs the current ones
+// Reference sums in double: which of the two is nearer the exact value, and which keys each selects.
+__global__ void k_ref_scores(const uint16_t* q, const uint16_t* w, const uint16_t* k, double* out, int pos0, int stride) {
+    auto f = [](uint16_t b) { return (double) __uint_as_float((uint32_t) b << 16); };
+    const int t = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
+    if (j > pos0 + t) return;
+    double tot = 0;
+    for (int h = 0; h < 4; ++h) {
+        double d = 0;
+        for (int i = 0; i < 128; ++i) d += f(q[((size_t) t * 4 + h) * 128 + i]) * f(k[(size_t) j * 128 + i]);
+        if (d > 0) tot += f(w[(size_t) t * 4 + h]) * d;
+    }
+    out[(size_t) t * stride + j] = tot * 0.04419417382415922;   // 1 / sqrt(512)
+}
+__global__ void k_ref_mqa(const uint16_t* q, const uint16_t* k, const uint16_t* v, const int32_t* ids, int topk, double* out, int pos0) {
+    auto f = [](uint16_t b) { return (double) __uint_as_float((uint32_t) b << 16); };
+    const int t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x, n = min(topk, pos0 + t + 1);
+    __shared__ double s_x[2048], s_m;
+    const uint16_t* qq = q + ((size_t) t * 16 + h) * 256;
+    ids += (size_t) t * topk;
+    double mx = -1e300;
+    for (int c = tid; c < n; c += 256) {
+        double d = 0;
+        for (int i = 0; i < 256; ++i) d += f(qq[i]) * f(k[(size_t) ids[c] * 256 + i]);
+        s_x[c] = d / 16.0;
+    }
+    __syncthreads();
+    if (tid == 0) { for (int c = 0; c < n; ++c) mx = s_x[c] > mx ? s_x[c] : mx; s_m = mx; }
+    __syncthreads();
+    double a = 0, l = 0;
+    for (int c = 0; c < n; ++c) { const double p = exp(s_x[c] - s_m); a += p * f(v[(size_t) ids[c] * 256 + tid]); l += p; }
+    out[((size_t) t * 16 + h) * 256 + tid] = a / l;
+}
+
+void test_dsa_prompt() {
+    std::printf("== DSA prompt kernels (gfx12 matrix cores) vs the current ones\n");
+    if (!nk::nano_dsa_wmma_on()) { std::printf("not a gfx120x card: skipped\n"); return; }
+    const int cap = 204800, T = 64, W = kIdxTopK;
+    uint16_t *ik = rbf((size_t) cap * 128, 0, 1), *kc = rbf((size_t) cap * 256, 0, 1), *vc = rbf((size_t) cap * 256, 0, 1);
+    float *so = dalloc<float>((size_t) T * cap), *sn = dalloc<float>((size_t) T * cap);
+    double* sr = dalloc<double>((size_t) T * cap);
+    int32_t *io = dalloc<int32_t>((size_t) T * W), *in = dalloc<int32_t>((size_t) T * W), *ir = dalloc<int32_t>((size_t) T * W);
+    uint32_t* scr = dalloc<uint32_t>(2052 + 2 * (size_t) cap + 64);
+    for (int pos0 : {0, 2000, 3000, 16000, 64000, 200000}) for (int tie : {0, 1}) {
+        const int N = pos0 + T, stride = (N + 63) & ~63;
+        const std::string tag = " pos0=" + std::to_string(pos0) + (tie ? " tie-heavy" : "");
+        uint16_t *qi = rbf((size_t) T * 512, 0, 1), *wi = tie ? rbf((size_t) T * 4, 0, 1) : rbf((size_t) T * 4, 1, 0.5f);
+        nk::nc_dsa_indexer_topk((bf*) qi, (bf*) wi, (bf*) ik, so, io, pos0, T, 4, 128, W, g_st, scr, false);   // rows [t][N]
+        nk::nano_dsa_scores_wmma((bf*) qi, (bf*) wi, (bf*) ik, sn, stride, pos0, T, g_st);
+        nk::nano_dsa_topk_rows(sn, stride, in, pos0, T, W, g_st);
+        k_ref_scores<<<dim3((N + 255) / 256, T), 256, 0, g_st>>>(qi, wi, ik, sr, pos0, stride);
+        // selection alone: the same scores through both selections (old scores have stride N: copy into padded rows)
+        float* sp = dalloc<float>((size_t) T * stride);
+        CK(cudaStreamSynchronize(g_st));
+        CK(hipMemcpy2D(sp, (size_t) stride * 4, so, (size_t) N * 4, (size_t) N * 4, T, cudaMemcpyDeviceToDevice));
+        nk::nano_dsa_topk_rows(sp, stride, ir, pos0, T, W, g_st);
+        report("top-k over rows == radix top-k, same scores" + tag, cmp_raw(ir, io, (size_t) T * W), true);
+        auto ho = host(sp, (size_t) T * stride), hn = host(sn, (size_t) T * stride);
+        auto hr = host(sr, (size_t) T * stride);
+        auto a = host(io, (size_t) T * W), b = host(in, (size_t) T * W);
+        double eo = 0, en = 0, mo = 0, mn = 0, rr = 0;
+        size_t diff = 0, miss_o = 0, miss_n = 0;
+        double gap = 0;
+        for (int t = 0; t < T; ++t) {
+            const int n = pos0 + t + 1;
+            const size_t o = (size_t) t * stride;
+            for (int j = 0; j < n; ++j) {
+                const double x = ho[o + j] - hr[o + j], y = hn[o + j] - hr[o + j];
+                eo += x * x; en += y * y; rr += hr[o + j] * hr[o + j];
+                mo = std::max(mo, std::fabs(x)); mn = std::max(mn, std::fabs(y));
+            }
+            if (n <= W) { for (int i = 0; i < W; ++i) diff += a[(size_t) t * W + i] != b[(size_t) t * W + i]; continue; }
+            std::vector<int32_t> ord((size_t) n), d;
+            for (int j = 0; j < n; ++j) ord[(size_t) j] = j;
+            std::nth_element(ord.begin(), ord.begin() + W - 1, ord.end(), [&](int x, int y) { return hr[o + x] != hr[o + y] ? hr[o + x] > hr[o + y] : x < y; });
+            const double th = hr[o + ord[(size_t) W - 1]];
+            ord.resize((size_t) W);
+            std::sort(ord.begin(), ord.end());
+            const auto a0 = a.begin() + (size_t) t * W, b0 = b.begin() + (size_t) t * W;
+            std::set_symmetric_difference(a0, a0 + W, b0, b0 + W, std::back_inserter(d));
+            diff += d.size() / 2;
+            for (int32_t j : d) gap = std::max(gap, std::fabs(hr[o + j] - th) / std::max(std::fabs(th), 1e-30));
+            d.clear(); std::set_difference(ord.begin(), ord.end(), a0, a0 + W, std::back_inserter(d)); miss_o += d.size();
+            d.clear(); std::set_difference(ord.begin(), ord.end(), b0, b0 + W, std::back_inserter(d)); miss_n += d.size();
+        }
+        std::printf("   scores vs double: rms rel err old %.3g new %.3g, max abs old %.3g new %.3g; keys not in the exact set: old %zu new %zu of %d\n",
+                    std::sqrt(eo / rr), std::sqrt(en / rr), mo, mn, miss_o, miss_n, T * W);
+        const bool ok = gap <= 1e-6 && en <= 1.5 * 1.5 * eo;
+        if (!ok) ++g_fail;
+        std::printf("%-58s %s  %zu of %d keys differ, all within %.2g of the threshold\n", ("indexer keys new vs old" + tag).c_str(), ok ? "PASS" : "FAIL", diff, T * W, gap);
+        // attention over the same list
+        for (float amp : {1.0f, 0.2f}) {
+            uint16_t* q = rbf((size_t) T * kDsaQ, 0, amp);
+            uint16_t *oo = dalloc<uint16_t>((size_t) T * kDsaQ), *on = dalloc<uint16_t>((size_t) T * kDsaQ), *o2 = dalloc<uint16_t>((size_t) T * kDsaQ);
+            double* od = dalloc<double>((size_t) T * kDsaQ);
+            nk::nc_mqa_attention((bf*) q, kc, vc, io, W, (bf*) oo, nullptr, nullptr, pos0, T, 16, 256, g_st);
+            nk::nano_mqa_wmma((bf*) q, (bf*) kc, (bf*) vc, io, W, (bf*) on, pos0, T, g_st);
+            nk::nano_mqa_wmma((bf*) q, (bf*) kc, (bf*) vc, io, W, (bf*) o2, pos0, T, g_st);
+            k_ref_mqa<<<dim3(16, T), 256, 0, g_st>>>(q, kc, vc, io, W, od, pos0);
+            auto xo = host(oo, (size_t) T * kDsaQ), xn = host(on, (size_t) T * kDsaQ);
+            auto xd = host(od, (size_t) T * kDsaQ);
+            size_t wo = 0, wn = 0, dd = 0; double so2 = 0, sn2 = 0, sd2 = 0, so1 = 0, sn1 = 0;
+            for (size_t i = 0; i < xd.size(); ++i) {
+                const float fr = (float) xd[i]; uint32_t u; std::memcpy(&u, &fr, 4);
+                const uint16_t r = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                wo += xo[i] != r; wn += xn[i] != r; dd += xo[i] != xn[i];
+                const double x = bf2f(xo[i]) - xd[i], y = bf2f(xn[i]) - xd[i];
+                so2 += x * x; sn2 += y * y; sd2 += xd[i] * xd[i]; so1 += x; sn1 += y;
+            }
+            const bool good = std::sqrt(sn2) <= 1.001 * std::sqrt(so2);
+            if (!good) ++g_fail;
+            std::printf("%-58s %s  not the correctly rounded bf16: old %.4f%% new %.4f%% (differ %.4f%%), rel err old %.6g new %.6g\n",
+                        ("attention vs double, q amp " + std::to_string(amp).substr(0, 3) + tag).c_str(), good ? "PASS" : "FAIL", 100.0 * wo / xd.size(),
+                        100.0 * wn / xd.size(), 100.0 * dd / xd.size(), std::sqrt(so2 / sd2), std::sqrt(sn2 / sd2));
+            report("attention deterministic" + tag, cmp_raw(on, o2, (size_t) T * kDsaQ), true);
+            for (void* p : {(void*) q, (void*) oo, (void*) on, (void*) o2, (void*) od}) cudaFree(p);
+        }
+        cudaFree(sp); cudaFree(qi); cudaFree(wi);
+    }
+    {   // the first 2,048 positions without a selection: the same bits as over the identity list
+        uint16_t *q = rbf((size_t) T * kDsaQ, 0, 1), *a = dalloc<uint16_t>((size_t) T * kDsaQ), *b = dalloc<uint16_t>((size_t) T * kDsaQ);
+        nk::nano_dsa_topk_rows(sn, 64, io, 1900, T, W, g_st);   // kv <= 2048: 0 .. kv - 1, then -1; the scores are not read
+        nk::nano_mqa_wmma((bf*) q, (bf*) kc, (bf*) vc, io, W, (bf*) a, 1900, T, g_st);
+        nk::nano_mqa_wmma((bf*) q, (bf*) kc, (bf*) vc, nullptr, W, (bf*) b, 1900, T, g_st);
+        report("attention dense == identity list pos0=1900", cmp_raw(a, b, (size_t) T * kDsaQ), true);
+        nk::nc_mqa_attention((bf*) q, kc, vc, nullptr, W, (bf*) a, nullptr, nullptr, 1900, T, 16, 256, g_st);
+        report_tol("attention dense new vs old pos0=1900", tol_bf16(b, a, nullptr, (size_t) T * kDsaQ), 1e-4, true);
+    }
+    for (void* p : {(void*) so, (void*) sn, (void*) sr}) cudaFree(p);
+    // time of a prompt chunk's parts (GPU events, one call after a warm-up), T rows
+    const int Tb = 4224;
+    uint16_t *qi = rbf((size_t) Tb * 512, 0, 1), *wi = rbf((size_t) Tb * 4, 1, 0.5f), *q = rbf((size_t) Tb * kDsaQ, 0, 1), *o = dalloc<uint16_t>((size_t) Tb * kDsaQ);
+    int32_t* id = dalloc<int32_t>((size_t) Tb * W);
+    const size_t big = (size_t) Tb * 57024 / 2;   // floats of the scratch's GDP part (dsa_mixer's score buffer)
+    float *s32 = dalloc<float>((size_t) 32 * cap), *sb = dalloc<float>(big);
+    auto once = [&](const std::function<void()>& f) {
+        cudaEvent_t a, b; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+        f();
+        CK(cudaEventRecord(a, g_st)); f(); CK(cudaEventRecord(b, g_st)); CK(cudaEventSynchronize(b));
+        float ms = 0; CK(cudaEventElapsedTime(&ms, a, b));
+        return ms;
+    };
+    std::printf("== time of one chunk of %d rows (ms)\n", Tb);
+    for (int pos0 : {0, 8000, 25000, 50000, 100000, 200000}) {
+        const int N = pos0 + Tb, stride = (N + 63) & ~63;
+        if (N > cap) continue;
+        const float o_all = once([&] { for (int t = 0; t < Tb; t += 32) nk::nc_dsa_indexer_topk((bf*) qi + (size_t) t * 512, (bf*) wi + (size_t) t * 4, (bf*) ik, s32, id + (size_t) t * W, pos0 + t, 32, 4, 128, W, g_st, scr, false); });
+        const float o_sc = once([&] { for (int t = 0; t < Tb; t += 32) nk::nc_dsa_indexer_topk((bf*) qi + (size_t) t * 512, (bf*) wi + (size_t) t * 4, (bf*) ik, s32, id + (size_t) t * W, pos0 + t, 32, 4, 128, W, g_st, scr, false, true); });
+        const float o_at = once([&] { nk::nc_mqa_attention((bf*) q, kc, vc, id, W, (bf*) o, nullptr, nullptr, pos0, Tb, 16, 256, g_st); });
+        const int tile = std::min<int>(Tb, (int) (big / (size_t) stride) / 16 * 16);
+        int launches = 1;
+        auto scores = [&] { for (int t = 0; t < Tb; t += tile) nk::nano_dsa_scores_wmma((bf*) qi + (size_t) t * 512, (bf*) wi + (size_t) t * 4, (bf*) ik, sb, stride, pos0 + t, std::min(tile, Tb - t), g_st); };
+        const float n_sc = once(scores);
+        const float n_all = once([&] { launches = 1; for (int t = 0; t < Tb; t += tile) {
+            const int tc = std::min(tile, Tb - t);
+            nk::nano_dsa_scores_wmma((bf*) qi + (size_t) t * 512, (bf*) wi + (size_t) t * 4, (bf*) ik, sb, stride, pos0 + t, tc, g_st);
+            nk::nano_dsa_topk_rows(sb, stride, id + (size_t) t * W, pos0 + t, tc, W, g_st); launches += 2; } });
+        const float n_at = once([&] { nk::nano_mqa_wmma((bf*) q, (bf*) kc, (bf*) vc, id, W, (bf*) o, pos0, Tb, g_st); });
+        const float ot = o_all + o_at, nt = n_all + n_at;
+        std::printf("pos0 %6d: old scores %7.2f select %7.2f attention %7.2f = %7.2f (%d launches, %.0f/s) | new scores %6.2f select %6.2f attention %6.2f = %6.2f (tile %d, %d launches, %.0f/s)\n",
+                    pos0, o_sc, o_all - o_sc, o_at, ot, 2 * Tb / 32 + 1, (2 * Tb / 32 + 1) / ot * 1e3, n_sc, n_all - n_sc, n_at, nt, tile, launches, launches / nt * 1e3);
+    }
+    std::fflush(stdout);
+}
+
+// whole blocks with the DSA prompt kernels against the same blocks without them (everything else the same code, so the difference
+// is theirs): what the block wrote, relative norm, next to the norm one bf16 rounding of the mixer's output has (about 1.6e-3)
+void test_dsa_blocks(const Weights& W, Ours& o) {
+    std::printf("== blocks: DSA prompt kernels vs nano_kernels.cu's\n");
+    for (auto pt : {std::pair<int, int>{0, 64}, {1990, 64}, {10000, 64}, {4000, 1024}, {14000, 1024}}) {
+        const int pos0 = pt.first, T = pt.second;
+        const std::string tag = " T=" + std::to_string(T) + " pos0=" + std::to_string(pos0);
+        const size_t ns = (size_t) T * kStreamFloatsPerToken;
+        float *in = rf32(ns, 0.0f, 2.0f), *x[2];
+        uint16_t *emb = rbf((size_t) T * kHidden, 0, 0.05f), *h = rbf((size_t) T * kHidden, 0, 1.0f), *m[2];
+        SideState s0 = make_state();
+        for (int on = 0; on < 2; ++on) {
+            nk::nano_dsa_wmma_set(on ? -1 : 0);
+            SideState s = clone(s0), s2 = clone(s0);
+            x[on] = dcopy(in, ns);
+            run_ours(o, W, kLayerTable[3], x[on], T, pos0, s, StateMode::update, 0);
+            m[on] = dalloc<uint16_t>((size_t) T * kHidden);
+            MtpCtx c;
+            c.stream = g_st; c.w = &W.lw; c.scratch = &o.sc; c.emb = emb; c.h_in = h; c.h_out = m[on];
+            c.dsa = {s2.k, s2.v, s2.ik, kCtx};
+            c.experts = ref_expert_runner(o.runner);
+            std::string err;
+            if (!mtp_block(c, T, pos0, err)) { std::printf("mtp_block: %s\n", err.c_str()); ++g_fail; }
+        }
+        report_tol("DSA+MoE streams (delta) new vs old" + tag, tol_f32(x[1], x[0], in, ns), 1.6e-3, true);
+        report_tol("MTP block h_out new vs old" + tag, tol_bf16(m[1], m[0], nullptr, (size_t) T * kHidden), 1.6e-3, true);
+    }
+    nk::nano_dsa_wmma_set(0);
+}
+
 int main(int argc, char** argv) {
     int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     // the live Qwen4 config's switch for the prompt GEMMs (Gemm::bf16 / nano_q8_linear read it once)
@@ -953,16 +1148,24 @@ int main(int argc, char** argv) {
     if (!o.runner) { std::printf("%s\n", err.c_str()); return 2; }
     CK(cudaMalloc(&o.replay, (size_t) 16 * kGdpReplay.bytes_per_row()));
     CK(cudaStreamSynchronize(g_st));
+    if (argc > 2 && std::strcmp(argv[2], "dsa") == 0) {
+        test_dsa_prompt();
+        std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     const bool only_lin = argc > 2 && std::strcmp(argv[2], "linears") == 0;
     const bool only_live = argc > 2 && std::strcmp(argv[2], "live") == 0;   // skip the mode-0 (UP path) pass
     if (!only_lin && !only_live) {
         // 1. UP's linear path (mode 0): every check as before, bit for bit where the code is UP's
         std::printf("######## linear mode 0: UP's path\n");
         nk::nano_linear_set_mode(0);
+        nk::nano_dsa_wmma_set(0);
         test_kernels(W);
         test_blocks(W, o);
         test_mtp(W, o);
         test_head(o);
+        test_dsa_blocks(W, o);
+        nk::nano_dsa_wmma_set(-1);
     }
     // 2. the live path (Qwen4 kernels): per linear and per block within bf16 rounding of UP; graphs bit-identical to host
     std::printf("######## linear mode live: Qwen4 kernels\n");
@@ -975,6 +1178,7 @@ int main(int argc, char** argv) {
     test_mtp(W, o);
     test_head(o);
     test_pos_d(W, o);
+    test_dsa_prompt();
     CK(cudaStreamSynchronize(g_st));
     std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;

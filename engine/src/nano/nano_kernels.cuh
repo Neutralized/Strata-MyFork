@@ -205,6 +205,21 @@ void nc_mqa_attention(const __nv_bfloat16* q, const void* k_cache, const void* v
                       NcKvType kv_type = NcKvType::BF16, bool use_tc = false,
                       const int32_t* pos_d = nullptr);
 
+// ---- The DSA mixer's prompt kernels on gfx12 matrix cores (nano_dsa.cu).  STRATA_NANO_DSA_WMMA=0: off
+bool nano_dsa_wmma_on();
+void nano_dsa_wmma_set(int on);   ///< tests: 0 = nano_kernels.cu's kernels, -1 = as above
+/// scores[t * stride + j] for j <= pos_start + t (4 heads x 128)
+void nano_dsa_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, float* scores, int stride,
+                          int pos_start, int T, cudaStream_t st);
+/// k_dsa_radix_topk's output for T rows (`stride` a multiple of 4)
+void nano_dsa_topk_rows(const float* scores, int stride, int32_t* out, int pos_start, int T, int topk, cudaStream_t st);
+/// attention, 16 heads x 256, bf16 K/V, over `sparse` (the ordered top-k), or null: every key, pos_start + T <= topk
+void nano_mqa_wmma(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* sparse, int topk,
+                   __nv_bfloat16* out, int pos_start, int T, cudaStream_t st);
+/// test only (STRATA_NANO_DSA_CHECK): 4 floats a row, see nano_dsa.cu
+void nano_dsa_topk_diff(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, const float* scores, int stride,
+                        const int32_t* a, const int32_t* b, int pos_start, int T, int topk, float* res, cudaStream_t st);
+
 // ---- Router and the reference MXFP4 experts (split OCP layout: packed [rows][K/2] + UE8M0 scales [rows][K/32])
 void nc_moe_router_topk(const float* router_logits, const float* router_biases, int32_t* topk_ids, float* topk_weights, int T,
                         int E, int K, float routed_scale, bool bias_in_score_space, cudaStream_t stream);

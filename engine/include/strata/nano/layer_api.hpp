@@ -103,6 +103,14 @@ struct ExpertRunner {
     bool (*finish)(void* user, const ExpertCall& call, std::string& err) = nullptr;
 };
 
+/// What a MoE block's first half leaves for its second (block_mix / block_experts), one per call of a layer-major walk.
+struct MoeSave {
+    uint16_t* latent_in = nullptr;    ///< device bf16 [T][768]
+    int32_t* ids = nullptr;           ///< device [T][10]
+    float* weights = nullptr;         ///< device [T][10]
+    uint16_t* shared_out = nullptr;   ///< device bf16 [T][3072]
+};
+
 struct LayerWeights;   ///< WP2: one block's device weights (norms, hc read/write/mix, mixer, dense / shared / router / latent)
 struct Scratch;        ///< WP1: per-device activation scratch sized for the largest T the caller runs
 
@@ -123,6 +131,11 @@ struct BlockCtx {
 /// Runs one trunk block for T tokens at positions pos0 .. pos0+T-1 (T >= 1; window modes T <= kWindowMaxT).
 /// Enqueue-only (no host sync inside, except what the ExpertRunner does), so it can be captured into a graph.
 bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode mode, std::string& err);
+/// The same MoE block in two halves (StateMode::update only): router, mixer and shared expert, then the routed experts and the
+/// write.  A walk runs the first for all of a layer's sub-chunks, then the second for all: same values, but the layer's
+/// streamed experts travel while every mixer runs.
+bool block_mix(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, const MoeSave& save, std::string& err);
+bool block_experts(BlockCtx& ctx, const NanoLayer& row, int T, const MoeSave& save, std::string& err);
 
 /// The MTP head block (mtp-*.gguf, blk.40): input the next tokens' embeddings and the trunk's FINAL NORMED h
 /// (bf16 [T][3072], i.e. what the LM head reads), x = eh_proj(concat(rms(emb, enorm), rms(h, hnorm))) (6144 -> 3072),
