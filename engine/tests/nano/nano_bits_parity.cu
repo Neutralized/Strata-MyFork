@@ -4,6 +4,8 @@
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 #include "nano_kernels.cuh"
 #include "strata/nano/state.hpp"
+#include "strata/nano/act16.hpp"
+#include "strata/kernels/nano_experts.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -220,6 +222,144 @@ int main(int argc, char** argv) {
         }
         bad += !(e[1] <= e[0]);
         std::printf("idx  200K keys T 3: bf16 %.1f us, fp16 %.1f us; rms error with storage %.3e -> %.3e\n", t[0], t[1], std::sqrt(e[0] / 3000), std::sqrt(e[1] / 3000));
+    }
+    {   // STRATA_NANO_F32_MID: each step without its inner bf16 rounding, against the same step in double precision next to today's
+        const int H = 3072, T = 3; auto B2F = [](uint16_t x) { uint32_t b = (uint32_t) x << 16; float f; std::memcpy(&f, &b, 4); return f; };
+        auto F2B = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return (uint16_t) ((b + ((b >> 16) & 1u) + 0x7FFFu) >> 16); };
+        auto gen = [&](size_t n, float s0) { std::normal_distribution<float> nd(0.0f, s0); std::vector<float> v(n); for (auto& x : v) x = nd(rng); return v; };
+        auto tob = [&](const std::vector<float>& f) { std::vector<uint16_t> r(f.size()); for (size_t i = 0; i < f.size(); ++i) r[i] = F2B(f[i]); return r; };
+        auto rms = [](double e, double r) { return std::sqrt(e / r); };
+        {   // the streams: a layer's update written, the next input read (mix, RMSNorm)
+            const auto st0 = gen((size_t) T * 3 * H, 3.0f), u = gen((size_t) T * H, 1.0f), x = gen((size_t) T * H, 0.7f); const auto nw = rnd(H, 1.0f);
+            const std::vector<float> wr = {0.9f, 1.1f, 0.4f}, ret = {0.97f, 0.99f, 0.95f}, rd = {0.8f, 0.3f, 0.6f};
+            float *dst = (float*) up(st0.data(), st0.size() * 4), *dw = (float*) up(wr.data(), 12), *dr = (float*) up(ret.data(), 12), *drd = (float*) up(rd.data(), 12); bf* dn = (bf*) up(nw.data(), H * 2); bf* out; CK(cudaMalloc(&out, (size_t) T * H * 2));
+            const auto ub = tob(u), xb = tob(x); void *du[2] = {up(ub.data(), ub.size() * 2), up(u.data(), u.size() * 4)}, *dx[2] = {up(xb.data(), xb.size() * 2), up(x.data(), x.size() * 4)};
+            double es[2] = {}, eo[2] = {}, rs = 0, ro = 0, tm[2]; std::vector<uint8_t> sep;
+            for (int m = 0; m < 2; ++m) for (int fused = 0; fused < 2; ++fused) {
+                strata::nano::g_f32_mid = m; CK(cudaMemcpy(dst, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice));
+                auto go = [&] { if (fused) nc_wide_write_read(dst, (bf*) du[m], (bf*) dx[m], dw, dr, 1.0f, drd, dn, out, T, H, 1e-5f, st, true, m != 0); else { nc_wide_write(dst, (bf*) du[m], (bf*) dx[m], dw, dr, 1.0f, T, H, 3, st, true, m != 0); nc_wide_read_rmsnorm(dst, drd, dn, out, T, H, 3, 1e-5f, st, true); } };
+                go(); auto a = down(dst, st0.size() * 4), b = down(out, (size_t) T * H * 2); if (fused) tm[m] = us(go);
+                auto j = a; j.insert(j.end(), b.begin(), b.end()); if (!fused) { sep = j; continue; } if (sep != j) { ++bad; std::printf("mid  streams: the fused pass differs from the two passes\n"); }
+                for (int t = 0; t < T; ++t) { std::vector<double> mix((size_t) H); double sq = 0; for (int h = 0; h < H; ++h) { double v = 0; for (int r = 0; r < 3; ++r) { const size_t i = ((size_t) t * 3 + r) * H + h; const double y = (double) st0[i] * ret[r] + (double) wr[r] * ((double) u[(size_t) t * H + h] + x[(size_t) t * H + h]); float g; std::memcpy(&g, &a[i * 4], 4); es[m] += (g - y) * (g - y); if (!m) rs += y * y; v += y * rd[r]; } mix[h] = v; sq += v * v; } const double inv = 1 / std::sqrt(sq / H + 1e-5); for (int h = 0; h < H; ++h) { const double y = mix[h] * inv * B2F(nw[h]); uint16_t g; std::memcpy(&g, &b[((size_t) t * H + h) * 2], 2); eo[m] += (B2F(g) - y) * (B2F(g) - y); if (!m) ro += y * y; } }
+            }
+            bad += !(es[1] < es[0]) || !(eo[1] < eo[0]);
+            std::printf("mid  streams: error of the streams %.2e -> %.2e, of the next input %.2e -> %.2e, %.1f -> %.1f us\n", rms(es[0], rs), rms(es[1], rs), rms(eo[0], ro), rms(eo[1], ro), tm[0], tm[1]);
+        }
+        {   // up projection + clamped ReLU^2
+            const int N = 4096, K = H; std::vector<uint8_t> w((size_t) N * (K / 32) * 34); for (size_t b = 0; b < w.size() / 34; ++b) { _Float16 d = (_Float16) (0.0002f * (1 + rng() % 8)); std::memcpy(&w[b * 34], &d, 2); for (int i = 0; i < 32; ++i) w[b * 34 + 2 + i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127); }
+            const auto a = rnd((size_t) T * K, 1.0f); void* dw = up(w.data(), w.size()); bf* da = (bf*) up(a.data(), a.size() * 2); bf* c; CK(cudaMalloc(&c, (size_t) T * N * 2)); double e[2] = {}, r = 0, tm[2]; bool ok = true;
+            for (int m = 0; m < 2; ++m) {
+                auto go = [&] { if (m) ok &= nano_q8x_linear(da, dw, K, N, T, c, nullptr, nullptr, st, 16.0f); else { ok &= nano_q8x_linear(da, dw, K, N, T, c, nullptr, nullptr, st); nc_clamped_relu2_inplace(c, (int64_t) T * N, 16.0f, st, nullptr, N); } };
+                go(); const auto g = down(c, (size_t) T * N * 2); tm[m] = us(go);
+                for (int t = 0; t < T; ++t) for (int n = 0; n < N; n += 7) { double y = 0; for (int b = 0; b < K / 32; ++b) { const uint8_t* q = &w[((size_t) n * (K / 32) + b) * 34]; _Float16 d; std::memcpy(&d, q, 2); double z = 0; for (int i = 0; i < 32; ++i) z += (double) (int8_t) q[2 + i] * B2F(a[(size_t) t * K + b * 32 + i]); y += z * (double) (float) d; } y = y > 0 ? 16 * std::tanh(y / 16) : 0; y *= y; uint16_t v; std::memcpy(&v, &g[((size_t) t * N + n) * 2], 2); e[m] += (B2F(v) - y) * (B2F(v) - y); if (!m) r += y * y; }
+            }
+            bad += !ok || !(e[1] < e[0]); std::printf("mid  up projection + activation: %serror %.2e -> %.2e, %.1f -> %.1f us\n", ok ? "" : "REFUSED ", rms(e[0], r), rms(e[1], r), tm[0], tm[1]);
+        }
+        {   // the SSM: state and output with the gates and the output as F32; the commit's replay gives the update's state
+            const int HD = 24, DK = 128, DV = 64, HH = 3; const auto q = rnd((size_t) T * HD * DK, 1.0f), k = rnd((size_t) T * HH * HD * DK, 1.0f), v = rnd((size_t) T * HH * HD * DV, 1.0f);
+            const auto dc = gen((size_t) T * HD, 1.0f), be = gen((size_t) T * HH * HD, 1.0f), al = gen(HD, 0.3f), dt = gen(HD, 0.5f), s0 = gen((size_t) HD * DV * DK, 1.0f); std::vector<float> na(HD); for (int i = 0; i < HD; ++i) na[i] = -std::exp(al[i] - 3.0f);
+            const auto dcb = tob(dc), beb = tob(be); bf *dq = (bf*) up(q.data(), q.size() * 2), *dk = (bf*) up(k.data(), k.size() * 2), *dv = (bf*) up(v.data(), v.size() * 2); void *dd[2] = {up(dcb.data(), dcb.size() * 2), up(dc.data(), dc.size() * 4)}, *db[2] = {up(beb.data(), beb.size() * 2), up(be.data(), be.size() * 4)};
+            float *A = (float*) up(na.data(), HD * 4), *bias = (float*) up(dt.data(), HD * 4), *ss; void* out; CK(cudaMalloc(&ss, s0.size() * 4)); CK(cudaMalloc(&out, (size_t) T * HD * DV * 4));
+            std::vector<double> S(s0.begin(), s0.end()), O((size_t) T * HD * DV); auto sp = [](double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); };
+            for (int h = 0; h < HD; ++h) for (int t = 0; t < T; ++t) { double* Z = &S[(size_t) h * DV * DK]; const double g = std::exp((double) na[h] * sp((double) dc[(size_t) t * HD + h] + dt[h])); for (int i = 0; i < DV * DK; ++i) Z[i] *= g;
+                for (int u = 0; u < HH; ++u) { const size_t ki = ((size_t) t * HH + u) * HD + h; double n2 = 1e-6; for (int i = 0; i < DK; ++i) { const double z = B2F(k[ki * DK + i]); n2 += z * z; } const double kin = 1 / std::sqrt(n2), bt = 1 / (1 + std::exp(-(double) be[ki])); for (int r = 0; r < DV; ++r) { double d = 0; for (int i = 0; i < DK; ++i) d += Z[r * DK + i] * B2F(k[ki * DK + i]) * kin; d = (B2F(v[ki * DV + r]) - d) * bt; for (int i = 0; i < DK; ++i) Z[r * DK + i] += d * B2F(k[ki * DK + i]) * kin; } }
+                double n2 = 1e-6; for (int i = 0; i < DK; ++i) { const double z = B2F(q[((size_t) t * HD + h) * DK + i]); n2 += z * z; } const double qi = 1 / std::sqrt(n2) / std::sqrt(128.0); for (int r = 0; r < DV; ++r) { double d = 0; for (int i = 0; i < DK; ++i) d += Z[r * DK + i] * B2F(q[((size_t) t * HD + h) * DK + i]) * qi; O[((size_t) t * HD + h) * DV + r] = d; } }
+            double es[2] = {}, eo[2] = {}, rs = 0, ro = 0, tm[2]; std::vector<uint8_t> upd;
+            for (int m = 0; m < 2; ++m) {
+                CK(cudaMemcpy(ss, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice)); auto go = [&](bool rdonly) { nc_gdp_recurrence(dq, dk, dv, (bf*) dd[m], (bf*) db[m], A, bias, ss, (bf*) out, T, HD, DK, DV, HH, -1e30f, st, nullptr, true, true, rdonly, m ? 3u : 0u); };
+                go(false); const auto a = down(ss, s0.size() * 4), b = down(out, (size_t) T * HD * DV * 4); tm[m] = us([&] { go(true); }); if (m) upd = a;
+                for (size_t i = 0; i < S.size(); ++i) { float g; std::memcpy(&g, &a[i * 4], 4); es[m] += (g - S[i]) * (g - S[i]); if (!m) rs += S[i] * S[i]; }
+                for (size_t i = 0; i < O.size(); ++i) { float g; if (m) std::memcpy(&g, &b[i * 4], 4); else { uint16_t z; std::memcpy(&z, &b[i * 2], 2); g = B2F(z); } eo[m] += (g - O[i]) * (g - O[i]); if (!m) ro += O[i] * O[i]; }
+            }
+            const int nq = HD * DK, nk = HH * HD * DK, nv = HH * HD * DV, nb = HH * HD; const size_t rb = (size_t) (nq + nk + nv) * 2 + (size_t) (HD + nb) * 4; void* rp; CK(cudaMalloc(&rp, rb * T)); bf *q2, *k2, *v2, *d2, *b2; CK(cudaMalloc(&q2, (size_t) T * nq * 2)); CK(cudaMalloc(&k2, (size_t) T * nk * 2)); CK(cudaMalloc(&v2, (size_t) T * nv * 2)); CK(cudaMalloc(&d2, (size_t) T * HD * 4)); CK(cudaMalloc(&b2, (size_t) T * nb * 4));
+            nano_gdp_replay_pack(dq, dk, dv, (bf*) dd[1], (bf*) db[1], rp, 0, T, nq, nk, nv, HD, nb, rb, st, 1u); nano_gdp_replay_unpack(rp, 0, T, q2, k2, v2, d2, b2, nq, nk, nv, HD, nb, rb, st, 1u);
+            CK(cudaStreamSynchronize(st)); CK(cudaMemcpy(ss, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice)); nc_gdp_recurrence(q2, k2, v2, d2, b2, A, bias, ss, (bf*) out, T, HD, DK, DV, HH, -1e30f, st, nullptr, true, true, false, 1u); const bool same = down(ss, s0.size() * 4) == upd;
+            bad += !same || !(es[1] < es[0]) || !(eo[1] < eo[0]);
+            std::printf("mid  SSM: error of the state %.2e -> %.2e, of the output %.2e -> %.2e, %.1f -> %.1f us; commit %s the update's state\n", rms(es[0], rs), rms(es[1], rs), rms(eo[0], ro), rms(eo[1], ro), tm[0], tm[1], same ? "gives" : "DIFFERS from");
+        }
+        strata::nano::g_f32_mid = -1;
+    }
+    {   // fp16 activations (g_act_f16) against bf16 ones: the same random floats stored in either format, both against double precision
+        using namespace strata::nano;
+        auto gen = [&](size_t n, float s0) { std::normal_distribution<float> nd(0.0f, s0); std::vector<float> v(n); for (auto& x : v) x = nd(rng); return v; };
+        auto B2F = [](uint16_t x) { uint32_t b = (uint32_t) x << 16; float f; std::memcpy(&f, &b, 4); return f; };
+        auto cv = [](const std::vector<float>& a, int f) { std::vector<uint16_t> r(a.size()); for (size_t i = 0; i < a.size(); ++i) { if (f) r[i] = float_to_half(a[i]); else { uint32_t b; std::memcpy(&b, &a[i], 4); r[i] = (uint16_t) ((b + ((b >> 16) & 1u) + 0x7FFFu) >> 16); } } return r; };
+        auto ld = [&](uint16_t x, int f) { return f ? half_to_float(x) : B2F(x); };
+        auto upv = [&](const auto& v) { return up(v.data(), v.size() * sizeof(v[0])); };
+        auto alloc = [](size_t n) { void* d; CK(cudaMalloc(&d, n)); return d; };
+        auto fl = [&](const void* d, size_t n) { const auto b = down(d, n * 4); std::vector<float> f(n); std::memcpy(f.data(), b.data(), n * 4); return f; };
+        nano_linear_set_mode(1);
+        {   // host and card round alike; widening is exact; the Q8_0 row's fast path is the plain one's
+            size_t n1 = 0, n2 = 0, n3 = 0; std::vector<float> x((size_t) 1 << 20); for (size_t i = 0; i < x.size(); ++i) { uint32_t b = i < 200000 ? (uint32_t) rng() : (uint32_t) (((90u + rng() % 56u) << 23) | (rng() & 0x807FFFFFu)); if (i % 5 == 0) b &= ~0xFFFu; if ((b & 0x7F800000u) == 0x7F800000u) b &= 0xFF800000u; std::memcpy(&x[i], &b, 4); }
+            uint16_t* o = (uint16_t*) alloc(x.size() * 2); g_act_f16 = true; act16_rows((float*) upv(x), o, (int64_t) x.size(), st); g_act_f16 = false; const auto g = down(o, x.size() * 2);
+            for (size_t i = 0; i < x.size(); ++i) { uint16_t v; std::memcpy(&v, &g[i * 2], 2); n1 += v != float_to_half(x[i]); }
+            std::vector<uint16_t> all; for (int i = 0; i < 65536; ++i) if ((i & 0x7C00) != 0x7C00) all.push_back((uint16_t) i); std::vector<float> w(all.size()); act16_widen(all.data(), all.size(), w.data()); for (size_t i = 0; i < all.size(); ++i) { _Float16 h; std::memcpy(&h, &all[i], 2); n2 += (float) h != w[i] || float_to_half(w[i]) != all[i]; }
+            std::vector<uint8_t> row(96 * 34); std::vector<uint16_t> a(3072); for (int r = 0; r < 200; ++r) { for (auto& y : row) y = (uint8_t) rng(); for (int b = 0; b < 96; ++b) if ((row[(size_t) b * 34 + 1] & 0x7C) == 0x7C) row[(size_t) b * 34 + 1] &= 0x83; act16_q8_0_row(row.data(), 3072, a.data()); for (int i = 0; i < 3072; ++i) { uint16_t d; std::memcpy(&d, &row[(size_t) (i / 32) * 34], 2); n3 += a[i] != float_to_half(half_to_float(d) * (float) (int8_t) row[(size_t) (i / 32) * 34 + 2 + i % 32]); } }
+            bad += (n1 + n2 + n3) != 0; std::printf("act  conversions: %zu card / host, %zu widening, %zu Q8_0 row differences\n", n1, n2, n3);
+        }
+        for (int T : {3, 8, 64, 1000}) {   // a Q8_0 product: a window's kernel and a prompt's
+            const int N = 1536, K = 3072; std::vector<uint8_t> w((size_t) N * (K / 32) * 34); for (size_t b = 0; b < w.size() / 34; ++b) { _Float16 d = (_Float16) (0.00013f * (1 + rng() % 8)); std::memcpy(&w[b * 34], &d, 2); for (int i = 0; i < 32; ++i) w[b * 34 + 2 + i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127); }
+            const auto x = gen((size_t) T * K, 1.0f); void* dw = upv(w); NanoLinBufs lb; lb.deq = (bf*) alloc((size_t) N * K * 2); lb.deq_elems = (size_t) N * K; lb.f32 = (float*) alloc((size_t) T * N * 4); lb.f32_elems = (size_t) T * N; float* c = (float*) alloc((size_t) T * N * 4); bf* c16 = (bf*) alloc((size_t) T * N * 2);
+            NcLinearWeight W; W.qtype = NcQuantType::Q8_0; W.raw = (uint8_t*) dw; W.N = N; W.K = K; double e[2] = {}, ea[2] = {}, r = 0, ra = 0, tm[2]; bool ok = true;
+            for (int f = 0; f < 2; ++f) {
+                g_act_f16 = f != 0; bf* a = (bf*) upv(cv(x, f)); auto go = [&] { ok &= nano_q8_linear(a, W, nullptr, c, T, lb, st); }; go(); const auto y = fl(c, (size_t) T * N); tm[f] = us(go);
+                ok &= nano_q8_linear(a, W, c16, nullptr, T, lb, st, false, nullptr, 16.0f); const auto z = down(c16, (size_t) T * N * 2);
+                for (int t = 0; t < T; t += 1 + T / 16) for (int n = 0; n < N; n += 11) { double q = 0; for (int b = 0; b < K / 32; ++b) { const uint8_t* p = &w[((size_t) n * (K / 32) + b) * 34]; _Float16 d; std::memcpy(&d, p, 2); double s = 0; for (int i = 0; i < 32; ++i) s += (double) (int8_t) p[2 + i] * x[(size_t) t * K + b * 32 + i]; q += s * (double) (float) d; }
+                    const double g = y[(size_t) t * N + n]; e[f] += (g - q) * (g - q); double u = q > 0 ? 16 * std::tanh(q / 16) : 0; u *= u; uint16_t v; std::memcpy(&v, &z[((size_t) t * N + n) * 2], 2); const double gu = ld(v, f); ea[f] += (gu - u) * (gu - u); if (!f) { r += q * q; ra += u * u; } }
+            }
+            g_act_f16 = false; bad += !ok || !(e[1] < e[0] * 0.25) || !(ea[1] < ea[0] * 0.25);
+            std::printf("act  Q8_0 product T %4d: %serror %.2e -> %.2e, with the activation %.2e -> %.2e, %.1f -> %.1f us\n", T, ok ? "" : "REFUSED ", std::sqrt(e[0] / r), std::sqrt(e[1] / r), std::sqrt(ea[0] / ra), std::sqrt(ea[1] / ra), tm[0], tm[1]);
+        }
+        for (int T : {3, 7, 64, 1000}) {   // the router: an exact bf16 matrix, and the same as F32 on the general kernel
+            const int N = 512, K = 3072; const auto hw = rnd((size_t) N * K, 0.02f); const auto x = gen((size_t) T * K, 1.0f); NcLinearWeight W; W.qtype = NcQuantType::F32_IN_BF16; W.raw = (uint8_t*) upv(hw); W.N = N; W.K = K; float* c = (float*) alloc((size_t) T * N * 4); const size_t de = (size_t) 2 * T * K; bf* deq = (bf*) alloc(de * 2);
+            double e[2] = {}, g3 = 0, r = 0, tm[2];
+            for (int f = 0; f < 2; ++f) { g_act_f16 = f != 0; const auto xs = cv(x, f); bf* a = (bf*) upv(xs); auto go = [&] { nc_linear_f32(nullptr, a, W, c, T, deq, st, nullptr, nullptr, de); }; go(); const auto y = fl(c, (size_t) T * N); tm[f] = us(go); std::vector<float> y2; if (f) { nano_linear_h16(a, W, nullptr, c, T, st); y2 = fl(c, (size_t) T * N); }
+                for (int t = 0; t < T; t += 1 + T / 16) for (int n = 0; n < N; n += 5) { double q = 0, qs = 0; for (int k = 0; k < K; ++k) { const double wv = B2F(hw[(size_t) n * K + k]); q += wv * x[(size_t) t * K + k]; qs += wv * ld(xs[(size_t) t * K + k], f); } const double g = y[(size_t) t * N + n]; e[f] += (g - q) * (g - q); if (!f) r += q * q; if (f) { g3 = std::max(g3, std::fabs(g - qs)); g3 = std::max(g3, std::fabs(y2[(size_t) t * N + n] - qs)); } } }
+            g_act_f16 = false; bad += !(e[1] < e[0] * 0.25) || !(g3 < 2e-5); std::printf("act  router T %4d: error %.2e -> %.2e, largest arithmetic error on the stored rows %.1e, %.1f -> %.1f us\n", T, std::sqrt(e[0] / r), std::sqrt(e[1] / r), g3, tm[0], tm[1]);
+        }
+        {   // a prompt's SSM: convolution, blocks of 32 rows with the gates and the output as F32, the gated norm
+            const int T = 96, HD = 24, DK = 128, DV = 64, HH = 3, dq = HD * DK, dk = HH * dq, dv = HH * HD * DV, dn[3] = {dq, dk, dv}; std::vector<float> in[3], cw[3], cs[3]; std::vector<uint16_t> cwb[3];
+            for (int i = 0; i < 3; ++i) { in[i] = gen((size_t) T * dn[i], 1.0f); cwb[i] = rnd((size_t) dn[i] * 4, 0.5f); cs[i] = gen((size_t) dn[i] * 3, 1.0f); }
+            const auto dc = gen((size_t) T * HD, 1.0f), be = gen((size_t) T * HH * HD, 1.0f), al = gen(HD, 0.3f), dt = gen(HD, 0.5f), s0 = gen((size_t) HD * DV * DK, 1.0f), zg = gen((size_t) T * HD * DV, 1.0f); const auto nw = rnd((size_t) HD * DV, 1.0f); std::vector<float> na(HD); for (int i = 0; i < HD; ++i) na[i] = -std::exp(al[i] - 3.0f);
+            std::vector<double> C[3]; for (int i = 0; i < 3; ++i) { C[i].resize((size_t) T * dn[i]); for (int c = 0; c < dn[i]; ++c) for (int t = 0; t < T; ++t) { double y = 0; for (int j = 0; j < 4; ++j) { const int u = t - 3 + j; y += (double) B2F(cwb[i][(size_t) c * 4 + j]) * (u < 0 ? cs[i][(size_t) c * 3 + 3 + u] : in[i][(size_t) u * dn[i] + c]); } C[i][(size_t) t * dn[i] + c] = y / (1 + std::exp(-y)); } }
+            std::vector<double> S(s0.begin(), s0.end()), O((size_t) T * HD * DV), G(O.size()); auto sp = [](double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); };
+            for (int h = 0; h < HD; ++h) for (int t = 0; t < T; ++t) { double* Z = &S[(size_t) h * DV * DK]; const double g = std::exp((double) na[h] * sp((double) dc[(size_t) t * HD + h] + dt[h])); for (int i = 0; i < DV * DK; ++i) Z[i] *= g;
+                for (int u = 0; u < HH; ++u) { const size_t ki = ((size_t) t * HH + u) * HD + h; const double* kp = &C[1][ki * DK]; double n2 = 1e-6; for (int i = 0; i < DK; ++i) n2 += kp[i] * kp[i]; const double kin = 1 / std::sqrt(n2), bt = 1 / (1 + std::exp(-(double) be[ki])); for (int r = 0; r < DV; ++r) { double d = 0; for (int i = 0; i < DK; ++i) d += Z[r * DK + i] * kp[i] * kin; d = (C[2][ki * DV + r] - d) * bt; for (int i = 0; i < DK; ++i) Z[r * DK + i] += d * kp[i] * kin; } }
+                const double* qp = &C[0][((size_t) t * HD + h) * DK]; double n2 = 1e-6; for (int i = 0; i < DK; ++i) n2 += qp[i] * qp[i]; const double qi = 1 / std::sqrt(n2) / std::sqrt(128.0); double* op = &O[((size_t) t * HD + h) * DV]; double sq = 0; double* gp = &G[((size_t) t * HD + h) * DV];
+                for (int r = 0; r < DV; ++r) { double d = 0; for (int i = 0; i < DK; ++i) d += Z[r * DK + i] * qp[i] * qi; op[r] = d; const double zz = zg[((size_t) t * HD + h) * DV + r]; gp[r] = d * zz / (1 + std::exp(-zz)); sq += gp[r] * gp[r]; } const double iv = 1 / std::sqrt(sq / DV + 1e-5); for (int r = 0; r < DV; ++r) gp[r] *= iv * B2F(nw[(size_t) h * DV + r]); }
+            float *A = (float*) upv(na), *bias = (float*) upv(dt), *ss = (float*) alloc(s0.size() * 4); void *out = alloc(O.size() * 4), *ws = alloc(nc_gdp_wy_workspace_bytes(T, HD)); bf* on = (bf*) alloc(O.size() * 2); double es[3] = {}, eg[3] = {}, ec[3] = {}, rs = 0, rg = 0, tm[3]; bool ok = true; cublasHandle_t blas; ok &= cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS;
+            for (int m = 0; m < 3; ++m) {   // 0 bf16 on the blocks, 1 fp16 / F32 on them, 2 the same row after row
+                const int f = m > 0; g_act_f16 = f != 0; bf *di[3], *dw[3], *ds[3], *dox[3]; for (int i = 0; i < 3; ++i) { di[i] = (bf*) upv(cv(in[i], f)); dw[i] = (bf*) upv(cwb[i]); ds[i] = (bf*) upv(cv(cs[i], f)); dox[i] = (bf*) alloc((size_t) T * dn[i] * 2); }
+                bf *gd = (bf*) (f ? upv(dc) : upv(cv(dc, 0))), *gb = (bf*) (f ? upv(be) : upv(cv(be, 0))), *gz = (bf*) upv(cv(zg, f)), *dnw = (bf*) upv(nw); nano_conv_rows_set(m != 2);
+                auto go = [&] { CK(cudaMemcpyAsync(ss, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice, st)); nc_gdp_conv1d_silu_qkv(di[0], dox[0], ds[0], dw[0], dq, di[1], dox[1], ds[1], dw[1], dk, di[2], dox[2], ds[2], dw[2], dv, T, st, nullptr, nullptr, nullptr, true);
+                    if (m < 2) ok &= nc_gdp_wy_prefill(blas, ws, nc_gdp_wy_workspace_bytes(T, HD), dox[0], dox[1], dox[2], gd, gb, A, bias, ss, (bf*) out, T, HD, -1e30f, st, true, true, f ? 3u : 0u); else nc_gdp_recurrence(dox[0], dox[1], dox[2], gd, gb, A, bias, ss, (bf*) out, T, HD, DK, DV, HH, -1e30f, st, nullptr, true, true, false, 3u);
+                    nc_gdp_o_norm_gated((bf*) out, gz, dnw, on, T, HD, DV, 1e-5f, st, nullptr, f != 0); };
+                go(); const auto a = fl(ss, S.size()); const auto b = down(on, O.size() * 2), q = down(dox[0], (size_t) T * dq * 2); tm[m] = us(go);
+                double rc = 0; for (size_t i = 0; i < C[0].size(); ++i) { uint16_t v; std::memcpy(&v, &q[i * 2], 2); ec[m] += (ld(v, f) - C[0][i]) * (ld(v, f) - C[0][i]); rc += C[0][i] * C[0][i]; } ec[m] = std::sqrt(ec[m] / rc);
+                for (size_t i = 0; i < S.size(); ++i) { es[m] += (a[i] - S[i]) * (a[i] - S[i]); if (!m) rs += S[i] * S[i]; } for (size_t i = 0; i < G.size(); ++i) { uint16_t v; std::memcpy(&v, &b[i * 2], 2); eg[m] += (ld(v, f) - G[i]) * (ld(v, f) - G[i]); if (!m) rg += G[i] * G[i]; }
+                if (f) { nc_gdp_conv1d_silu_qkv(di[0], dox[0], ds[0], dw[0], dq, di[1], dox[1], ds[1], dw[1], dk, di[2], dox[2], ds[2], dw[2], dv, T, st, nullptr, nullptr, nullptr, false); const auto z = down(ds[1], (size_t) dk * 6); const auto w = cv(in[1], 1); size_t n = 0; for (int c = 0; c < dk; ++c) for (int j = 0; j < 3; ++j) { uint16_t v; std::memcpy(&v, &z[((size_t) c * 3 + j) * 2], 2); n += v != w[(size_t) (T - 3 + j) * dk + c]; } bad += n != 0; if (n) std::printf("act  SSM: %zu wrong values in the convolution's state\n", n); }
+            }
+            CK(cudaStreamSynchronize(st)); cublasDestroy(blas); nano_conv_rows_set(1); g_act_f16 = false; bad += !ok; for (int m = 1; m < 3; ++m) bad += !(es[m] < es[0] * 0.25) || !(eg[m] < eg[0] * 0.25);
+            std::printf("act  SSM prompt T 96: %serror of the convolution %.2e -> %.2e, of the state %.2e -> %.2e (row after row %.2e), after the gated norm %.2e -> %.2e (%.2e), %.1f -> %.1f us\n", ok ? "" : "REFUSED ", ec[0], ec[1], std::sqrt(es[0] / rs), std::sqrt(es[1] / rs), std::sqrt(es[2] / rs), std::sqrt(eg[0] / rg), std::sqrt(eg[1] / rg), std::sqrt(eg[2] / rg), tm[0], tm[1]);
+        }
+        {   // a layer's two updates written one after the other (the second without the mix) against both at once
+            const int H = 3072, T = 5; const auto s0 = gen((size_t) T * 3 * H, 3.0f), u = gen((size_t) T * H, 1.0f), x = gen((size_t) T * H, 0.7f); const std::vector<float> wr = {0.9f, 1.1f, 0.4f}, ret = {0.97f, 0.99f, 0.95f}; bf *du = (bf*) upv(u), *dx = (bf*) upv(x); float *dw = (float*) upv(wr), *dr = (float*) upv(ret), *a = (float*) upv(s0), *b = (float*) upv(s0);
+            nc_wide_write(a, du, dx, dw, dr, 1.0f, T, H, 3, st, true, true); nc_wide_write(b, dx, nullptr, dw, dr, 1.0f, T, H, 3, st, true, true); nc_wide_write(b, du, nullptr, dw, nullptr, 1.0f, T, H, 3, st, true, true); const auto p = fl(a, s0.size()), q = fl(b, s0.size()); double e = 0, r = 0; for (size_t i = 0; i < p.size(); ++i) { e += (double) (p[i] - q[i]) * (p[i] - q[i]); r += (double) p[i] * p[i]; }
+            e = std::sqrt(e / r); bad += !(e < 1e-7); std::printf("act  the layer's update in two writes: relative difference %.1e\n", e);
+        }
+        {   // the experts, every kernel path
+            namespace sk = strata::kernels; const int IO = 768, FF = 1536, T = 40; const size_t ub = (size_t) FF * sk::mxfp4_row_bytes(IO), db = (size_t) IO * sk::mxfp4_row_bytes(FF); std::vector<uint8_t> w(ub + db); for (size_t i = 0; i < w.size(); ++i) w[i] = i % 17 == 0 ? (uint8_t) ((i < ub ? 120 : 117) + rng() % 3) : (uint8_t) rng();
+            void* dw = upv(w); std::vector<unsigned long long> gp; std::vector<int32_t> gs, tok; for (int g = 0; g < T / 8; ++g) { gp.push_back((unsigned long long) (uintptr_t) dw); gs.push_back(g * 8); } gs.push_back(T); for (int i = 0; i < T; ++i) tok.push_back(i); const std::vector<int32_t> ng = {T / 8};
+            const auto x = gen((size_t) T * IO, 1.0f); auto *dg = (unsigned long long*) upv(gp); auto *dgs = (int32_t*) upv(gs), *dng = (int32_t*) upv(ng), *dt = (int32_t*) upv(tok); uint16_t* inter = (uint16_t*) alloc((size_t) T * FF * 2); float* out = (float*) alloc((size_t) T * IO * 4);
+            auto wv = [&](size_t base, int K, int r, int k) { const uint8_t* b = &w[base + ((size_t) r * (K / 32) + k / 32) * 17]; const int j = k % 32; const uint32_t n = j < 16 ? b[1 + j] & 15u : b[1 + j - 16] >> 4; static const double m[8] = {0, .5, 1, 1.5, 2, 3, 4, 6}; const double v = m[n & 7] * std::ldexp(1.0, (int) b[0] - 127); return n & 8 ? -v : v; };
+            std::vector<double> UW((size_t) FF * IO), DW((size_t) IO * FF), Y((size_t) T * IO); for (int r = 0; r < FF; ++r) for (int k = 0; k < IO; ++k) UW[(size_t) r * IO + k] = wv(0, IO, r, k); for (int r = 0; r < IO; ++r) for (int k = 0; k < FF; ++k) DW[(size_t) r * FF + k] = wv(ub, FF, r, k);
+            for (int t = 0; t < T; ++t) { std::vector<double> h((size_t) FF); for (int r = 0; r < FF; ++r) { double s = 0; for (int k = 0; k < IO; ++k) s += UW[(size_t) r * IO + k] * x[(size_t) t * IO + k]; s = s > 0 ? 16 * std::tanh(s / 16) : 0; h[r] = s * s; } for (int r = 0; r < IO; ++r) { double s = 0; for (int k = 0; k < FF; ++k) s += DW[(size_t) r * FF + k] * h[k]; Y[(size_t) t * IO + r] = s; } }
+            g_f32_mid = 1; for (int path : {(int) sk::kNanoPathScalar, (int) sk::kNanoPathWmmaSmall, (int) sk::kNanoPathWmma, (int) sk::kNanoPathDp4a}) { double e[2] = {}, r = 0, tm[2]; sk::nano_experts_force_path(path);
+                for (int f = 0; f < 2; ++f) { g_act_f16 = f != 0; uint16_t* dx = (uint16_t*) upv(cv(x, f)); auto go = [&] { sk::nano_mxfp4_grouped(dg, nullptr, ub, dgs, dng, dt, dt, T / 8, dx, inter, out, IO, FF, IO, 16.0f, st); }; CK(cudaMemsetAsync(out, 0x7F, (size_t) T * IO * 4, st)); go(); const auto y = fl(out, Y.size()); tm[f] = us(go); for (size_t i = 0; i < Y.size(); ++i) { e[f] += (y[i] - Y[i]) * (y[i] - Y[i]); if (!f) r += Y[i] * Y[i]; } }
+                bad += !(e[1] < e[0] * 0.25); std::printf("act  experts, path %d: error %.2e -> %.2e, %.1f -> %.1f us\n", path, std::sqrt(e[0] / r), std::sqrt(e[1] / r), tm[0], tm[1]); }
+            sk::nano_experts_force_path(sk::kNanoPathAuto); g_f32_mid = -1; g_act_f16 = false;
+        }
+        nano_linear_set_mode(-1);
     }
     std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad);
     return bad ? 1 : 0;

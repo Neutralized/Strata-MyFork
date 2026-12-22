@@ -6,11 +6,13 @@
 // Fragments of v_wmma_f32_16x16x16_bf16 (wave32; qsa_prompt_attn.cu S6): lane l of A holds A[l % 16][(l / 16) * 8 + i],
 // of B B[(l / 16) * 8 + i][l % 16], of C / D D[(l / 16) * 8 + i][l % 16], i = 0..7.
 #include "nano_kernels.cuh"
+#include "strata/nano/f32_mid.hpp"
 #include "strata/nano/state.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 
@@ -526,6 +528,20 @@ bool nano_dsa_window(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, con
 // ---- the router of a prompt chunk: C [M][N] = A [M][K] . W [N][K]^T, both exact bf16, F32 out.  Tiles of 64 x 64 staged in local memory
 // (k_nano_f32_gemm64's), 16 products a matrix instruction, whose sums are added with their rounding errors carried (TwoSum), so the
 // result is nearer to the exact sum than one plain F32 sum of the parts.
+// 8 bf16 values times 64 as fp16: exact from 2^-23 up to 1023 (a router's weights), under it to the nearest 2^-31
+__device__ __forceinline__ uint4 nd_bf_to_half64(uint4 x) {
+    uint16_t v[8];
+    __builtin_memcpy(v, &x, 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const half h = __float2half(64.0f * __uint_as_float((uint32_t) v[i] << 16));
+        __builtin_memcpy(&v[i], &h, 2);
+    }
+    __builtin_memcpy(&x, v, 16);
+    return x;
+}
+// H16: A is fp16, so the products are fp16 x fp16, W as 64 W (nd_bf_to_half64)
+template <bool H16>
 __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W, float* __restrict__ C,
                                                           int M, int N, int K) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
@@ -547,7 +563,7 @@ __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* _
         for (int u = 0; u < 2; ++u) {
             const int i = tid + u * 128, r = i >> 2, c = (i & 3) * 8;
             *reinterpret_cast<uint4*>(&As[r][c]) = a[u];
-            *reinterpret_cast<uint4*>(&Ws[r][c]) = w[u];
+            *reinterpret_cast<uint4*>(&Ws[r][c]) = H16 ? nd_bf_to_half64(w[u]) : w[u];
         }
         __syncthreads();
 #pragma unroll
@@ -557,7 +573,7 @@ __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* _
             for (int t = 0; t < 4; ++t) {
                 const nd_s8 wf = *reinterpret_cast<const nd_s8*>(&Ws[t * 16 + n][k * 16 + 8 * hh]);
                 const nd_f8 z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                const nd_f8 d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, wf, z);
+                const nd_f8 d = nd_mm<H16>(af, wf, z);
                 const nd_f8 s = acc[t] + d, bb = s - acc[t];
                 err[t] += (acc[t] - (s - bb)) + (d - bb);
                 acc[t] = s;
@@ -572,7 +588,7 @@ __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* _
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int r = m0 + wave * 16 + 8 * hh + i;
-            if (r < M) C[(int64_t) r * N + col] = acc[t][i] + err[t][i];
+            if (r < M) C[(int64_t) r * N + col] = (acc[t][i] + err[t][i]) * (H16 ? 0.015625f : 1.0f);
         }
     }
 #endif
@@ -580,7 +596,8 @@ __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* _
 bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_ROUTER_WMMA"); return e == nullptr || e[0] != '0'; }();
     if (!on || K % 32 != 0 || !nano_dsa_wmma_on()) return false;
-    k_nano_router_wmma<<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64)), 128, 0, st>>>(A, W, C, M, N, K);
+    if (nano_act_f16()) k_nano_router_wmma<true><<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64)), 128, 0, st>>>(A, W, C, M, N, K);
+    else k_nano_router_wmma<false><<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64)), 128, 0, st>>>(A, W, C, M, N, K);
     return true;
 }
 
@@ -590,7 +607,7 @@ bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, 
 // SPLIT (a decode window): blockIdx.y = one of 16 equal runs of the row's cells, walked side by side; its unnormalised sums, largest
 // exponent and weight sum go to split_o / split_ml for k_nano_mqa_merge, and the row's position comes from the device.
 // F16: q, K, V are fp16; p then goes in as two fp16 parts, the lower one scaled up (22 bits of p, the products' other factor has 11).
-template <bool SPLIT, bool F16>
+template <bool SPLIT, bool F16, bool O16>   // O16: the output rows are fp16 (nano_act_f16)
 __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_cache,
                                                        const __nv_bfloat16* __restrict__ v_cache, const int32_t* __restrict__ sparse, int topk,
                                                        __nv_bfloat16* __restrict__ out, int pos_start, float scale_log2,
@@ -780,14 +797,14 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
         const float l = S.lsum[half * 8 + i], inv = l > 0.0f ? 1.0f / l : 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint16_t o = nd_bf_bits(acc[j][i] * inv);
+            const uint16_t o = O16 ? nd_h_bits(acc[j][i] * inv) : nd_bf_bits(acc[j][i] * inv);
             __builtin_memcpy(&out[(size_t) (half * 8 + i) * HD + dim0 + j * 16 + col], &o, 2);
         }
     }
 #endif
 }
 /// The 16 splits of a row's 16 heads into the row's output: one block a head.
-__global__ void __launch_bounds__(256) k_nano_mqa_merge(const float* __restrict__ split_o, const float* __restrict__ split_ml, __nv_bfloat16* __restrict__ out) {
+__global__ void __launch_bounds__(256) k_nano_mqa_merge(const float* __restrict__ split_o, const float* __restrict__ split_ml, __nv_bfloat16* __restrict__ out, bool o16) {
     const int d = threadIdx.x, qi = blockIdx.x >> 4, h = blockIdx.x & 15;
     const float *ml = split_ml + ((size_t) qi * 256 + h) * 2, *o = split_o + ((size_t) qi * 256 + h) * 256 + d;
     float m[16], l[16], v[16], mx = -INFINITY;
@@ -802,15 +819,20 @@ __global__ void __launch_bounds__(256) k_nano_mqa_merge(const float* __restrict_
         sum = fmaf(l[s], w, sum);
         acc = fmaf(v[s], w, acc);
     }
-    const uint16_t r = nd_bf_bits(sum > 0.0f ? acc / sum : 0.0f);
+    const float y = sum > 0.0f ? acc / sum : 0.0f;
+    const uint16_t r = o16 ? nd_h_bits(y) : nd_bf_bits(y);
     __builtin_memcpy(&out[(size_t) blockIdx.x * 256 + d], &r, 2);
 }
 
 void nano_mqa_wmma(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* sparse, int topk,
                    __nv_bfloat16* out, int pos_start, int T, cudaStream_t st, const int32_t* page_table) {
     const float sc = (1.0f / 16.0f) * 1.4426950408889634f;
-    if (nano_kv_f16()) k_nano_mqa_wmma<false, true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse, topk, out, pos_start, sc, page_table, nullptr, nullptr, nullptr);
-    else k_nano_mqa_wmma<false, false><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse, topk, out, pos_start, sc, page_table, nullptr, nullptr, nullptr);
+    auto go = [&](auto kv, auto o) {
+        k_nano_mqa_wmma<false, decltype(kv)::value, decltype(o)::value><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse, topk, out, pos_start, sc, page_table, nullptr, nullptr, nullptr);
+    };
+    using Y = std::true_type; using N = std::false_type;
+    if (nano_kv_f16()) { if (nano_act_f16()) go(Y{}, Y{}); else go(Y{}, N{}); }
+    else { if (nano_act_f16()) go(N{}, Y{}); else go(N{}, N{}); }
 }
 static int g_mqa_win = -1;
 void nano_mqa_window_set(int on) { g_mqa_win = on; }
@@ -825,9 +847,9 @@ bool nano_mqa_window(const __nv_bfloat16* q, const void* k_cache, const void* v_
     const float sc = (1.0f / 16.0f) * 1.4426950408889634f;
     const auto *k = static_cast<const __nv_bfloat16*>(k_cache), *v = static_cast<const __nv_bfloat16*>(v_cache);
     const dim3 g((unsigned) T, 16);
-    if (nano_kv_f16()) k_nano_mqa_wmma<true, true><<<g, 128, 0, st>>>(q, k, v, sparse, topk, nullptr, 0, sc, page_table, pos_d, split_o, split_ml);
-    else k_nano_mqa_wmma<true, false><<<g, 128, 0, st>>>(q, k, v, sparse, topk, nullptr, 0, sc, page_table, pos_d, split_o, split_ml);
-    k_nano_mqa_merge<<<(unsigned) (T * 16), 256, 0, st>>>(split_o, split_ml, out);
+    if (nano_kv_f16()) k_nano_mqa_wmma<true, true, false><<<g, 128, 0, st>>>(q, k, v, sparse, topk, nullptr, 0, sc, page_table, pos_d, split_o, split_ml);
+    else k_nano_mqa_wmma<true, false, false><<<g, 128, 0, st>>>(q, k, v, sparse, topk, nullptr, 0, sc, page_table, pos_d, split_o, split_ml);
+    k_nano_mqa_merge<<<(unsigned) (T * 16), 256, 0, st>>>(split_o, split_ml, out, nano_act_f16());
     return true;
 }
 
@@ -894,6 +916,24 @@ bool set_kv_f16(bool on) {
         }
     }
     g_kv_f16 = true;
+    return true;
+}
+bool set_act_f16(bool on) {
+    if (!on) { g_act_f16 = false; return true; }
+    if (!f32_mid()) return false;
+    for (const char* name : {"STRATA_NANO_DSA_WMMA", "STRATA_NANO_DSA_DECODE", "STRATA_NANO_MQA_WIN", "STRATA_NANO_Q8X", "STRATA_NANO_ROUTER_WMMA", "STRATA_WMMA_BF16", "STRATA_NANO_LIN_MODE"}) {
+        const char* e = std::getenv(name);   // each off leaves a kernel that reads bf16 rows
+        if (e != nullptr && (e[0] == '0' || (e[0] == 0 && !std::strcmp(name, "STRATA_WMMA_BF16")))) { std::fprintf(stderr, "strata-nano: fp16 activations need %s on\n", name); return false; }
+    }
+    const char* g = std::getenv("STRATA_WMMA_GEMM");
+    if (g == nullptr || g[0] == 0 || g[0] == '0') { std::fprintf(stderr, "strata-nano: fp16 activations need STRATA_WMMA_GEMM=1\n"); return false; }
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n < 1) return false;
+    for (int d = 0; d < n; ++d) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, d) != hipSuccess || std::strncmp(p.gcnArchName, "gfx120", 6) != 0) return false;
+    }
+    g_act_f16 = true;
     return true;
 }
 }  // namespace strata::nano

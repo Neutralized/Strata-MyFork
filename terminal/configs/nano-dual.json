@@ -55,7 +55,7 @@
     "--eos-ids",
     "2",
     "--kv",
-    "bf16",
+    "fp16",
     "--pool-affinity",
     "p-cores",
     "--vram-reserve-mib",

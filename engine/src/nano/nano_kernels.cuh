@@ -5,6 +5,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+#include "strata/nano/f32_mid.hpp"
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -71,7 +72,7 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param, const
                           uint8_t* out_act_q8 = nullptr);
 void nc_wide_write(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
                    const float* d_ret_param, float max_forget, int T, int H, int R, cudaStream_t stream,
-                   bool prebaked = false);
+                   bool prebaked = false, bool u32 = false);
 // FIX D1 (STRATA_NANO_HC_FUSE): the same bits as two nc_wide_read_rmsnorm calls on the same streams (read2), or as
 // nc_wide_write followed by nc_wide_read_rmsnorm of the streams it wrote (write_read), with one pass over the streams.
 // Only where nc_wide_fuse_ok(H, R) (the v4 kernels' shape) and without the q8_1 image.
@@ -81,7 +82,7 @@ void nc_wide_read2_rmsnorm(const float* streams, const float* read_a, const __nv
                            int T, int H, float eps, cudaStream_t stream, bool prebaked);
 void nc_wide_write_read(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
                         const float* d_ret_param, float max_forget, const float* d_read_param, const __nv_bfloat16* norm_w,
-                        __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked);
+                        __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked, bool u32 = false);
 
 // Measurement only (STRATA_NANO_PF_STAMPS / STRATA_NANO_WIN_STAMPS): a hook that stamps the GPU clock on `st` before a step
 // (tags 60.. GDP mixer, 70.. its WY steps); null: nothing happens.
@@ -165,9 +166,9 @@ struct NanoLinBufs {
 /// q8_1 blocks (T <= 8, the same input as the previous call).
 /// FIX E1 (STRATA_NANO_SPLIT_EPI): the bf16 output's columns scattered into up to 6 row-major buffers (column ranges of
 /// widths d[i] in order, sum = N), the bits nc_split_6_bf16 would copy out of C.
-struct NanoSplit6 { __nv_bfloat16* o[6]; int d[6]; unsigned half = 0; };   // half: bit i = part i is stored as fp16 (nano_kv_f16)
+struct NanoSplit6 { __nv_bfloat16* o[6]; int d[6]; unsigned half = 0, wide = 0; };   // half: bit i = part i is stored as fp16 (nano_kv_f16), of wide: as F32
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
-                    cudaStream_t stream, bool xq_ready = false, const NanoSplit6* split = nullptr);
+                    cudaStream_t stream, bool xq_ready = false, const NanoSplit6* split = nullptr, float act_clamp = 0.0f);   // act_clamp > 0: C takes the clamped ReLU^2 of the product
 void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream);
 /// The router of a prompt chunk on matrix cores (A, W exact bf16, F32 out); false: not taken.  STRATA_NANO_ROUTER_WMMA=0: never
 bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t stream);
@@ -175,6 +176,11 @@ bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, 
 /// mantissa instead of 8, each rounded once from the F32 product.  Every reader must know the format, so it is on only where the matrix-core
 /// kernels of nano_dsa.cu read them all (per device).
 bool nano_kv_f16();
+/// f32_mid.hpp g_act_f16: the activation rows are fp16.  The kernels' host functions here ask it themselves.
+inline bool nano_act_f16() { return strata::nano::g_act_f16; }
+bool nano_prompt_wmma();   ///< this card runs a prompt's Q8_0 products on matrix cores
+/// fp16 rows times an F32 / exact bf16 matrix; out: Cf (F32), else C (bf16)
+void nano_linear_h16(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int M, cudaStream_t stream);
 /// bf16 rows to fp16 in place (a product the fallback paths left in bf16).
 void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t stream);
 /// A decode window's attention (T <= 8, the position on the device) on matrix cores: 16 splits of the row's cells, then a merge.  false: not taken
@@ -193,7 +199,7 @@ void nano_conv_rows_set(int on);   ///< tests: the prompt convolution in slices 
 /// nano_q8x.cu: Q8_0 W [N][K] times bf16 A [T][K] in one launch (T <= 8, K a multiple of 128), activations not quantised.  The
 /// output is Cf (F32) when given, else `split`'s buffers, else C (bf16).  false: not taken.
 bool nano_q8x_linear(const __nv_bfloat16* A, const void* W, int K, int N, int T, __nv_bfloat16* C, float* Cf, const NanoSplit6* split,
-                     cudaStream_t stream);
+                     cudaStream_t stream, float act_clamp = 0.0f);
 bool nano_q8x_on();
 int nano_q8x_layout(int K, int N, int M);     ///< the kernel layout for a shape (gfx12, measured by nano_q8x_bench)
 void nano_q8x_force_layout(int layout);       ///< tests: -1 = by shape
@@ -217,21 +223,21 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log,
                        const float* dt_bias, float* ssm_state, __nv_bfloat16* out, int T, int n_heads, int dk, int dv,
                        int n_hh, float decay_lower_bound, cudaStream_t stream, float* ssm_hist = nullptr,
-                       bool neg_exp_a_prebaked = false, bool hh_outer = false, bool ro = false);
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false, bool ro = false, unsigned f32 = 0);
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes, const __nv_bfloat16* q,
                        const __nv_bfloat16* k, const __nv_bfloat16* v, const __nv_bfloat16* decay_raw,
                        const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias, float* ssm_state,
                        __nv_bfloat16* out, int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
-                       bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false, unsigned f32 = 0);
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z, const __nv_bfloat16* w, __nv_bfloat16* out, int T,
-                         int n_heads, int head_v_dim, float eps, cudaStream_t stream, uint8_t* out_act_q8 = nullptr);
+                         int n_heads, int head_v_dim, float eps, cudaStream_t stream, uint8_t* out_act_q8 = nullptr, bool x32 = false);
 void nano_gdp_replay_pack(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                           const __nv_bfloat16* decay, const __nv_bfloat16* beta, void* replay, int row0, int T, int dq,
-                          int dk, int dv, int dd, int db, size_t row_bytes, cudaStream_t stream);
+                          int dk, int dv, int dd, int db, size_t row_bytes, cudaStream_t stream, unsigned f32 = 0);
 void nano_gdp_replay_unpack(const void* replay, int row0, int T, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
                             __nv_bfloat16* decay, __nv_bfloat16* beta, int dq, int dk, int dv, int dd, int db,
-                            size_t row_bytes, cudaStream_t stream);
+                            size_t row_bytes, cudaStream_t stream, unsigned f32 = 0);
 
 // ---- DSA
 enum class NcKvType : uint8_t { BF16 = 0, Q8_0 = 1, Q4_0 = 2 };

@@ -8,6 +8,7 @@
 // one token = gemv_4rows, 2..8 tokens = row_multi_tok; UP groups at most 8 tokens, so T = 16 runs as 8 + 8.
 // Checked: native_gu_rows / native_down_rows (Default) vs UP's groups, the WindowInvariant rows vs UP's one-token
 // path, and ExpertPool::run_split_multi_native (the engine's entry, Default) vs UP.  CPU only; rc 77 without AVX2.
+#include "strata/nano/f32_mid.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -236,6 +237,7 @@ void fill_rows(std::vector<uint8_t>& v, size_t rows, int K, std::mt19937& g) {
 }  // namespace
 
 int main() {
+    strata::nano::g_f32_mid = 0;   // the references round as UP does
     if (!cpu::cpu_avx2_ok()) {
         std::printf("nano_cpu_expert_parity: no AVX2/FMA on this CPU - skipped\n");
         return 77;

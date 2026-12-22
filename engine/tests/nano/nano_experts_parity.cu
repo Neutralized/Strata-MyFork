@@ -12,6 +12,7 @@
 // Checked: router ids identical and weights within 1e-6 relative; the up rows (bf16 after ClampedReLU2) bit-identical
 // (native_expert_grouped Fmt 39 path, same grouping as UP); the routed latent sum within 1 bf16 ulp of UP's
 // (the GPU-resident ExpertRunner and the native_expert_grouped path).
+#include "strata/nano/f32_mid.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/nano_experts.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -345,6 +346,7 @@ double ulps(float got, float ref) {
 int fast_paths();
 std::vector<int> g_ts = {1, 2, 4, 8, 16, 64, 512, 1024, 4096};   // --ts 1,8,512: the fast section's T list
 int main(int argc, char** argv) {
+    strata::nano::g_f32_mid = 0;   // the references round as UP does
     bool fast_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast-only") == 0) fast_only = true;

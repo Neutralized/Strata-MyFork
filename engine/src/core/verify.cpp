@@ -112,6 +112,7 @@
 #if defined(STRATA_NANO)
 #include "strata/core/expert_cache.hpp"
 #include "strata/kernels/nano_experts.hpp"
+#include "strata/nano/act16.hpp"
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/expert_runner_gpu.hpp"
 #include "strata/nano/program_hooks.hpp"
@@ -7216,7 +7217,8 @@ void nano_widen_bf16(const uint16_t* in, size_t n, float* out) {
     }
 }
 /// One Q8_0 row (blocks of {fp16 d, int8 q[32]}) to bf16: d * q in F32, rounded once.  Finite scales only on the AVX2 path.
-void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {
+void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {   // (to fp16 with f32_mid.hpp g_act_f16)
+    if (strata::nano::g_act_f16) { strata::nano::act16_q8_0_row(row, n, out); return; }
 #if defined(__x86_64__) || defined(_M_X64)
     bool finite = nano_avx2();
     for (int b = 0; finite && b < n / 32; ++b) finite = (row[(size_t) b * 34 + 1] & 0x7C) != 0x7C;
@@ -7912,7 +7914,8 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
         const int64_t layer = n->ring_layer[T][fl_k_];
         const int64_t h_seen = n->sd != nullptr ? host_ns() : 0;
         // the pool's activation: the bf16 latent widened to F32 (exact), [T][768]
-        nano_widen_bf16(n->lat_h, (size_t) T * kNanoIo, n->x_h.data());
+        if (strata::nano::g_act_f16) strata::nano::act16_widen(n->lat_h, (size_t) T * kNanoIo, n->x_h.data());
+        else nano_widen_bf16(n->lat_h, (size_t) T * kNanoIo, n->x_h.data());
         cur_layer_ = want - 1;
         sink_.want_flag = want;
         sink_.peer_signals_flag = false;

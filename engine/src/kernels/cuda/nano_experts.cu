@@ -5,6 +5,7 @@
 #include "strata/nano/expert_runner_gpu.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "strata/nano/f32_mid.hpp"
+
 #include <string>
 
 namespace strata::kernels {
@@ -25,12 +28,13 @@ __device__ __forceinline__ uint16_t nx_f32_to_bf16(float x) {
 }
 __device__ __forceinline__ float nx_bf16_to_f32(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 __device__ __forceinline__ float nx_bf16_round(float x) { return nx_bf16_to_f32(nx_f32_to_bf16(x)); }
-__device__ __forceinline__ float nx_clamped_relu2(float x, float clamp_scale, float inv_clamp) {
+__device__ __forceinline__ float nx_clamped_relu2(float x, float clamp_scale, float inv_clamp) {   // inv_clamp < 0: f32_mid, no rounding before the square
     if (x <= 0.0f) return 0.0f;
-    float c = clamp_scale * tanhf(x * inv_clamp);
-    c = nx_bf16_round(c);
+    float c = clamp_scale * tanhf(x * fabsf(inv_clamp));
+    if (inv_clamp > 0.0f) c = nx_bf16_round(c);
     return (c > 0.0f) ? (c * c) : 0.0f;
 }
+inline float nx_inv_clamp(float clamp) { return strata::nano::f32_mid() ? -1.0f / clamp : 1.0f / clamp; }
 __device__ __forceinline__ float nx_e8m0(uint8_t e) {
     if (e == 0) return 0.0f;
     return __uint_as_float((uint32_t) e << 23);
@@ -71,6 +75,22 @@ __device__ __forceinline__ void nx_load_block(const uint8_t* __restrict__ b, uin
     }
 }
 
+// the activations' 16 bits: bf16, or fp16 (h16, f32_mid.hpp g_act_f16)
+__device__ __forceinline__ float nx_half(uint32_t b) {
+    const uint16_t r = (uint16_t) b;
+    half h;
+    __builtin_memcpy(&h, &r, 2);
+    return __half2float(h);
+}
+__device__ __forceinline__ float2 nx_162(uint32_t p, bool h16) { return h16 ? make_float2(nx_half(p), nx_half(p >> 16)) : nx_bf162(p); }
+__device__ __forceinline__ uint16_t nx_16(float x, bool h16) {
+    if (!h16) return nx_f32_to_bf16(x);
+    const half h = __float2half(x > 65504.0f ? 65504.0f : x);   // a clamped ReLU^2: never negative
+    uint16_t r;
+    __builtin_memcpy(&r, &h, 2);
+    return r;
+}
+
 #define NX_DECODE8(p, sc)                                                                         \
     const float w0 = nx_e2m1_2x(p) * sc, w1 = nx_e2m1_2x(p >> 4) * sc, w2 = nx_e2m1_2x(p >> 8) * sc,  \
                 w3 = nx_e2m1_2x(p >> 12) * sc, w4 = nx_e2m1_2x(p >> 16) * sc,                     \
@@ -78,7 +98,7 @@ __device__ __forceinline__ void nx_load_block(const uint8_t* __restrict__ b, uin
                 w7 = nx_e2m1_2x(p >> 28) * sc;
 #define NX_FMA8(acc, xv)                                                                                  \
     {                                                                                                     \
-        const float2 x0 = nx_bf162(xv.x), x1 = nx_bf162(xv.y), x2 = nx_bf162(xv.z), x3 = nx_bf162(xv.w);  \
+        const float2 x0 = nx_162(xv.x, h16), x1 = nx_162(xv.y, h16), x2 = nx_162(xv.z, h16), x3 = nx_162(xv.w, h16);  \
         acc = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,                                 \
               fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, acc))))))));                    \
     }
@@ -89,7 +109,7 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
                                                       const int32_t* __restrict__ n_groups,
                                                       const int32_t* __restrict__ ent_tok, const uint16_t* __restrict__ x,
                                                       uint16_t* __restrict__ inter, int n_in, int n_ff, float clamp,
-                                                      float inv_clamp) {
+                                                      float inv_clamp, bool h16) {
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -130,7 +150,7 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
             if (sub_lane == 0)
-                inter[(int64_t) (m0 + m) * n_ff + row] = nx_f32_to_bf16(nx_clamped_relu2(s, clamp, inv_clamp));
+                inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), h16);
         }
     }
 }
@@ -142,7 +162,7 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_dst,
                                                         const uint16_t* __restrict__ inter, float* __restrict__ out,
-                                                        int n_ff, int n_out) {
+                                                        int n_ff, int n_out, bool h16) {
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -224,6 +244,21 @@ __device__ __forceinline__ void nx_nib4_bf16(uint32_t x, uint32_t& p0, uint32_t&
     p0 = __builtin_amdgcn_perm(hb, lb, 0x05010400u);
     p1 = __builtin_amdgcn_perm(hb, lb, 0x07030602u);
 }
+template <bool H16>
+__device__ __forceinline__ void nx_nib4_16(uint32_t x, uint32_t& p0, uint32_t& p1) {   // the same values as fp16: their lower byte is 0
+    if constexpr (!H16) { nx_nib4_bf16(x, p0, p1); return; }
+    const uint32_t hb = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, x & 0x07070707u) | ((x & 0x08080808u) << 4);
+    p0 = __builtin_amdgcn_perm(hb, 0u, 0x05010400u);
+    p1 = __builtin_amdgcn_perm(hb, 0u, 0x07030602u);
+}
+#if defined(NX_GFX12)
+typedef _Float16 nx_h8 __attribute__((ext_vector_type(8)));
+template <bool H16>
+__device__ __forceinline__ nx_f8 nx_mm(nx_bf8 a, nx_bf8 b, nx_f8 c) {
+    if constexpr (H16) return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(nx_h8, a), __builtin_bit_cast(nx_h8, b), c);
+    else return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+#endif
 // 4 nibbles (one a byte) -> 4 int8 of 2 x E2M1
 __device__ __forceinline__ uint32_t nx_nib4_i8(uint32_t x) {
     const uint32_t idx = x & 0x07070707u;
@@ -235,7 +270,7 @@ __device__ __forceinline__ uint32_t nx_nib4_i8(uint32_t x) {
 
 // MODE 0 = WMMA, 1 = dp4a.  UP: A rows = x[ent_idx[e]] (K = n_in), out = inter[e] (bf16, ClampedReLU2); else A rows =
 // inter[e] (K = n_ff), out = out[ent_idx[e]] (f32, unweighted).  MR = entries a pass (WMMA: 16 MF; dp4a: 8).
-template <int MODE, bool UP, int NW, int MF, int GT, int NTN, int RC>
+template <int MODE, bool UP, int NW, int MF, int GT, int NTN, int RC, bool H16>
 __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long long* __restrict__ grp_up,
                                                              const unsigned long long* __restrict__ grp_down, size_t down_off,
                                                              const int32_t* __restrict__ grp_start,
@@ -333,7 +368,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                 float f[8];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float2 p = nx_bf162(uu[j]);
+                    const float2 p = nx_162(uu[j], H16);
                     f[2 * j] = p.x;
                     f[2 * j + 1] = p.y;
                 }
@@ -412,18 +447,18 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                     const uint32_t q0 = __builtin_amdgcn_alignbyte(d1, d0, sh), q1 = __builtin_amdgcn_alignbyte(d2, d1, sh);
                     if (MODE == 0) {
                         uint32_t b[8];
-                        nx_nib4_bf16(q0 & 0x0F0F0F0Fu, b[0], b[1]);
-                        nx_nib4_bf16(q1 & 0x0F0F0F0Fu, b[2], b[3]);
-                        nx_nib4_bf16((q0 >> 4) & 0x0F0F0F0Fu, b[4], b[5]);
-                        nx_nib4_bf16((q1 >> 4) & 0x0F0F0F0Fu, b[6], b[7]);
+                        nx_nib4_16<H16>(q0 & 0x0F0F0F0Fu, b[0], b[1]);
+                        nx_nib4_16<H16>(q1 & 0x0F0F0F0Fu, b[2], b[3]);
+                        nx_nib4_16<H16>((q0 >> 4) & 0x0F0F0F0Fu, b[4], b[5]);
+                        nx_nib4_16<H16>((q1 >> 4) & 0x0F0F0F0Fu, b[6], b[7]);
                         const nx_bf8 b0 = __builtin_bit_cast(nx_bf8, make_uint4(b[0], b[1], b[2], b[3]));
                         const nx_bf8 b1 = __builtin_bit_cast(nx_bf8, make_uint4(b[4], b[5], b[6], b[7]));
 #pragma unroll
                         for (int f = 0; f < (MODE == 0 ? MF : 1); ++f) {
                             if (f * 16 < cnt) {
                                 nx_f8 t = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                                t = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0[f], b0, t);
-                                t = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1[f], b1, t);
+                                t = nx_mm<H16>(a0[f], b0, t);
+                                t = nx_mm<H16>(a1[f], b1, t);
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) acc[f][j][i] = fmaf(t[i], sc, acc[f][j][i]);
                             }
@@ -464,7 +499,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                             const int m = f * 16 + 8 * h + i;
                             if (UP) {
                                 if (f * 16 < cnt)
-                                    s_o[m * kOs + (w * NTN + j) * 16 + n] = nx_f32_to_bf16(nx_clamped_relu2(acc[f][j][i], clamp, inv_clamp));
+                                    s_o[m * kOs + (w * NTN + j) * 16 + n] = nx_16(nx_clamped_relu2(acc[f][j][i], clamp, inv_clamp), H16);
                             } else if (m < cnt) {
                                 out[(int64_t) ent_idx[m0 + m] * N + row] = acc[f][j][i];
                             }
@@ -475,7 +510,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                     for (int m = 0; m < (MODE == 0 ? 1 : MR); ++m) {
                         const float v = dacc[m][j] + __shfl_xor(dacc[m][j], 16);
                         if (m < cnt && h == 0) {
-                            if (UP) inter_out[(int64_t) (m0 + m) * N + row] = nx_f32_to_bf16(nx_clamped_relu2(v, clamp, inv_clamp));
+                            if (UP) inter_out[(int64_t) (m0 + m) * N + row] = nx_16(nx_clamped_relu2(v, clamp, inv_clamp), H16);
                             else out[(int64_t) ent_idx[m0 + m] * N + row] = v;
                         }
                         dacc[m][j] = 0.0f;
@@ -585,18 +620,23 @@ namespace {
 int g_debug_only = 0;
 #if defined(NX_FAST_PATHS)
 // up: NW warps x NTN tiles of 16 rows; down: NWD warps x NTND tiles
-template <int MODE, int NW, int MF, int GT, int NTN, int NWD, int NTND, int RCU>
-void fast_launch(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start,
+template <int MODE, int NW, int MF, int GT, int NTN, int NWD, int NTND, int RCU, bool H16>
+void fast_launch_as(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x,
                  uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s) {
     const dim3 gu((unsigned) (n_ff / (NW * 16 * NTN * RCU)), (unsigned) cap_groups), gd((unsigned) (n_out / (NWD * 16 * NTND)), (unsigned) cap_groups);
     if (g_debug_only != 2)
-        nano_fast_kernel<MODE, true, NW, MF, GT, NTN, RCU><<<gu, NW * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, x,
-                                                                           inter, out, n_in, n_ff, clamp, 1.0f / clamp);
+        nano_fast_kernel<MODE, true, NW, MF, GT, NTN, RCU, H16><<<gu, NW * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, x,
+                                                                           inter, out, n_in, n_ff, clamp, nx_inv_clamp(clamp));
     if (fail("fast up") || g_debug_only == 1) return;
-    nano_fast_kernel<MODE, false, NWD, MF, GT, NTND, 1><<<gd, NWD * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter,
-                                                                           inter, out, n_ff, n_out, clamp, 1.0f / clamp);
+    nano_fast_kernel<MODE, false, NWD, MF, GT, NTND, 1, H16><<<gd, NWD * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter,
+                                                                           inter, out, n_ff, n_out, clamp, nx_inv_clamp(clamp));
     fail("fast down");
+}
+template <int MODE, int NW, int MF, int GT, int NTN, int NWD, int NTND, int RCU, typename... A>
+void fast_launch(A... a) {
+    if (strata::nano::g_act_f16) fast_launch_as<MODE, NW, MF, GT, NTN, NWD, NTND, RCU, true>(a...);
+    else fast_launch_as<MODE, NW, MF, GT, NTN, NWD, NTND, RCU, false>(a...);
 }
 #endif
 int g_force_path = kNanoPathAuto;
@@ -667,10 +707,10 @@ void nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long lo
     }
 #endif
     const dim3 g1((unsigned) ((n_ff + 15) / 16), (unsigned) cap_groups);
-    nano_up_kernel<<<g1, 128, 0, s>>>(grp_up, grp_start, n_groups, ent_tok, x, inter, n_in, n_ff, clamp, 1.0f / clamp);
+    nano_up_kernel<<<g1, 128, 0, s>>>(grp_up, grp_start, n_groups, ent_tok, x, inter, n_in, n_ff, clamp, nx_inv_clamp(clamp), strata::nano::g_act_f16);
     if (fail("up")) return;
     const dim3 g2((unsigned) ((n_out + 3) / 4), (unsigned) cap_groups);
-    nano_down_kernel<<<g2, 128, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+    nano_down_kernel<<<g2, 128, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out, strata::nano::g_act_f16);
     fail("down");
 }
 

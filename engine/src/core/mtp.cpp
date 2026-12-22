@@ -28,6 +28,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/nano/act16.hpp"
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/expert_runner_gpu.hpp"
 #include "strata/nano/layer_api.hpp"
@@ -574,7 +575,8 @@ void MtpDrafter::kv_restore(int64_t) {}   // the drafter's DSA cache is all in V
 bool MtpDrafter::nano_embed(const int32_t* tok_d, int T, std::string& err) {
     NanoMtp* n = nano_;
     strata::kernels::iq_embed_rows(kNanoQ8_0, n->embd, n->embd_row, tok_d, T, kNanoH, n->emb_f, cs_);
-    strata::kernels::f32_to_bf16_bulk(n->emb_f, n->emb, (int64_t) T * kNanoH, cs_);
+    if (strata::nano::g_act_f16) strata::nano::act16_rows(n->emb_f, n->emb, (int64_t) T * kNanoH, cs_);
+    else strata::kernels::f32_to_bf16_bulk(n->emb_f, n->emb, (int64_t) T * kNanoH, cs_);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("mtp (nano): embedding: ") + cudaGetErrorString(e); return false; }
     return true;
@@ -796,7 +798,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 pic.clear();
                 for (; e < T && row_at(e) != nullptr; ++e) {
                     const float* r = row_at(e);
-                    for (int64_t j = 0; j < kNanoH; ++j) pic.push_back(nano_f32_to_bf16(r[j]));
+                    for (int64_t j = 0; j < kNanoH; ++j) pic.push_back(strata::nano::g_act_f16 ? strata::nano::float_to_half(r[j]) : nano_f32_to_bf16(r[j]));
                 }
                 // (synchronised: `pic` is this loop's own memory; a prompt with pictures only)
                 if (cudaMemcpyAsync(n->emb + (size_t) t * kNanoH, pic.data(), pic.size() * 2, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||

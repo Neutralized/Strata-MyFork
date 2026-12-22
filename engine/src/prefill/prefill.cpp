@@ -89,6 +89,7 @@
 #include "strata/core/sm120_series.hpp"
 #if defined(STRATA_NANO)
 #include "strata/kernels/nano_experts.hpp"
+#include "strata/nano/act16.hpp"
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/program_hooks.hpp"
@@ -10575,7 +10576,8 @@ uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bf
     return (uint16_t) (b >> 16);
 }
 /// One Q8_0 row to bf16: d * q in F32, rounded once (the verify window's embedding, verify.cpp NanoWin).
-void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {
+void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {   // (to fp16 with f32_mid.hpp g_act_f16)
+    if (strata::nano::g_act_f16) { strata::nano::act16_q8_0_row(row, n, out); return; }
     for (int b = 0; b < n / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 34;
         uint16_t dh;
@@ -11534,7 +11536,8 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
             for (int64_t t = 0; t < T; ++t) {
                 if (!need[(size_t) t]) continue;
                 float* x = n.x_h + (size_t) t * kNIo;
-                for (int64_t i = 0; i < kNIo; ++i) {
+                if (strata::nano::g_act_f16) strata::nano::act16_widen(n.lat_h + (size_t) t * kNIo, (size_t) kNIo, x);
+                else for (int64_t i = 0; i < kNIo; ++i) {
                     const uint32_t b = (uint32_t) n.lat_h[(size_t) t * kNIo + (size_t) i] << 16;
                     std::memcpy(&x[i], &b, 4);
                 }
@@ -11813,7 +11816,7 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
                 if (const float* pic = embd_rows != nullptr ? embd_rows[pos0 + a + t] : nullptr; pic != nullptr) {
                     // a picture's row (the picture reader's output, bf16 values held as float32) in place of the token's own
                     uint16_t* e = p.emb_h + (size_t) t * kHidden;
-                    for (int64_t j = 0; j < kHidden; ++j) e[j] = nano_float_to_bf16(pic[j]);
+                    for (int64_t j = 0; j < kHidden; ++j) e[j] = strata::nano::g_act_f16 ? strata::nano::float_to_half(pic[j]) : nano_float_to_bf16(pic[j]);
                     continue;
                 }
                 nano_q8_0_row_to_bf16(p.w->embd.host + (size_t) id * p.w->embd.row_bytes, kHidden, p.emb_h + (size_t) t * kHidden);

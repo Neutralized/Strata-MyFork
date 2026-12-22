@@ -9,6 +9,7 @@
 // over the kept rows, and ro_save + commit == update bit for bit), and the MTP block.
 // Pass: bit-exact where the code is the same; MoE outputs (atomicAdd order of the expert sums) within 1 bf16 ulp / 1e-2 relative on
 // the F32 streams' changed part (reported); GDP state bit-exact (<= 1e-5 relative required).
+#include "strata/nano/f32_mid.hpp"
 #include "nano_kernels.cuh"
 #include "ref_api.hpp"
 #include "strata/nano/embed_head.hpp"
@@ -1580,6 +1581,7 @@ void test_e1(Scratch& sc, bool timing) {
 }
 
 int main(int argc, char** argv) {
+    strata::nano::g_f32_mid = 0;   // the references round as UP does
     int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     // the live Qwen4 config's switch for the prompt GEMMs (Gemm::bf16 / nano_q8_linear read it once)
     if (!std::getenv("STRATA_WMMA_GEMM")) _putenv_s("STRATA_WMMA_GEMM", "1");

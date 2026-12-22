@@ -14,6 +14,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "nano_kernels.cuh"
+#include "strata/nano/f32_mid.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -35,6 +36,7 @@ inline bf* B(uint16_t* p) { return reinterpret_cast<bf*>(p); }
 inline const bf* B(const uint16_t* p) { return reinterpret_cast<const bf*>(p); }
 
 constexpr int H = kHidden, R = kStreams;
+static_assert(3 * 2 * H <= kGdpFusedRows && 2 * kGdpO <= kGdpQ && 2 * (kGdpVHeads + kGdpBeta) <= kMtpEhIn, "nano: a prompt's F32 rows");
 constexpr int kIdxTile = 32;   // UP GpuCtx::IDX_TILE
 
 NcLinearWeight lin(const QMat& m) {
@@ -69,14 +71,55 @@ struct Run {
     int T;
     const bf* q_src = nullptr;
     int q_K = 0;
-    void linear(const bf* A, const QMat& W, bf* C) {
+    void linear(const bf* A, const QMat& W, bf* C, float act = 0.0f) {   // C in the activations' format
         const NcLinearWeight lw = lin(W);
         const bool ready = T <= kNanoNarrowT && A == q_src && q_K == lw.K;
-        if (nano_q8_linear(A, lw, C, nullptr, T, lin_bufs(s), st, ready)) {
+        if (nano_q8_linear(A, lw, C, nullptr, T, lin_bufs(s), st, ready, nullptr, act)) {
             if (T <= kNanoNarrowT) { q_src = A; q_K = lw.K; }
             return;
         }
+        if (act > 0.0f || nano_act_f16()) no_path(lw);
         nc_linear(h, A, lw, C, T, B(s.deq), st, nullptr, s.act_q8, s.deq_elems);
+    }
+    [[noreturn]] void no_path(const NcLinearWeight& w) {
+        std::fprintf(stderr, "[nano] FATAL: a product of the F32 / fp16 path was refused (type %d, N %d K %d, %d rows, last error %d)\n", (int) w.qtype, w.N, w.K, T, (int) cudaPeekAtLastError());
+        std::abort();
+    }
+    /// the product in one 16-bit format of the caller's choice (the attention's q, K, V, the indexer's rows): f16, else bf16
+    void linear_as(const bf* A, const QMat& W, bf* C, bool f16) {
+        const NcLinearWeight lw = lin(W);
+        if (!nano_act_f16() && !f16) { linear(A, W, C); return; }
+        if (lw.qtype != NcQuantType::Q8_0 && nano_act_f16()) {
+            nano_linear_h16(A, lw, C, nullptr, T, st);
+            if (f16) nano_bf16_to_f16(C, (int64_t) T * lw.N, st);
+            return;
+        }
+        linear_split6(A, W, nano_act_f16() ? nullptr : C, NanoSplit6{{C}, {lw.N}, f16 ? 1u : 0u});
+    }
+    /// f32_mid: this call keeps its layers' updates in F32 (windows of up to 8 rows on nano_q8x's F32 sums, prompts on the matrix cores')
+    bool mid() const {
+        return f32_mid() && nano_linear_mode() != 0 && (T <= kNanoNarrowT ? s.w_mix != nullptr && nano_q8x_on() : nano_prompt_wmma());
+    }
+    // where a call's F32 rows live.  A prompt has no buffers of its own for them: the three updates lie in the fused GDP product (18528
+    // bf16 a row, 9216 F32 needed), which a call that splits its products never writes and the DSA scores leave before the mixer's last
+    // product; the SSM's output takes the q rows once the convolution has read them; the gates the drafter's input, idle in the trunk.
+    float* u_mix() const { return T <= kNanoNarrowT ? s.w_mix : reinterpret_cast<float*>(s.gdp_fused); }
+    float* u_shared() const { return T <= kNanoNarrowT ? s.w_shared : reinterpret_cast<float*>(s.gdp_fused) + (size_t) T * H; }
+    float* u_routed() const { return T <= kNanoNarrowT ? s.w_routed : reinterpret_cast<float*>(s.gdp_fused) + (size_t) 2 * T * H; }
+    float* gdp_o32() const { return T <= kNanoNarrowT ? s.w_gdp_o : reinterpret_cast<float*>(s.gdp_q); }
+    float* gates() const { return T <= kNanoNarrowT ? s.w_decay : reinterpret_cast<float*>(s.mtp_concat); }
+    float* gates_b() const { return T <= kNanoNarrowT ? s.w_beta : reinterpret_cast<float*>(s.mtp_concat) + (size_t) T * kGdpVHeads; }
+    /// a layer's last projection: into C32 as F32 when given, else into C as bf16
+    void linear_out(const bf* A, const QMat& W, bf* C, float* C32) {
+        if (C32) linear_f32(A, W, C32);
+        else linear(A, W, C);
+    }
+    /// an up projection and its clamped ReLU^2: in one launch rounded once (f32_mid), else the product in bf16, then the activation
+    void linear_act(const bf* A, const QMat& W, bf* C, int n) {
+        const NcLinearWeight lw = lin(W);
+        if (mid() && lw.qtype == NcQuantType::Q8_0) { linear(A, W, C, kClamp); return; }
+        linear(A, W, C);
+        nc_clamped_relu2_inplace(C, (int64_t) T * n, kClamp, st, nullptr, n);
     }
     // FIX E1 (STRATA_NANO_SPLIT_EPI): the product's columns straight into the split buffers; where nano_q8_linear declines, UP's
     // linear into `fused` and nc_split_6_bf16 as before.  The same bits either way.
@@ -87,8 +130,9 @@ struct Run {
             if (T <= kNanoNarrowT) { q_src = A; q_K = lw.K; }
             return;
         }
+        if (sp.wide || nano_act_f16() || fused == nullptr) no_path(lw);
         nc_linear(h, A, lw, fused, T, B(s.deq), st, nullptr, s.act_q8, s.deq_elems);
-        nc_split_6_bf16(fused, sp.o[0], sp.d[0], sp.o[1], sp.d[1], sp.o[2], sp.d[2], sp.o[3], sp.d[3], sp.o[4], sp.d[4], sp.o[5], sp.d[5], T, st);
+        if (fused != sp.o[0]) nc_split_6_bf16(fused, sp.o[0], sp.d[0], sp.o[1], sp.d[1], sp.o[2], sp.d[2], sp.o[3], sp.d[3], sp.o[4], sp.d[4], sp.o[5], sp.d[5], T, st);
         for (int i = 0; i < 6; ++i)
             if ((sp.half >> i) & 1u) nano_bf16_to_f16(sp.o[i], (int64_t) T * sp.d[i], st);   // rounded twice: the fallback only
     }
@@ -98,6 +142,7 @@ struct Run {
             if (T <= kNanoNarrowT) { q_src = A; q_K = lw.K; }
             return;
         }
+        if (nano_act_f16() && lw.qtype != NcQuantType::F32_IN_BF16) { nano_linear_h16(A, lw, nullptr, C, T, st); return; }
         nc_linear_f32(h, A, lw, C, T, B(s.deq), st, nullptr, s.act_q8, s.deq_elems);
     }
 };
@@ -114,7 +159,7 @@ int wy_min_t() {   // UP run_gdp_mixer: STRATA_NC_GDP_WY_MIN_T, else 512 on sm >
 }
 
 // ---- UP run_gdp_mixer (nc_engine.cu:2134-2264), GGUF: neg_exp_a prebaked, householder-outer layout
-void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_in, bf* x_out, StateMode mode) {
+void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_in, bf* x_out, StateMode mode, float* x32) {   // x32: the output as F32 there instead
     Scratch& s = r.s;
     const int T = r.T;
     const int dq = kGdpQ, dk = kGdpK, dv = kGdpV, dg = kGdpO, dd = kGdpVHeads, db = kGdpBeta;
@@ -128,8 +173,12 @@ void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_i
     const bool fused = (bool) w.in_fused;
     nc_stamp(60, r.st);
     static const bool split_epi = [] { const char* e = std::getenv("STRATA_NANO_SPLIT_EPI"); return e == nullptr || e[0] != '0'; }();
-    if (fused && T > 1 && split_epi) {   // FIX E1: no split pass (the bits nc_split_6_bf16 copies)
-        const NanoSplit6 sp{{B(s.gdp_q), B(s.gdp_k), B(s.gdp_v), B(s.gdp_gate), B(s.gdp_decay), B(s.gdp_beta)}, {dq, dk, dv, dg, dd, db}};
+    const bool mid = r.mid() && (!fused || w.in_fused.type == kGgufQ8_0);   // decay, beta and the recurrence's output as F32
+    if (mid) { p_d = reinterpret_cast<const bf*>(r.gates()); p_b = reinterpret_cast<const bf*>(r.gates_b()); }
+    const unsigned h4 = nano_act_f16() ? 15u : 0u;   // q, k, v, gate
+    if (h4 && fused && !mid) r.no_path(lin(w.in_fused));
+    if (fused && ((T > 1 && split_epi) || mid)) {   // FIX E1: no split pass (the bits nc_split_6_bf16 copies)
+        const NanoSplit6 sp{{B(s.gdp_q), B(s.gdp_k), B(s.gdp_v), B(s.gdp_gate), const_cast<bf*>(p_d), const_cast<bf*>(p_b)}, {dq, dk, dv, dg, dd, db}, h4, mid ? 48u : 0u};
         r.linear_split6(x_in, w.in_fused, B(s.gdp_fused), sp);
         nc_stamp(61, r.st);
     } else if (fused) {   // UP fused_in_mode 6
@@ -151,33 +200,34 @@ void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_i
         r.linear(x_in, w.wk, B(s.gdp_k));
         r.linear(x_in, w.wv, B(s.gdp_v));
         r.linear(x_in, w.wgate, B(s.gdp_gate));
-        r.linear(x_in, w.walpha, B(s.gdp_decay));
-        r.linear(x_in, w.wbeta, B(s.gdp_beta));
+        r.linear_out(x_in, w.walpha, B(s.gdp_decay), mid ? r.gates() : nullptr);
+        r.linear_out(x_in, w.wbeta, B(s.gdp_beta), mid ? r.gates_b() : nullptr);
     }
 
     const bool ro = (mode == StateMode::window_ro_save);
     if (ro)   // NANO: the commit's replay inputs
         nano_gdp_replay_pack(p_q, p_k, p_v, p_d, p_b, st.replay, st.replay_row0, T, dq, dk, dv, dd, db,
-                             (size_t) kGdpReplay.bytes_per_row(), r.st);
+                             (size_t) kGdpReplay.bytes_per_row(), r.st, mid ? 1u : 0u);
 
     nc_stamp(62, r.st);
     nc_gdp_conv1d_silu_qkv(p_q, B(s.gdp_q_c), B(st.conv_q), B(w.conv_q), dq, p_k, B(s.gdp_k_c), B(st.conv_k), B(w.conv_k), dk,
                            p_v, B(s.gdp_v_c), B(st.conv_v), B(w.conv_v), dv, T, r.st, nullptr, nullptr, nullptr, ro);
 
     const float lb = -1e30f;   // Nano: ssm.decay_lower_bound absent (UP cfg default)
-    const bool use_wy = !ro && T >= wy_min_t() && s.deq != nullptr;
+    const bool use_wy = !ro && (!mid || T > kNanoNarrowT) && T >= wy_min_t() && s.deq != nullptr;
     nc_stamp(63, r.st);
+    bf* gdp_o = mid ? reinterpret_cast<bf*>(r.gdp_o32()) : B(s.gdp_o);
     if (!use_wy ||
         !nc_gdp_wy_prefill(r.h, s.deq, s.deq_elems * sizeof(uint16_t), B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b,
-                           w.ssm_a, w.dt_bias, st.ssm, B(s.gdp_o), T, kGdpVHeads, lb, r.st, true, true)) {
-        nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b, w.ssm_a, w.dt_bias, st.ssm, B(s.gdp_o), T,
-                          kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, lb, r.st, nullptr, true, true, ro);
+                           w.ssm_a, w.dt_bias, st.ssm, gdp_o, T, kGdpVHeads, lb, r.st, true, true, mid ? 3u : 0u)) {
+        nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b, w.ssm_a, w.dt_bias, st.ssm, gdp_o, T,
+                          kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, lb, r.st, nullptr, true, true, ro, mid ? 3u : 0u);
     }
 
     nc_stamp(64, r.st);
-    nc_gdp_o_norm_gated(B(s.gdp_o), p_g, B(w.ssm_norm), B(s.gdp_onorm), T, kGdpVHeads, kGdpVDim, kRmsEps, r.st, nullptr);
+    nc_gdp_o_norm_gated(gdp_o, p_g, B(w.ssm_norm), B(s.gdp_onorm), T, kGdpVHeads, kGdpVDim, kRmsEps, r.st, nullptr, mid);
     nc_stamp(65, r.st);
-    r.linear(B(s.gdp_onorm), w.wo, x_out);
+    r.linear_out(B(s.gdp_onorm), w.wo, x_out, x32);
     nc_stamp(66, r.st);
 }
 
@@ -186,13 +236,16 @@ void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_i
 void gdp_commit(Run& r, const GdpWeights& w, const GdpStateRef& st, int keep) {
     Scratch& s = r.s;
     const int dq = kGdpQ, dk = kGdpK, dv = kGdpV, dd = kGdpVHeads, db = kGdpBeta;
-    nano_gdp_replay_unpack(st.replay, st.replay_row0, keep, B(s.gdp_q), B(s.gdp_k), B(s.gdp_v), B(s.gdp_decay),
-                           B(s.gdp_beta), dq, dk, dv, dd, db, (size_t) kGdpReplay.bytes_per_row(), r.st);
+    // the replay's gates are F32 whatever the window computed in (bf16 values widened exactly), so with f32_mid they are used as they are
+    const bool wide = s.w_decay != nullptr;
+    bf *dec = wide ? reinterpret_cast<bf*>(s.w_decay) : B(s.gdp_decay), *bet = wide ? reinterpret_cast<bf*>(s.w_beta) : B(s.gdp_beta);
+    nano_gdp_replay_unpack(st.replay, st.replay_row0, keep, B(s.gdp_q), B(s.gdp_k), B(s.gdp_v), dec,
+                           bet, dq, dk, dv, dd, db, (size_t) kGdpReplay.bytes_per_row(), r.st, wide ? 1u : 0u);
     nc_gdp_conv1d_silu_qkv(B(s.gdp_q), B(s.gdp_q_c), B(st.conv_q), B(w.conv_q), dq, B(s.gdp_k), B(s.gdp_k_c), B(st.conv_k),
                            B(w.conv_k), dk, B(s.gdp_v), B(s.gdp_v_c), B(st.conv_v), B(w.conv_v), dv, keep, r.st);
-    nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), B(s.gdp_decay), B(s.gdp_beta), w.ssm_a, w.dt_bias, st.ssm,
+    nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), dec, bet, w.ssm_a, w.dt_bias, st.ssm,
                       B(s.gdp_o), keep, kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, -1e30f, r.st, nullptr, true, true,
-                      false);
+                      false, wide ? 1u : 0u);
 }
 
 // FIX D1: STRATA_NANO_HC_FUSE=0 runs the wide-stream reads and writes as separate passes again (default on; same bits either way)
@@ -263,7 +316,7 @@ bool dsa_pre_on() {   // STRATA_NANO_DSA_PRE=0: a window's K/V append, key Layer
 // (pos + T > 2048), so one graph serves every position; the outputs equal the host-pos0 path's bit for bit with
 // STRATA_NANO_MQA_WIN=0 (else the window's attention sums in another order: tests/nano/nano_parity test_pos_d needs that switch).
 void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in, bf* x_out, int pos_start,
-               const int32_t* pos_d) {
+               const int32_t* pos_d, float* x32 = nullptr) {   // x32: the output as F32 there instead
     Scratch& s = r.s;
     const int T = r.T;
     const int q_dim = kDsaQ, kv_dim = kDsaKvHeads * kDsaHeadDim, idx_k_dim = kIdxDim, idx_w_dim = kIdxHeads;
@@ -275,20 +328,21 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
 
     const bool fused = (bool) d.in_fused;   // UP fused_in_mode 5, else 0
     const bool f16 = nano_kv_f16();   // --kv fp16: q, K, V, the indexer's keys and queries; only nano_dsa.cu's kernels read them
-    const bool wmma = pos_d == nullptr && (T > strata::kernels::kVerifyNarrowT || f16) && nano_dsa_wmma_on();   // prompt rows (nano_dsa.cu)
-    if (f16 && !wmma && pos_d == nullptr) kv_f16_unread("a prompt call without matrix cores");
+    const bool wmma = pos_d == nullptr && (T > strata::kernels::kVerifyNarrowT || f16 || nano_act_f16()) && nano_dsa_wmma_on();   // prompt rows (nano_dsa.cu)
+    const bool a16 = nano_act_f16();
+    if ((f16 || a16) && !wmma && pos_d == nullptr) kv_f16_unread("a prompt call without matrix cores");
     static const bool split_in = [] { const char* e = std::getenv("STRATA_NANO_SPLIT_EPI"); return e == nullptr || e[0] != '0'; }();
     if (fused || (bool) d.in_four) {
         const QMat& in = fused ? d.in_fused : d.in_four;
         const int w_dim = fused ? idx_w_dim : 0;   // in_four: the weights' projection runs below
-        if (T == 1 && !f16) {
+        if (T == 1 && !f16 && !a16) {
             r.linear(x_in, in, B(s.dsa_fused));
             p_q = B(s.dsa_fused);
             p_k = p_q + q_dim;
             p_v = p_k + kv_dim;
             p_ik = p_v + kv_dim;
             if (fused) p_iw = p_ik + idx_k_dim;
-        } else if (split_in || !fused || f16) {   // the product's columns straight into the five buffers
+        } else if (split_in || !fused || f16 || a16) {   // the product's columns straight into the five buffers
             const NanoSplit6 sp{{B(s.dsa_q), B(s.dsa_k), B(s.dsa_v), B(s.idx_k), B(s.idx_w), nullptr}, {q_dim, kv_dim, kv_dim, idx_k_dim, w_dim, 0}, f16 ? 15u : 0u};
             r.linear_split6(x_in, in, B(s.dsa_fused), sp);
         } else {
@@ -297,16 +351,10 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
                             B(s.idx_w), idx_w_dim, T, r.st);
         }
     } else {
-        r.linear(x_in, d.wq, B(s.dsa_q));
-        r.linear(x_in, d.wk, B(s.dsa_k));
-        r.linear(x_in, d.wv, B(s.dsa_v));
-        r.linear(x_in, d.idx_wk, B(s.idx_k));
-        if (f16) {
-            nano_bf16_to_f16(B(s.dsa_q), (int64_t) T * q_dim, r.st);
-            nano_bf16_to_f16(B(s.dsa_k), (int64_t) T * kv_dim, r.st);
-            nano_bf16_to_f16(B(s.dsa_v), (int64_t) T * kv_dim, r.st);
-            nano_bf16_to_f16(B(s.idx_k), (int64_t) T * idx_k_dim, r.st);
-        }
+        r.linear_as(x_in, d.wq, B(s.dsa_q), f16);
+        r.linear_as(x_in, d.wk, B(s.dsa_k), f16);
+        r.linear_as(x_in, d.wv, B(s.dsa_v), f16);
+        r.linear_as(x_in, d.idx_wk, B(s.idx_k), f16);
     }
     if (pos_d == nullptr) {
         kv_range(r, "q", p_q, (int64_t) T * q_dim, f16);
@@ -337,14 +385,13 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         if (pos_d == nullptr) kv_range(r, "idx_k normed", B(s.idx_kn), (int64_t) T * idx_k_dim, f16);
     }
     auto idx_query = [&] {   // the indexer's queries from idx_qin, in the format of its keys
-        if (!f16) { r.linear(B(s.idx_qin), d.idx_wq_b, B(s.idx_q)); return; }
-        r.linear_split6(B(s.idx_qin), d.idx_wq_b, B(s.dsa_fused), NanoSplit6{{B(s.idx_q)}, {kIdxHeads * kIdxDim}, 1u});
+        r.linear_as(B(s.idx_qin), d.idx_wq_b, B(s.idx_q), f16);
     };
 
     const int32_t* sparse_ptr = nullptr;
     if (pos_d) {   // NANO
-        if (!fused) r.linear(x_in, d.idx_proj, B(s.idx_w));
-        if (!pre) nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr);
+        if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), false);
+        if (!pre) nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr, a16);
         idx_query();
         const bool sel = nano_dsa_window(B(s.idx_q), p_iw, B(c.idx_k), s.idx_scores, s.idx_topk, pos_d, T, (int) c.capacity, kIdxTopK, r.st);
         if (!sel && f16) kv_f16_unread("this window's selection");
@@ -353,8 +400,8 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
                                       kIdxDim, kIdxTopK, r.st);
         sparse_ptr = s.idx_topk;
     } else if (pos_start + T > kIdxTopK) {
-        if (!fused) r.linear(x_in, d.idx_proj, B(s.idx_w));
-        nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr);
+        if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), false);
+        nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr, a16);
         idx_query();
         const int idx_q_stride = kIdxHeads * kIdxDim;
         // prompt rows on matrix cores: as many rows a launch as the score buffer holds.  A DSA block leaves the scratch's GDP part
@@ -416,12 +463,12 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
             nano_mqa_wmma(p_q + (size_t) t0 * q_dim, B(c.k), B(c.v), ids, kIdxTopK, B(s.dsa_o) + (size_t) t0 * q_dim, pos_start + t0, g,
                           r.st, c.stream.page_table);
         }
-        r.linear(B(s.dsa_o), d.wo, x_out);
+        r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
         return;
     }
     if (wmma) {
         nano_mqa_wmma(p_q, B(kc), B(vc), sparse_ptr, kIdxTopK, B(s.dsa_o), pos_start, T, r.st);
-        r.linear(B(s.dsa_o), d.wo, x_out);
+        r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
         return;
     }
     const int mqa_max_kv = sparse_ptr ? kIdxTopK : (pos_start + T);
@@ -444,13 +491,13 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         page_table = c.stream.page_table;
     }
     if (nano_mqa_window(p_q, kc, vc, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_d, T, r.st, page_table)) {
-        r.linear(B(s.dsa_o), d.wo, x_out);
+        r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
         return;
     }
-    if (f16) kv_f16_unread("this window's attention");
+    if (f16 || a16) kv_f16_unread("this window's attention");
     nc_mqa_attention(p_q, kc, vc, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_start, T,
                      kDsaHeads, kDsaHeadDim, r.st, nullptr, NcKvType::BF16, false, pos_d, page_table);
-    r.linear(B(s.dsa_o), d.wo, x_out);
+    r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
 }
 
 // ---- UP queue_moe_router (nc_engine.cu:2281-2332): router + bias top-10 + latent_down (the host copies are the runner's)
@@ -462,18 +509,17 @@ void moe_router(Run& r, const MoeWeights& m, const bf* shortcut_in) {
 }
 
 // ---- UP queue_moe_shared (nc_engine.cu:2334-2342)
-void moe_shared(Run& r, const MoeWeights& m, const bf* ffn_in, bf* shared_out) {
+void moe_shared(Run& r, const MoeWeights& m, const bf* ffn_in, bf* shared_out, float* x32 = nullptr) {
     Scratch& s = r.s;
-    r.linear(ffn_in, m.shared_up, B(s.shared_inter));
-    nc_clamped_relu2_inplace(B(s.shared_inter), (int64_t) r.T * kSharedFF, kClamp, r.st, nullptr, kSharedFF);
-    r.linear(B(s.shared_inter), m.shared_down, shared_out);
+    r.linear_act(ffn_in, m.shared_up, B(s.shared_inter), kSharedFF);
+    r.linear_out(B(s.shared_inter), m.shared_down, shared_out, x32);
 }
 
 // ---- UP finish_moe_routed tail (nc_engine.cu:2974-2976): latent RMSNorm -> latent_up
-void moe_routed_up(Run& r, const MoeWeights& m, bf* routed_out) {
+void moe_routed_up(Run& r, const MoeWeights& m, bf* routed_out, float* x32 = nullptr) {
     Scratch& s = r.s;
     nc_rmsnorm_f32_to_bf16(s.latent_accum, B(m.routed_norm), B(s.latent_normed), r.T, kLatent, kRmsEps, r.st, nullptr);
-    r.linear(B(s.latent_normed), m.latent_up, routed_out);
+    r.linear_out(B(s.latent_normed), m.latent_up, routed_out, x32);
 }
 
 ExpertCall expert_call(Run& r, int layer, int moe_ord) {
@@ -549,31 +595,36 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindExpBegin, r.st); if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
     }
 
+    // f32_mid: the updates of the streams stay F32 in a window
+    const bool mid = r.mid();
+    const bf *u_mix = mid ? reinterpret_cast<const bf*>(r.u_mix()) : B(s.mixer_out), *u_ffn = mid ? reinterpret_cast<const bf*>(r.u_shared()) : B(s.ffn_out),
+             *u_sh = mid ? reinterpret_cast<const bf*>(r.u_shared()) : B(s.shared_out), *u_ro = mid ? reinterpret_cast<const bf*>(r.u_routed()) : B(s.routed_out);
+    float *o_mix = mid ? r.u_mix() : nullptr, *o_sh = mid ? r.u_shared() : nullptr, *o_ro = mid ? r.u_routed() : nullptr;
+
     // 2. mixer
     if (!(fuse && row.ffn == Ffn::MoE)) {
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_read_rmsnorm(streams, w.attn.read, B(w.attn_norm), B(s.normed), T, H, R, eps, r.st, pb, nullptr);
     }
-    if (ctx.mark) ctx.mark(ctx.mark_user, row.mixer == Mixer::GDP ? kKindGdp : kKindDsa, r.st); if (row.mixer == Mixer::GDP) gdp_mixer(r, w.gdp, ctx.gdp, B(s.normed), B(s.mixer_out), mode);
-    else dsa_mixer(r, w.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, ctx.pos_d);
+    if (ctx.mark) ctx.mark(ctx.mark_user, row.mixer == Mixer::GDP ? kKindGdp : kKindDsa, r.st); if (row.mixer == Mixer::GDP) gdp_mixer(r, w.gdp, ctx.gdp, B(s.normed), B(s.mixer_out), mode, o_mix);
+    else dsa_mixer(r, w.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, ctx.pos_d, o_mix);
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st);
     const bool fuse_ffn = fuse && row.ffn != Ffn::None;   // the write, then the FFN read of the streams it wrote
-    if (fuse_ffn) nc_wide_write_read(streams, B(s.mixer_out), nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, w.ffn.read, B(w.ffn_norm),
-                                     B(s.ffn_in), T, H, eps, r.st, pb);
-    else nc_wide_write(streams, B(s.mixer_out), nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, T, H, R, r.st, pb);
+    if (fuse_ffn) nc_wide_write_read(streams, u_mix, nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, w.ffn.read, B(w.ffn_norm),
+                                     B(s.ffn_in), T, H, eps, r.st, pb, mid);
+    else nc_wide_write(streams, u_mix, nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, T, H, R, r.st, pb, mid);
 
     // 3. FFN
     if (row.ffn == Ffn::Dense) {
         if (!fuse_ffn) nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindDense, r.st); r.linear(B(s.ffn_in), w.dense.up, B(s.dense_inter));
-        nc_clamped_relu2_inplace(B(s.dense_inter), (int64_t) T * kDenseFF, kClamp, r.st, nullptr, kDenseFF);
-        r.linear(B(s.dense_inter), w.dense.down, B(s.ffn_out));
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_write(streams, B(s.ffn_out), nullptr, w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, pb);
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindDense, r.st); r.linear_act(B(s.ffn_in), w.dense.up, B(s.dense_inter), kDenseFF);
+        r.linear_out(B(s.dense_inter), w.dense.down, B(s.ffn_out), o_sh);
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_write(streams, u_ffn, nullptr, w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, pb, mid);
     } else if (row.ffn == Ffn::MoE) {
         if (!fuse_ffn) nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindShared, r.st); moe_shared(r, w.moe, B(s.ffn_in), B(s.shared_out));
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindShared, r.st); moe_shared(r, w.moe, B(s.ffn_in), B(s.shared_out), o_sh);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindExpFinish, r.st); if (ctx.experts.finish && !ctx.experts.finish(ctx.experts.user, call, err)) return false;
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindRoutedUp, r.st); moe_routed_up(r, w.moe, B(s.routed_out));
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_write(streams, B(s.routed_out), B(s.shared_out), w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, pb);
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindRoutedUp, r.st); moe_routed_up(r, w.moe, B(s.routed_out), o_ro);
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_write(streams, u_ro, u_sh, w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, pb, mid);
     }
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindOut, r.st); return true;
 }
@@ -604,21 +655,27 @@ bool block_mix(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, const M
         err = "nano::block_mix: saving the routing failed";
         return false;
     }
-    // 2. mixer
+    // 2. mixer (f32_mid: the updates of the streams in F32, as block())
+    const bool mid = r.mid();
+    float* o_mix = mid ? r.u_mix() : nullptr;
+    const bf* u_mix = mid ? reinterpret_cast<const bf*>(o_mix) : B(s.mixer_out);
     if (!fuse) {
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_read_rmsnorm(streams, w.attn.read, B(w.attn_norm), B(s.normed), T, H, R, kRmsEps, r.st, true, nullptr);
     }
-    if (ctx.mark) ctx.mark(ctx.mark_user, row.mixer == Mixer::GDP ? kKindGdp : kKindDsa, r.st); if (row.mixer == Mixer::GDP) gdp_mixer(r, w.gdp, ctx.gdp, B(s.normed), B(s.mixer_out), StateMode::update);
-    else dsa_mixer(r, w.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, nullptr);
+    if (ctx.mark) ctx.mark(ctx.mark_user, row.mixer == Mixer::GDP ? kKindGdp : kKindDsa, r.st); if (row.mixer == Mixer::GDP) gdp_mixer(r, w.gdp, ctx.gdp, B(s.normed), B(s.mixer_out), StateMode::update, o_mix);
+    else dsa_mixer(r, w.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, nullptr, o_mix);
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st);
     // 3. the shared expert (its read in one pass with the mixer's write under FIX D1)
-    if (fuse) nc_wide_write_read(streams, B(s.mixer_out), nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, w.ffn.read, B(w.ffn_norm),
-                                 B(s.ffn_in), T, H, kRmsEps, r.st, true);
+    if (fuse) nc_wide_write_read(streams, u_mix, nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, w.ffn.read, B(w.ffn_norm),
+                                 B(s.ffn_in), T, H, kRmsEps, r.st, true, mid);
     else {
-        nc_wide_write(streams, B(s.mixer_out), nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, T, H, R, r.st, true);
+        nc_wide_write(streams, u_mix, nullptr, w.attn.write, w.attn.mix_diag, kWideMaxForget, T, H, R, r.st, true, mid);
         nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, kRmsEps, r.st, true, nullptr);
     }
-    if (ctx.mark) ctx.mark(ctx.mark_user, kKindShared, r.st); moe_shared(r, w.moe, B(s.ffn_in), B(save.shared_out));
+    if (ctx.mark) ctx.mark(ctx.mark_user, kKindShared, r.st); moe_shared(r, w.moe, B(s.ffn_in), B(save.shared_out), mid ? r.u_shared() : nullptr);
+    // F32: the shared expert's update goes into the streams now, with the block's mix (nothing reads them before block_experts), so it is
+    // never stored in 16 bits; block_experts adds the routed one
+    if (mid) nc_wide_write(streams, reinterpret_cast<const bf*>(r.u_shared()), nullptr, w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, true, true);
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindOut, r.st); return true;
 }
 
@@ -634,8 +691,10 @@ bool block_experts(BlockCtx& ctx, const NanoLayer& row, int T, const MoeSave& sa
     if (ctx.experts.begin == nullptr || ctx.experts.finish == nullptr) { err = "nano::block_experts: no expert runner"; return false; }
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindExpBegin, r.st); if (!ctx.experts.begin(ctx.experts.user, call, err)) return false;
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindExpFinish, r.st); if (!ctx.experts.finish(ctx.experts.user, call, err)) return false;
-    if (ctx.mark) ctx.mark(ctx.mark_user, kKindRoutedUp, r.st); moe_routed_up(r, w.moe, B(s.routed_out));
-    if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); nc_wide_write(ctx.streams.d, B(s.routed_out), B(save.shared_out), w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, true);
+    if (ctx.mark) ctx.mark(ctx.mark_user, kKindRoutedUp, r.st); const bool mid = r.mid();   // block_mix's: the same rows, the same card
+    moe_routed_up(r, w.moe, B(s.routed_out), mid ? r.u_routed() : nullptr);
+    if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); if (mid) nc_wide_write(ctx.streams.d, reinterpret_cast<const bf*>(r.u_routed()), nullptr, w.ffn.write, nullptr, kWideMaxForget, T, H, R, r.st, true, true);
+    else nc_wide_write(ctx.streams.d, B(s.routed_out), B(save.shared_out), w.ffn.write, w.ffn.mix_diag, kWideMaxForget, T, H, R, r.st, true);
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindOut, r.st); return true;
 }
 
@@ -714,6 +773,7 @@ bool head_logits(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t
         if (!done && m > 0) { err = "nano::head_logits: the q8_1 path refused a later chunk"; return false; }
     }
     if (done) return true;
+    if (nano_act_f16()) { err = "nano::head_logits: no fp16 path for this head"; return false; }
     const size_t cb = nc_act_img_col_bytes(H);
     for (int m = 0; m < T; m += 6) {
         const int mc = std::min(6, T - m);
@@ -883,6 +943,12 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     s.router_logits = c.take<float>(T * kExperts);
     s.topk_ids = c.take<int32_t>(T * kTopK); s.topk_wts = c.take<float>(T * kTopK);
     s.latent_in = bf_(T * kLatent); s.latent_accum = c.take<float>(T * kLatent); s.latent_normed = bf_(T * kLatent);
+    s.w_mix = s.w_shared = s.w_routed = s.w_gdp_o = s.w_decay = s.w_beta = nullptr;
+    if (f32_mid()) {
+        const size_t Tn = std::min<size_t>(T, (size_t) kNanoNarrowT), Tw = std::min<size_t>(T, (size_t) strata::kernels::kWindowMaxT);
+        s.w_mix = c.take<float>(Tn * H); s.w_shared = c.take<float>(Tn * H); s.w_routed = c.take<float>(Tn * H); s.w_gdp_o = c.take<float>(Tn * kGdpO);
+        s.w_decay = c.take<float>(Tw * kGdpVHeads); s.w_beta = c.take<float>(Tw * kGdpBeta);
+    }
     s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_x = bf_(T * H); s.mtp_res = bf_(T * H);
     s.bytes = c.off;
 }

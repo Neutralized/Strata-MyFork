@@ -42,6 +42,9 @@ struct Scratch {
     uint32_t* idx_topk_scratch;           ///< [2052 + 2 * max_ctx + 64]
     int32_t* idx_topk;                    ///< [T][2048]
     float *attn_split_o, *attn_split_ml;
+    /// f32_mid.hpp, null when it is off.  Windows of up to 8 rows: the updates of the streams [T][3072] (mixer; shared or dense; routed) and
+    /// the SSM's output [T][1536]; up to kWindowMaxT rows (the commit's replay): the SSM's decay [T][24] and beta [T][72]
+    float *w_mix, *w_shared, *w_routed, *w_gdp_o, *w_decay, *w_beta;
     // FFN
     uint16_t *dense_inter, *shared_inter; ///< [T][12288], [T][4096]
     float* router_logits;                 ///< [T][512]

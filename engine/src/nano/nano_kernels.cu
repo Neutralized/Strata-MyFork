@@ -8,6 +8,7 @@
 // -fgpu-flush-denormals-to-zero (hip/CMakeLists.txt).  The pragma below reproduces the first two for this file; the engine
 // should compile src/nano/*.cu with -fgpu-flush-denormals-to-zero too (only denormal inputs differ without it).
 #include "nano_kernels.cuh"
+#include "strata/nano/f32_mid.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -117,6 +118,34 @@ __device__ __forceinline__ uint32_t nc_f32x2_to_bf162_bits(float a, float b) {
     memcpy(&ra, &ba, 2);
     memcpy(&rb, &bb, 2);
     return static_cast<uint32_t>(ra) | (static_cast<uint32_t>(rb) << 16);
+}
+
+// NANO: the 16-bit formats of the rows between the kernels: bf16, or fp16 (nano_kv_f16 for the attention's K/V side, nano_act_f16 for the
+// activations): nearest even, the largest finite value instead of an infinity, a NaN stays one
+__device__ __forceinline__ __half nano_f32_to_half(float x) { return __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x); }
+__device__ __forceinline__ float nano_ld16(const __nv_bfloat16* p, bool f16) {
+    return f16 ? __half2float(*reinterpret_cast<const __half*>(p)) : nc_bf16_to_f32_dev(*p);
+}
+__device__ __forceinline__ void nano_st16(__nv_bfloat16* p, float v, bool f16) {
+    if (f16) *reinterpret_cast<__half*>(p) = nano_f32_to_half(v);
+    else *p = nc_f32_to_bf16_dev(v);
+}
+__device__ __forceinline__ float nano_bits_half(uint32_t b) {
+    const uint16_t r = (uint16_t) b;
+    __half h;
+    memcpy(&h, &r, 2);
+    return __half2float(h);
+}
+__device__ __forceinline__ float2 nano_ld162(uint32_t pair, bool f16) {
+    return f16 ? make_float2(nano_bits_half(pair & 0xFFFFu), nano_bits_half(pair >> 16)) : nc_bf162_to_f32x2_dev(pair);
+}
+__device__ __forceinline__ uint32_t nano_st162(float a, float b, bool f16) {
+    if (!f16) return nc_f32x2_to_bf162_bits(a, b);
+    const __half ha = nano_f32_to_half(a), hb = nano_f32_to_half(b);
+    uint16_t ra, rb;
+    memcpy(&ra, &ha, 2);
+    memcpy(&rb, &hb, 2);
+    return (uint32_t) ra | ((uint32_t) rb << 16);
 }
 
 // ---- Device math helpers ----
@@ -233,30 +262,42 @@ __device__ __forceinline__ void d_store_q8_block_32x1(
 // ---- UP nc_kernels.cu:208-473
 __global__ void k_embed_to_wide_streams(const __nv_bfloat16* __restrict__ emb_rows,
                                         float* __restrict__ streams,
-                                        int T, int H, int R) {
+                                        int T, int H, int R, bool h16) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t total = (int64_t)T * R * H;
     if (idx >= total) return;
     int h = (int)(idx % H);
     int t = (int)(idx / ((int64_t)R * H));
-    streams[idx] = nc_bf16_to_f32_dev(emb_rows[(int64_t)t * H + h]);
+    streams[idx] = nano_ld16(emb_rows + (int64_t)t * H + h, h16);
 }
 
 void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
                               int T, int H, int R, cudaStream_t stream) {
     int64_t total = (int64_t)T * R * H;
-    k_embed_to_wide_streams<<<(int)((total + 255) / 256), 256, 0, stream>>>(emb_rows, streams, T, H, R);
+    k_embed_to_wide_streams<<<(int)((total + 255) / 256), 256, 0, stream>>>(emb_rows, streams, T, H, R, nano_act_f16());
 }
 
 // Fast single-pass float4 WideResidual read+RMSNorm for H%4==0 && H<=6144 && R==3 (Nano H=3072, Flash H=5632)
 // Reads the 3 FP32 streams ONCE (2x less memory traffic!), caches up to 6 float4s in registers (0 spills!).
+__device__ __forceinline__ float hc_round(unsigned mid, float x) { return (mid & 1u) ? x : d_bf16_round(x); }
+inline unsigned hc_flags() { return (strata::nano::f32_mid() ? 1u : 0u) | (nano_act_f16() ? 2u : 0u); }   // the kernels' `mid`: 1 the mix is not rounded, 2 the rows go out as fp16
+// a layer's update of the streams: bf16, or F32 (u32)
+__device__ __forceinline__ void hc_update4(const __nv_bfloat16* u, int64_t i, bool u32, float2& a, float2& b) {
+    if (u32) {
+        const float4 x = reinterpret_cast<const float4*>(u)[i];
+        a = make_float2(x.x, x.y); b = make_float2(x.z, x.w);
+    } else {
+        const uint2 x = reinterpret_cast<const uint2*>(u)[i];
+        a = nc_bf162_to_f32x2_dev(x.x); b = nc_bf162_to_f32x2_dev(x.y);
+    }
+}
 __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                                        const float* __restrict__ read_param,
                                        const __nv_bfloat16* __restrict__ norm_w,
                                        __nv_bfloat16* __restrict__ out,
                                        int H, float eps, bool prebaked,
                                        uint8_t* __restrict__ out_act_q8,
-                                       size_t col_bytes, size_t dsz) {
+                                       size_t col_bytes, size_t dsz, unsigned mid) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
@@ -291,10 +332,10 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
             float4 b = st1[i];
             float4 c = st2[i];
             float4 m;
-            m.x = d_bf16_round(fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
-            m.y = d_bf16_round(fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
-            m.z = d_bf16_round(fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
-            m.w = d_bf16_round(fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
+            m.x = hc_round(mid, fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
+            m.y = hc_round(mid, fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
+            m.z = hc_round(mid, fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
+            m.w = hc_round(mid, fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
             xr[k] = m;
             sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
         }
@@ -321,12 +362,12 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
             float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
             float4 m = xr[k];
             uint2 ob;
-            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
-            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            ob.x = nano_st162(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y, (mid & 2u) != 0);
+            ob.y = nano_st162(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y, (mid & 2u) != 0);
             out4[i] = ob;
             if (out_act_q8 != nullptr) {
-                float2 y01 = nc_bf162_to_f32x2_dev(ob.x);
-                float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
+                float2 y01 = nano_ld162(ob.x, (mid & 2u) != 0);
+                float2 y23 = nano_ld162(ob.y, (mid & 2u) != 0);
                 d_store_q8_block_8x4(y01.x, y01.y, y23.x, y23.y, i >> 3, i & 7,
                                      out_act_q8 + (size_t)t * col_bytes, H, dsz);
             }
@@ -338,7 +379,7 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
                                     const float* __restrict__ read_param,
                                     const __nv_bfloat16* __restrict__ norm_w,
                                     __nv_bfloat16* __restrict__ out,
-                                    int H, int R, float eps, bool prebaked) {
+                                    int H, int R, float eps, bool prebaked, unsigned mid) {
     int t = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float s_factors[8];
@@ -354,7 +395,7 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
         for (int r = 0; r < 3; ++r) {
             if (r < R) mix = fmaf(st[(int64_t)r * H + h], s_factors[r], mix);
         }
-        float x = d_bf16_round(mix);
+        float x = hc_round(mid, mix);
         sumsq = fmaf(x, x, sumsq);
     }
     sumsq = warp_reduce_sum(sumsq);
@@ -375,8 +416,8 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
         for (int r = 0; r < 3; ++r) {
             if (r < R) mix = fmaf(st[(int64_t)r * H + h], s_factors[r], mix);
         }
-        float x = d_bf16_round(mix);
-        out_row[h] = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(norm_w[h]));
+        float x = hc_round(mid, mix);
+        nano_st16(out_row + h, x * inv_rms * nc_bf16_to_f32_dev(norm_w[h]), (mid & 2u) != 0);
     }
 }
 
@@ -390,9 +431,9 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
             streams, d_read_param, norm_w, out, H, eps, prebaked,
             fuse_q8 ? out_act_q8 : nullptr,
             fuse_q8 ? nc_act_img_col_bytes(H) : 0,
-            fuse_q8 ? nc_act_img_dsz(H) : 0);
+            fuse_q8 ? nc_act_img_dsz(H) : 0, hc_flags());
     } else {
-        k_wide_read_rmsnorm<<<T, 256, 0, stream>>>(streams, d_read_param, norm_w, out, H, R, eps, prebaked);
+        k_wide_read_rmsnorm<<<T, 256, 0, stream>>>(streams, d_read_param, norm_w, out, H, R, eps, prebaked, hc_flags());
         if (out_act_q8 != nullptr && T <= 6) nc_quant_bf16_to_act_img(out, out_act_q8, T, H, stream);
     }
 }
@@ -402,7 +443,7 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
                                 const __nv_bfloat16* __restrict__ extra_update,
                                 const float* __restrict__ write_param,
                                 const float* __restrict__ ret_param,
-                                float max_forget, int T, int H, bool prebaked) {
+                                float max_forget, int T, int H, bool prebaked, bool u32) {
     const int H4 = H >> 2;
     const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t total = (int64_t)T * H4;
@@ -412,21 +453,19 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
     const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
     const float w1 = prebaked ? write_param[1] : (2.0f * d_sigmoid(write_param[1]));
     const float w2 = prebaked ? write_param[2] : (2.0f * d_sigmoid(write_param[2]));
-    const float r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[0]));
-    const float r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[1]));
-    const float r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
+    const float r0 = ret_param == nullptr ? 1.0f : prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[0]));
+    const float r1 = ret_param == nullptr ? 1.0f : prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[1]));
+    const float r2 = ret_param == nullptr ? 1.0f : prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
 
     ncpdl::wait();  // PDL: update / streams come from earlier kernels
     const int t = (int)(idx / H4);
     const int i = (int)(idx % H4);
 
-    uint2 u = reinterpret_cast<const uint2*>(update)[idx];
-    float2 u01 = nc_bf162_to_f32x2_dev(u.x);
-    float2 u23 = nc_bf162_to_f32x2_dev(u.y);
+    float2 u01, u23;
+    hc_update4(update, idx, u32, u01, u23);
     if (extra_update != nullptr) {
-        uint2 e = reinterpret_cast<const uint2*>(extra_update)[idx];
-        float2 e01 = nc_bf162_to_f32x2_dev(e.x);
-        float2 e23 = nc_bf162_to_f32x2_dev(e.y);
+        float2 e01, e23;
+        hc_update4(extra_update, idx, u32, e01, e23);
         u01.x += e01.x; u01.y += e01.y;
         u23.x += e23.x; u23.y += e23.y;
     }
@@ -454,7 +493,7 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
 // - read2: the MoE side's read (router input) and the mixer's read of the same pre-mixer streams
 // - write_read: a block's write (update [+ extra]) and the next read of the streams it wrote
 __device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq, const uint2 (&wreg)[6], __nv_bfloat16* out,
-                                              int t, int H, int H4, float eps, float* s_warp, int tid) {
+                                              int t, int H, int H4, float eps, float* s_warp, int tid, unsigned mid) {
     sumsq = warp_reduce_sum(sumsq);
     const int lane = tid & 31;
     const int wid  = tid >> 5;
@@ -475,19 +514,20 @@ __device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq
             float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
             float4 m = xr[k];
             uint2 ob;
-            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
-            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            ob.x = nano_st162(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y, (mid & 2u) != 0);
+            ob.y = nano_st162(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y, (mid & 2u) != 0);
             out4[i] = ob;
         }
     }
 }
 
-__device__ __forceinline__ float4 hc_mix(float4 a, float4 b, float4 c, float f0, float f1, float f2, float& sumsq) {
+// NANO f32_mid: `mid` - the mix goes on as F32, not rounded to bf16 first
+__device__ __forceinline__ float4 hc_mix(float4 a, float4 b, float4 c, float f0, float f1, float f2, float& sumsq, unsigned mid) {
     float4 m;
-    m.x = d_bf16_round(fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
-    m.y = d_bf16_round(fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
-    m.z = d_bf16_round(fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
-    m.w = d_bf16_round(fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
+    m.x = hc_round(mid, fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
+    m.y = hc_round(mid, fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
+    m.z = hc_round(mid, fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
+    m.w = hc_round(mid, fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
     sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
     return m;
 }
@@ -496,7 +536,7 @@ __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __re
                                         const float* __restrict__ read_a, const __nv_bfloat16* __restrict__ norm_a,
                                         __nv_bfloat16* __restrict__ out_a,
                                         const float* __restrict__ read_b, const __nv_bfloat16* __restrict__ norm_b,
-                                        __nv_bfloat16* __restrict__ out_b, int H, float eps, bool prebaked) {
+                                        __nv_bfloat16* __restrict__ out_b, int H, float eps, bool prebaked, unsigned mid) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int H4 = H >> 2;
@@ -526,12 +566,12 @@ __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __re
         int i = tid + k * 256;
         if (i < H4) {
             const float4 a = st0[i], b = st1[i], c = st2[i];
-            xa[k] = hc_mix(a, b, c, a0, a1, a2, sa);
-            xb[k] = hc_mix(a, b, c, b0, b1, b2, sb);
+            xa[k] = hc_mix(a, b, c, a0, a1, a2, sa, mid);
+            xb[k] = hc_mix(a, b, c, b0, b1, b2, sb, mid);
         }
     }
-    hc_norm_store(xa, sa, wa, out_a, t, H, H4, eps, s_warp[0], tid);
-    hc_norm_store(xb, sb, wb, out_b, t, H, H4, eps, s_warp[1], tid);
+    hc_norm_store(xa, sa, wa, out_a, t, H, H4, eps, s_warp[0], tid, mid);
+    hc_norm_store(xb, sb, wb, out_b, t, H, H4, eps, s_warp[1], tid, mid);
 }
 
 __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ streams,
@@ -540,7 +580,7 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
                                      const float* __restrict__ write_param,
                                      const float* __restrict__ ret_param, float max_forget,
                                      const float* __restrict__ read_param, const __nv_bfloat16* __restrict__ norm_w,
-                                     __nv_bfloat16* __restrict__ out, int H, float eps, bool prebaked) {
+                                     __nv_bfloat16* __restrict__ out, int H, float eps, bool prebaked, bool u32, unsigned mid) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int H4 = H >> 2;
@@ -571,13 +611,11 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
         int i = tid + k * 256;
         if (i < H4) {
             const int64_t idx = (int64_t)t * H4 + i;
-            uint2 u = reinterpret_cast<const uint2*>(update)[idx];
-            float2 u01 = nc_bf162_to_f32x2_dev(u.x);
-            float2 u23 = nc_bf162_to_f32x2_dev(u.y);
+            float2 u01, u23;
+            hc_update4(update, idx, u32, u01, u23);
             if (extra_update != nullptr) {
-                uint2 e = reinterpret_cast<const uint2*>(extra_update)[idx];
-                float2 e01 = nc_bf162_to_f32x2_dev(e.x);
-                float2 e23 = nc_bf162_to_f32x2_dev(e.y);
+                float2 e01, e23;
+                hc_update4(extra_update, idx, u32, e01, e23);
                 u01.x += e01.x; u01.y += e01.y;
                 u23.x += e23.x; u23.y += e23.y;
             }
@@ -593,10 +631,10 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
             const float4 a = upd(st0, r0, w0);
             const float4 b = upd(st1, r1, w1);
             const float4 c = upd(st2, r2, w2);
-            xr[k] = hc_mix(a, b, c, f0, f1, f2, sumsq);
+            xr[k] = hc_mix(a, b, c, f0, f1, f2, sumsq, mid);
         }
     }
-    hc_norm_store(xr, sumsq, wreg, out, t, H, H4, eps, s_warp, tid);
+    hc_norm_store(xr, sumsq, wreg, out, t, H, H4, eps, s_warp, tid, mid);
 }
 
 bool nc_wide_fuse_ok(int H, int R) { return R == 3 && (H & 3) == 0 && H <= 6144; }
@@ -604,14 +642,14 @@ bool nc_wide_fuse_ok(int H, int R) { return R == 3 && (H & 3) == 0 && H <= 6144;
 void nc_wide_read2_rmsnorm(const float* streams, const float* read_a, const __nv_bfloat16* norm_a, __nv_bfloat16* out_a,
                            const float* read_b, const __nv_bfloat16* norm_b, __nv_bfloat16* out_b,
                            int T, int H, float eps, cudaStream_t stream, bool prebaked) {
-    k_wide_read2_rmsnorm_v4<<<T, 256, 0, stream>>>(streams, read_a, norm_a, out_a, read_b, norm_b, out_b, H, eps, prebaked);
+    k_wide_read2_rmsnorm_v4<<<T, 256, 0, stream>>>(streams, read_a, norm_a, out_a, read_b, norm_b, out_b, H, eps, prebaked, hc_flags());
 }
 
 void nc_wide_write_read(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
                         const float* d_ret_param, float max_forget, const float* d_read_param, const __nv_bfloat16* norm_w,
-                        __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked) {
+                        __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked, bool u32) {
     k_wide_write_read_v4<<<T, 256, 0, stream>>>(streams, update, extra_update, d_write_param, d_ret_param, max_forget, d_read_param,
-                                               norm_w, out, H, eps, prebaked);
+                                               norm_w, out, H, eps, prebaked, u32, hc_flags());
 }
 
 __global__ void k_wide_write(float* __restrict__ streams,
@@ -650,12 +688,13 @@ __global__ void k_wide_write(float* __restrict__ streams,
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
                    const float* d_write_param, const float* d_ret_param,
-                   float max_forget, int T, int H, int R, cudaStream_t stream, bool prebaked) {
+                   float max_forget, int T, int H, int R, cudaStream_t stream, bool prebaked, bool u32) {
     if (R == 3 && (H & 3) == 0) {
         int64_t total = (int64_t)T * (H >> 2);
         ncpdl::launch(k_wide_write_v4, dim3((int)((total + 255) / 256)), dim3(256), 0, stream,
-            streams, update, extra_update, d_write_param, d_ret_param, max_forget, T, H, prebaked);
+            streams, update, extra_update, d_write_param, d_ret_param, max_forget, T, H, prebaked, u32);
     } else {
+        if (u32 || d_ret_param == nullptr) { std::fprintf(stderr, "[nano] FATAL: F32 updates need the 3-stream write\n"); std::abort(); }
         int64_t total = (int64_t)T * H;
         k_wide_write<<<(int)((total + 255) / 256), 256, 0, stream>>>(
             streams, update, extra_update, d_write_param, d_ret_param, max_forget, T, H, R, prebaked);
@@ -671,7 +710,7 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
                                const __nv_bfloat16* __restrict__ w,
                                __nv_bfloat16* __restrict__ out,
                                int H, float eps,
-                               uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
+                               uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz, bool h16) {
     ncpdl::trigger();
     ncpdl::wait();
     int t = blockIdx.x;
@@ -681,7 +720,7 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
     float sumsq = 0.0f;
     for (int h = tid; h < H; h += blockDim.x) {
         float x;
-        if constexpr (std::is_same_v<InT, __nv_bfloat16>) x = nc_bf16_to_f32_dev(row[h]);
+        if constexpr (std::is_same_v<InT, __nv_bfloat16>) x = nano_ld16(row + h, h16);
         else x = row[h];
         sumsq = fmaf(x, x, sumsq);
     }
@@ -699,12 +738,11 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
     __nv_bfloat16* dst = out + (int64_t)t * H;
     for (int h = tid; h < H; h += blockDim.x) {
         float x;
-        if constexpr (std::is_same_v<InT, __nv_bfloat16>) x = nc_bf16_to_f32_dev(row[h]);
+        if constexpr (std::is_same_v<InT, __nv_bfloat16>) x = nano_ld16(row + h, h16);
         else x = row[h];
-        __nv_bfloat16 ob = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(w[h]));
-        dst[h] = ob;
+        nano_st16(dst + h, x * inv_rms * nc_bf16_to_f32_dev(w[h]), h16);
         if (out_act_q8 != nullptr) {
-            d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31,
+            d_store_q8_block_32x1(nano_ld16(dst + h, h16), h >> 5, h & 31,
                                   out_act_q8 + (size_t)t * cs, H, dsz);
         }
     }
@@ -712,7 +750,7 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
 
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream) {
-    ncpdl::launch(k_rmsnorm_tmpl<__nv_bfloat16>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0);
+    ncpdl::launch(k_rmsnorm_tmpl<__nv_bfloat16>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0, nano_act_f16());
 }
 
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
@@ -721,18 +759,9 @@ void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
     k_rmsnorm_tmpl<float><<<T, 256, 0, stream>>>(
         in, w, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
-        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
+        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0, nano_act_f16());
 }
 
-// NANO: fp16 storage of the attention's K/V side (nano_kv_f16): nearest even, the largest finite value instead of an infinity, a NaN stays one
-__device__ __forceinline__ __half nano_f32_to_half(float x) { return __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x); }
-__device__ __forceinline__ float nano_ld16(const __nv_bfloat16* p, bool f16) {
-    return f16 ? __half2float(*reinterpret_cast<const __half*>(p)) : nc_bf16_to_f32_dev(*p);
-}
-__device__ __forceinline__ void nano_st16(__nv_bfloat16* p, float v, bool f16) {
-    if (f16) *reinterpret_cast<__half*>(p) = nano_f32_to_half(v);
-    else *p = nc_f32_to_bf16_dev(v);
-}
 __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
                                  const __nv_bfloat16* __restrict__ w,
                                  const __nv_bfloat16* __restrict__ b,
@@ -792,16 +821,15 @@ void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
 __global__ void k_clamped_relu2_inplace(__nv_bfloat16* __restrict__ x, int64_t n,
                                         float clamp_scale, float inv_clamp,
                                         uint8_t* __restrict__ out_act_q8,
-                                        int K_per_tok, size_t cs, size_t dsz) {
+                                        int K_per_tok, size_t cs, size_t dsz, bool h16) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float v = nc_bf16_to_f32_dev(x[i]);
-    __nv_bfloat16 ob = nc_f32_to_bf16_dev(d_clamped_relu2_fp32(v, clamp_scale, inv_clamp));
-    x[i] = ob;
+    float v = nano_ld16(x + i, h16);
+    nano_st16(x + i, d_clamped_relu2_fp32(v, clamp_scale, inv_clamp), h16);
     if (out_act_q8 != nullptr) {
         const int row = (int)(i / K_per_tok);
         const int col = (int)(i % K_per_tok);
-        d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), col >> 5, col & 31,
+        d_store_q8_block_32x1(nano_ld16(x + i, h16), col >> 5, col & 31,
                               out_act_q8 + (size_t)row * cs, K_per_tok, dsz);
     }
 }
@@ -813,16 +841,16 @@ void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cu
     k_clamped_relu2_inplace<<<(int)((n + 255) / 256), 256, 0, stream>>>(
         x, n, clamp_scale, 1.0f / clamp_scale,
         fuse_q8 ? out_act_q8 : nullptr, K,
-        fuse_q8 ? nc_act_img_col_bytes(K) : 0, fuse_q8 ? nc_act_img_dsz(K) : 0);
+        fuse_q8 ? nc_act_img_col_bytes(K) : 0, fuse_q8 ? nc_act_img_dsz(K) : 0, nano_act_f16());
 }
 
-__global__ void k_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n) {
+__global__ void k_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n, bool h16) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = nc_f32_to_bf16_dev(nc_bf16_to_f32_dev(a[i]) + nc_bf16_to_f32_dev(b[i]));
+    if (i < n) nano_st16(out + i, nano_ld16(a + i, h16) + nano_ld16(b + i, h16), h16);
 }
 
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n, cudaStream_t stream) {
-    k_add_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(a, b, out, n);
+    k_add_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(a, b, out, n, nano_act_f16());
 }
 
 __global__ void k_add_f32(float* dst, const float* src, int64_t n) {
@@ -1565,7 +1593,7 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
 
 // NANO: k_f32_gemv_vec for a F32 matrix stored as bf16, M fixed: the same order of the same FMAs per lane (the same bits), with 8 chunks
 // of the row in flight and the rows' loads of one step issued together.  One row a warp, 4 warps.
-template <int M>
+template <int M, bool H16>
 __global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W,
                                                            float* __restrict__ C, int N, int K) {
     const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -1592,10 +1620,10 @@ __global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* 
                             w3 = __uint_as_float(wv[u].y & 0xFFFF0000u);
 #pragma unroll
                 for (int m = 0; m < M; ++m) {
-                    float s = fmaf(__uint_as_float(av[u][m].x << 16), w0, acc[m]);
-                    s = fmaf(__uint_as_float(av[u][m].x & 0xFFFF0000u), w1, s);
-                    s = fmaf(__uint_as_float(av[u][m].y << 16), w2, s);
-                    acc[m] = fmaf(__uint_as_float(av[u][m].y & 0xFFFF0000u), w3, s);
+                    float s = fmaf((H16 ? nano_bits_half(av[u][m].x) : __uint_as_float(av[u][m].x << 16)), w0, acc[m]);
+                    s = fmaf((H16 ? nano_bits_half(av[u][m].x >> 16) : __uint_as_float(av[u][m].x & 0xFFFF0000u)), w1, s);
+                    s = fmaf((H16 ? nano_bits_half(av[u][m].y) : __uint_as_float(av[u][m].y << 16)), w2, s);
+                    acc[m] = fmaf((H16 ? nano_bits_half(av[u][m].y >> 16) : __uint_as_float(av[u][m].y & 0xFFFF0000u)), w3, s);
                 }
             }
         }
@@ -1606,18 +1634,53 @@ __global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* 
         if (lane == 0) C[(int64_t) m * N + row] = s;
     }
 }
-void nano_f32_gemv_b16(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
+template <bool H16>
+static void f32_gemv_b16(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
     const int g = (N + 3) / 4;
     switch (M) {
-    case 1: k_nano_f32_gemv_b16<1><<<g, 128, 0, st>>>(A, W, C, N, K); break;
-    case 2: k_nano_f32_gemv_b16<2><<<g, 128, 0, st>>>(A, W, C, N, K); break;
-    case 3: k_nano_f32_gemv_b16<3><<<g, 128, 0, st>>>(A, W, C, N, K); break;
-    case 4: k_nano_f32_gemv_b16<4><<<g, 128, 0, st>>>(A, W, C, N, K); break;
-    case 5: k_nano_f32_gemv_b16<5><<<g, 128, 0, st>>>(A, W, C, N, K); break;
-    default: k_nano_f32_gemv_b16<6><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 1: k_nano_f32_gemv_b16<1, H16><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 2: k_nano_f32_gemv_b16<2, H16><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 3: k_nano_f32_gemv_b16<3, H16><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 4: k_nano_f32_gemv_b16<4, H16><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 5: k_nano_f32_gemv_b16<5, H16><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    default: k_nano_f32_gemv_b16<6, H16><<<g, 128, 0, st>>>(A, W, C, N, K); break;
     }
 }
 
+void nano_f32_gemv_b16(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
+    if (nano_act_f16()) f32_gemv_b16<true>(A, W, C, M, N, K, st);
+    else f32_gemv_b16<false>(A, W, C, M, N, K, st);
+}
+// fp16 rows times an F32 (or exact bf16) matrix, F32 sums, a warp a product value: for what the kernels above read as bf16 only
+template <bool WB>
+__global__ void __launch_bounds__(128) k_nano_f32_h16(const __half* __restrict__ A, const void* __restrict__ W, float* __restrict__ Cf, __nv_bfloat16* __restrict__ C, int M, int N, int K) {
+    const int lane = threadIdx.x & 31, m = blockIdx.y, row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    float s = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        const int64_t i = (int64_t) row * K + k;
+        s = fmaf(__half2float(A[(int64_t) m * K + k]), WB ? nc_bf16_to_f32_dev(static_cast<const __nv_bfloat16*>(W)[i]) : static_cast<const float*>(W)[i], s);
+    }
+    s = warp_reduce_sum(s);
+    if (lane != 0) return;
+    if (Cf != nullptr) Cf[(int64_t) m * N + row] = s;
+    else C[(int64_t) m * N + row] = nc_f32_to_bf16_dev(s);
+}
+}  // namespace
+void nano_linear_h16(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int M, cudaStream_t st) {
+    const __half* a = reinterpret_cast<const __half*>(A);
+    for (int m = 0; m < M; m += 65535) {
+        const dim3 g((unsigned) ((W.N + 3) / 4), (unsigned) std::min(65535, M - m));
+        const __half* am = a + (int64_t) m * W.K;
+        float* cf = Cf ? Cf + (int64_t) m * W.N : nullptr;
+        __nv_bfloat16* c = C ? C + (int64_t) m * W.N : nullptr;
+        if (W.qtype == NcQuantType::F32_IN_BF16) k_nano_f32_h16<true><<<g, 128, 0, st>>>(am, W.raw, cf, c, M, W.N, W.K);
+        else if (W.qtype == NcQuantType::F32) k_nano_f32_h16<false><<<g, 128, 0, st>>>(am, W.raw, cf, c, M, W.N, W.K);
+        else { std::fprintf(stderr, "[nano] FATAL: no fp16 path for a product (type %d, N %d K %d, %d rows)\n", (int) W.qtype, W.N, W.K, M); std::abort(); }
+    }
+}
+
+namespace {
 // ============================================================================
 // 4. Fast Prefill Dequant Kernels (K-Quant -> BF16 on sm_80+ / FP16 on sm_75)
 //    1 warp per superblock (256w) -> 8 outputs/lane, 0 spills, ~700+ GB/s!
@@ -2055,6 +2118,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             return;
         }
         if (nano_router_wmma(A, w, C, M, N, K, stream)) return;
+        if (nano_act_f16()) { nano_linear_h16(A, W, nullptr, C, M, stream); return; }
         const dim3 g((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64));
         k_nano_f32_gemm64<__nv_bfloat16, float, __nv_bfloat16><<<g, 256, 0, stream>>>(A, K, w, K, true, C, N, M, N, K);
         return;
@@ -2285,7 +2349,7 @@ __global__ void k_gdp_conv1d_silu_qkv(
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
     const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv,
     int T, __nv_bfloat16* __restrict__ q_hist, __nv_bfloat16* __restrict__ k_hist, __nv_bfloat16* __restrict__ v_hist,
-    bool ro) {   // NANO: ro = StateMode::window_ro_save, the conv state is read, never written
+    bool ro, bool h16) {   // NANO: ro = StateMode::window_ro_save, the conv state is read, never written
     ncpdl::trigger();
     ncpdl::wait();
     int g = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2312,26 +2376,26 @@ __global__ void k_gdp_conv1d_silu_qkv(
     float w3 = nc_bf16_to_f32_dev(w[3]);
 
     __nv_bfloat16* st = conv_state + (int64_t)c * 3;
-    float s0 = nc_bf16_to_f32_dev(st[0]);
-    float s1 = nc_bf16_to_f32_dev(st[1]);
-    float s2 = nc_bf16_to_f32_dev(st[2]);
+    float s0 = nano_ld16(st + 0, h16);
+    float s1 = nano_ld16(st + 1, h16);
+    float s2 = nano_ld16(st + 2, h16);
 
     for (int t = 0; t < T; ++t) {
-        float x = nc_bf16_to_f32_dev(in[(int64_t)t * C + c]);
+        float x = nano_ld16(in + (int64_t)t * C + c, h16);
         float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
-        out[(int64_t)t * C + c] = nc_f32_to_bf16_dev(d_silu(y));
+        nano_st16(out + (int64_t)t * C + c, d_silu(y), h16);
         s0 = s1; s1 = s2; s2 = x;
         if (conv_hist != nullptr) {
             __nv_bfloat16* ht = conv_hist + ((int64_t)t * C + c) * 3;
-            ht[0] = nc_f32_to_bf16_dev(s0);
-            ht[1] = nc_f32_to_bf16_dev(s1);
-            ht[2] = nc_f32_to_bf16_dev(s2);
+            nano_st16(ht + 0, s0, h16);
+            nano_st16(ht + 1, s1, h16);
+            nano_st16(ht + 2, s2, h16);
         }
     }
     if (ro) return;   // NANO
-    st[0] = nc_f32_to_bf16_dev(s0);
-    st[1] = nc_f32_to_bf16_dev(s1);
-    st[2] = nc_f32_to_bf16_dev(s2);
+    nano_st16(st + 0, s0, h16);
+    nano_st16(st + 1, s1, h16);
+    nano_st16(st + 2, s2, h16);
 }
 
 // NANO: the same convolution for a prompt chunk, kConvRows rows a block.  A row needs its three predecessors only, and those are the
@@ -2343,7 +2407,7 @@ __global__ void __launch_bounds__(256) k_nano_conv1d_silu_qkv_rows(
     const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq,
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
     const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv,
-    int T, bool ro) {
+    int T, bool ro, bool h16) {
     const int g = blockIdx.x * 256 + threadIdx.x;
     const __nv_bfloat16 *in, *conv_w;
     __nv_bfloat16 *out, *conv_state;
@@ -2364,11 +2428,11 @@ __global__ void __launch_bounds__(256) k_nano_conv1d_silu_qkv_rows(
     const __nv_bfloat16* col = in + c;
     float s0, s1, s2;
     if (t0 == 0) {
-        s0 = nc_bf16_to_f32_dev(st[0]); s1 = nc_bf16_to_f32_dev(st[1]); s2 = nc_bf16_to_f32_dev(st[2]);
+        s0 = nano_ld16(st + 0, h16); s1 = nano_ld16(st + 1, h16); s2 = nano_ld16(st + 2, h16);
     } else {
-        s0 = nc_bf16_to_f32_dev(col[(int64_t) (t0 - 3) * C]);
-        s1 = nc_bf16_to_f32_dev(col[(int64_t) (t0 - 2) * C]);
-        s2 = nc_bf16_to_f32_dev(col[(int64_t) (t0 - 1) * C]);
+        s0 = nano_ld16(col + (int64_t) (t0 - 3) * C, h16);
+        s1 = nano_ld16(col + (int64_t) (t0 - 2) * C, h16);
+        s2 = nano_ld16(col + (int64_t) (t0 - 1) * C, h16);
     }
     for (int t = t0; t < t1; t += 8) {
         __nv_bfloat16 xb[8];
@@ -2377,16 +2441,16 @@ __global__ void __launch_bounds__(256) k_nano_conv1d_silu_qkv_rows(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             if (t + i < t1) {
-                const float x = nc_bf16_to_f32_dev(xb[i]);
+                const float x = nano_ld16(&xb[i], h16);
                 const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
-                out[(int64_t) (t + i) * C + c] = nc_f32_to_bf16_dev(d_silu(y));
+                nano_st16(out + (int64_t) (t + i) * C + c, d_silu(y), h16);
                 s0 = s1; s1 = s2; s2 = x;
             }
         }
     }
     if (ro || t0 != 0) return;
 #pragma unroll
-    for (int i = 0; i < 3; ++i) st[i] = nc_f32_to_bf16_dev(nc_bf16_to_f32_dev(col[(int64_t) (T - 3 + i) * C]));
+    for (int i = 0; i < 3; ++i) nano_st16(st + i, nano_ld16(col + (int64_t) (T - 3 + i) * C, h16), h16);
 }
 int g_nano_conv_rows = [] {   // STRATA_NANO_CONV_ROWS=0: the row after row kernel for every length
     const char* e = std::getenv("STRATA_NANO_CONV_ROWS");
@@ -2402,14 +2466,14 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
     int tot = dq + dk + dv;
     if (g_nano_conv_rows && T >= 16 && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr && q_in != q_out && k_in != k_out && v_in != v_out) {
         k_nano_conv1d_silu_qkv_rows<<<dim3((unsigned) ((tot + 255) / 256), (unsigned) ((T + kConvRows - 1) / kConvRows)), 256, 0, stream>>>(
-            q_in, q_out, q_st, q_w, dq, k_in, k_out, k_st, k_w, dk, v_in, v_out, v_st, v_w, dv, T, ro);
+            q_in, q_out, q_st, q_w, dq, k_in, k_out, k_st, k_w, dk, v_in, v_out, v_st, v_w, dv, T, ro, nano_act_f16());
         return;
     }
     ncpdl::launch(k_gdp_conv1d_silu_qkv, dim3((tot + 255) / 256), dim3(256), 0, stream,
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
         v_in, v_out, v_st, v_w, dv,
-        T, q_hist, k_hist, v_hist, ro);
+        T, q_hist, k_hist, v_hist, ro, nano_act_f16());
 }
 
 
@@ -2516,6 +2580,9 @@ __global__ void k_gdp_recurrence_128x8(
     }
 }
 
+__device__ __forceinline__ float gdp_gate(const __nv_bfloat16* p, int64_t i, unsigned f32) {
+    return (f32 & 1u) ? reinterpret_cast<const float*>(p)[i] : nc_bf16_to_f32_dev(p[i]);
+}
 // Zero-barrier, zero-shared-mem, float4/uint2 vectorized 1-warp-per-2-dv-rows GDP recurrence
 // (same 192/320-block grid as k_gdp_recurrence_128x8, eliminates 12 __syncthreads()/token).
 __global__ void k_gdp_recurrence_warp128x8(
@@ -2529,7 +2596,7 @@ __global__ void k_gdp_recurrence_warp128x8(
     float* __restrict__ ssm_state,                // [H, dv, 128]
     __nv_bfloat16* __restrict__ out,              // [T, H, dv]
     int T, int H, int dv, int n_hh, float decay_lower_bound,
-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro) {   // NANO: ro = state not written
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32) {   // NANO: ro = state not written; f32: 1 = decay / beta are F32, 2 = out is F32
 
     const int h    = blockIdx.x;
     const int wid  = threadIdx.x >> 5;   // 0..3: 4 warps/block x 2 dv rows = 8 dv rows/block
@@ -2547,7 +2614,7 @@ __global__ void k_gdp_recurrence_warp128x8(
     const float q_scale   = rsqrtf(128.0f);
 
     for (int t = 0; t < T; ++t) {
-        const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
+        const float d_in = gdp_gate(decay_raw, (int64_t)t * H + h, f32) + bias_h;
         const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
         s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
         s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
@@ -2557,16 +2624,16 @@ __global__ void k_gdp_recurrence_warp128x8(
                 ? (((int64_t)t * n_hh + hh) * H + h)
                 : ((((int64_t)t * H + h) * n_hh) + hh);
             const uint2 kb = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
-            const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
-            const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+            const float2 k01 = nano_ld162(kb.x, (f32 & 4u) != 0);
+            const float2 k23 = nano_ld162(kb.y, (f32 & 4u) != 0);
             const float ksq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
             const float kinv = rsqrtf(ksq + 1e-6f);
             const float kx = k01.x * kinv, ky = k01.y * kinv, kz = k23.x * kinv, kw = k23.y * kinv;
 
             const float kv0 = warp_reduce_sum(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw);
             const float kv1 = warp_reduce_sum(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw);
-            const float beta_f = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
-            const float2 vf = nc_bf162_to_f32x2_dev(*reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0));
+            const float beta_f = d_sigmoid(gdp_gate(beta_raw, kh_idx, f32));
+            const float2 vf = nano_ld162(*reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0), (f32 & 4u) != 0);
             const float d0 = (vf.x - kv0) * beta_f;
             const float d1 = (vf.y - kv1) * beta_f;
 
@@ -2575,15 +2642,17 @@ __global__ void k_gdp_recurrence_warp128x8(
         }
 
         const uint2 qb = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
-        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
-        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+        const float2 q01 = nano_ld162(qb.x, (f32 & 4u) != 0);
+        const float2 q23 = nano_ld162(qb.y, (f32 & 4u) != 0);
         const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
         const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
         const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
 
         const float o0 = warp_reduce_sum(s0.x * qx + s0.y * qy + s0.z * qz + s0.w * qw);
         const float o1 = warp_reduce_sum(s1.x * qx + s1.y * qy + s1.z * qz + s1.w * qw);
-        if (lane == 0) {
+        if (lane == 0 && (f32 & 2u)) {
+            *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + ((int64_t)t * H + h) * dv + dv0) = make_float2(o0, o1);
+        } else if (lane == 0) {
             *reinterpret_cast<uint32_t*>(out + ((int64_t)t * H + h) * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
         }
         if (ssm_hist != nullptr) {
@@ -2603,7 +2672,8 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro) {
+                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32) {
+    if (nano_act_f16()) f32 |= 4u;   // q, k, v
     dim3 grid(n_heads, dv / 8);
     const bool aligned =
         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
@@ -2612,9 +2682,10 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
     if (dk == 128 && (dv & 7) == 0 && aligned) {
         ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro);
+            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32);
         return;
     }
+    if (f32) { std::fprintf(stderr, "[nano] FATAL: F32 gates need the aligned GDP kernel\n"); std::abort(); }
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
         decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro);
@@ -2638,10 +2709,10 @@ struct alignas(128) GdpWyBlock {
     float total;
 };
 
-__device__ __forceinline__ float4 d_gdp_wy_norm4(const __nv_bfloat16* x, int lane) {
+__device__ __forceinline__ float4 d_gdp_wy_norm4(const __nv_bfloat16* x, int lane, bool h16) {
     const __nv_bfloat16* p = x + lane * 4;
-    float4 a = make_float4(nc_bf16_to_f32_dev(p[0]), nc_bf16_to_f32_dev(p[1]),
-                           nc_bf16_to_f32_dev(p[2]), nc_bf16_to_f32_dev(p[3]));
+    float4 a = make_float4(nano_ld16(p, h16), nano_ld16(p + 1, h16),
+                           nano_ld16(p + 2, h16), nano_ld16(p + 3, h16));
     float sq = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
     sq = warp_reduce_sum(sq);
     float inv = rsqrtf(sq + 1e-6f);
@@ -2657,7 +2728,7 @@ __global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
                                  const float* __restrict__ dt_bias,
                                  GdpWyBlock* __restrict__ blocks,
                                  int T, int H, float decay_lower_bound,
-                                 bool neg_exp_a_prebaked, bool hh_outer) {
+                                 bool neg_exp_a_prebaked, bool hh_outer, unsigned f32, bool h16) {
     const int b = blockIdx.y;
     const int h = b % H;
     const int t0 = (b / H) * 32;
@@ -2673,9 +2744,9 @@ __global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
             const int u = i % 3;
             const int64_t kh_idx = hh_outer ? (((int64_t)t * 3 + u) * H + h)
                                             : ((((int64_t)t * H + h) * 3) + u);
-            x = d_gdp_wy_norm4(k + kh_idx * 128, l);
+            x = d_gdp_wy_norm4(k + kh_idx * 128, l, h16);
         } else {
-            float4 qn = d_gdp_wy_norm4(q + (int64_t)th * 128, l);
+            float4 qn = d_gdp_wy_norm4(q + (int64_t)th * 128, l, h16);
             const float qs = rsqrtf(128.0f);
             x = make_float4(qn.x * qs, qn.y * qs, qn.z * qs, qn.w * qs);
         }
@@ -2687,11 +2758,11 @@ __global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
         const int64_t kh_idx = hh_outer ? (((int64_t)t * 3 + u) * H + h)
                                         : ((((int64_t)t * H + h) * 3) + u);
         if (l == 0) {
-            z.beta[i] = (t < T) ? d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx])) : 0.0f;
+            z.beta[i] = (t < T) ? d_sigmoid(gdp_gate(beta_raw, kh_idx, f32)) : 0.0f;
             if (u == 0) {
                 if (t < T) {
                     const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
-                    const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + dt_bias[h];
+                    const float d_in = gdp_gate(decay_raw, (int64_t)t * H + h, f32) + dt_bias[h];
                     z.g[i / 3] = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
                 } else {
                     z.g[i / 3] = 1.0f;
@@ -2699,7 +2770,7 @@ __global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
             }
         }
         for (int d = l; d < 64; d += 32) {
-            z.rhs[i][128 + d] = (t < T) ? nc_bf16_to_f32_dev(v[kh_idx * 64 + d]) : 0.0f;
+            z.rhs[i][128 + d] = (t < T) ? nano_ld16(v + kh_idx * 64 + d, h16) : 0.0f;
         }
     }
 }
@@ -2788,10 +2859,15 @@ __global__ void k_gdp_wy_factor(GdpWyBlock* __restrict__ blocks) {
     }
 }
 
+// the prompt's SSM output: bf16, or F32 (o32)
+__device__ __forceinline__ void wy_put(__nv_bfloat16* out, int64_t i, float v, bool o32) {
+    if (o32) reinterpret_cast<float*>(out)[i] = v;
+    else out[i] = nc_f32_to_bf16_dev(v);
+}
 __global__ void k_gdp_wy_store(float* __restrict__ ssm_state,
                                __nv_bfloat16* __restrict__ out,
                                const GdpWyBlock* __restrict__ blocks,
-                               int T, int H, int start) {
+                               int T, int H, int start, bool o32) {
     const int h = blockIdx.y;
     const GdpWyBlock& z = blocks[h];
     for (int p = blockIdx.x * 256 + threadIdx.x; p < 160 * 64; p += gridDim.x * 256) {
@@ -2799,7 +2875,7 @@ __global__ void k_gdp_wy_store(float* __restrict__ ssm_state,
         const float y = z.y[i][j];
         if (i < 32) {
             if (start + i < T) {
-                out[((int64_t)(start + i) * H + h) * 64 + j] = nc_f32_to_bf16_dev(y + z.wu[96 + i][128 + j]);
+                wy_put(out, ((int64_t)(start + i) * H + h) * 64 + j, y + z.wu[96 + i][128 + j], o32);
             }
         } else {
             const int64_t idx = ((int64_t)h * 64 + j) * 128 + (i - 32);
@@ -2832,7 +2908,7 @@ __device__ __forceinline__ void wy_reduce8(float (&v)[8], int lane) {
 
 template <int JW, int NW>
 __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
-                                                        const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H) {
+                                                        const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H, bool o32) {
     static_assert(JW % 8 == 0, "JW");
     constexpr int NG = JW / 8, NT = NW * 32, RA = 128 / NW, RB = 160 / NW, BTA = RA < 8 ? RA : 8, BTB = 5;
     static_assert(RA % BTA == 0 && RB % BTB == 0, "batch");
@@ -2901,7 +2977,7 @@ __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_
                         const int jl = g * 8 + jj_l;
                         if (i < 32) {
                             const int t = c * 32 + i;
-                            if (t < T) out[((int64_t)t * H + h) * 64 + jb + jl] = nc_f32_to_bf16_dev(a[0] + U_s[jl][96 + i]);
+                            if (t < T) wy_put(out, ((int64_t)t * H + h) * 64 + jb + jl, a[0] + U_s[jl][96 + i], o32);
                         } else {
                             S_s[jl][i - 32] = fmaf(total, S_s[jl][i - 32], a[0]);
                         }
@@ -2917,7 +2993,7 @@ __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_
 // v2 of the above: no cross-lane reductions. A thread owns (row, 4 columns j) and walks the K dimension with float4 loads of the row (the 4 state / U
 // vectors come from shared memory): 16 FMA per 1 global + 4 shared float4 loads, no shuffles. 8 columns per block, 320 threads.
 __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
-                                                     const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H) {
+                                                     const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H, bool o32) {
     constexpr int JW = 8, LD = 132;
     __shared__ __align__(16) float S_s[JW][LD];
     __shared__ __align__(16) float U_s[JW][LD];
@@ -2962,6 +3038,10 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
             if (row < 32) {
                 const int t = c * 32 + row;
                 if (t < T) {
+                    if (o32) {
+                        *reinterpret_cast<float4*>(reinterpret_cast<float*>(out) + ((int64_t)t * H + h) * 64 + jb + 4 * jg) =
+                            make_float4(acc[0] + U_s[4 * jg + 0][96 + row], acc[1] + U_s[4 * jg + 1][96 + row], acc[2] + U_s[4 * jg + 2][96 + row], acc[3] + U_s[4 * jg + 3][96 + row]);
+                    } else {
                     __nv_bfloat16* op = out + ((int64_t)t * H + h) * 64 + jb + 4 * jg;
                     __nv_bfloat162 o0, o1;
                     o0.x = nc_f32_to_bf16_dev(acc[0] + U_s[4 * jg + 0][96 + row]);
@@ -2970,6 +3050,7 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
                     o1.y = nc_f32_to_bf16_dev(acc[3] + U_s[4 * jg + 3][96 + row]);
                     reinterpret_cast<__nv_bfloat162*>(op)[0] = o0;
                     reinterpret_cast<__nv_bfloat162*>(op)[1] = o1;
+                    }
                 }
             } else {
                 const float total = z.total;
@@ -2993,7 +3074,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
-                       bool neg_exp_a_prebaked, bool hh_outer) {
+                       bool neg_exp_a_prebaked, bool hh_outer, unsigned f32) {
     if (!cublas || !workspace || T <= 0 || n_heads <= 0) return false;
     const size_t per_chunk_bytes = (size_t)n_heads * sizeof(GdpWyBlock);
     const int max_chunks = (int)(workspace_bytes / per_chunk_bytes);
@@ -3056,9 +3137,10 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         const __nv_bfloat16* q_sub = q + (int64_t)t_off * n_heads * 128;
         const __nv_bfloat16* k_sub = k + (int64_t)t_off * 3 * n_heads * 128;
         const __nv_bfloat16* v_sub = v + (int64_t)t_off * 3 * n_heads * 64;
-        const __nv_bfloat16* d_sub = decay_raw + (int64_t)t_off * n_heads;
-        const __nv_bfloat16* b_sub = beta_raw + (int64_t)t_off * 3 * n_heads;
-        __nv_bfloat16* o_sub = out + (int64_t)t_off * n_heads * 64;
+        const __nv_bfloat16* d_sub = decay_raw + (int64_t)t_off * n_heads * ((f32 & 1u) ? 2 : 1);   // f32: 1 the gates are F32, 2 the output is
+        const __nv_bfloat16* b_sub = beta_raw + (int64_t)t_off * 3 * n_heads * ((f32 & 1u) ? 2 : 1);
+        __nv_bfloat16* o_sub = out + (int64_t)t_off * n_heads * 64 * ((f32 & 2u) ? 2 : 1);
+        const bool o32 = (f32 & 2u) != 0;
 
         static const bool wyprof = std::getenv("NCX_WY_PROF") != nullptr;
         static cudaEvent_t pe[6];
@@ -3068,7 +3150,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         nc_stamp(70, stream);
         k_gdp_wy_prepare<<<dim3(32, count), 128, 0, stream>>>(
             q_sub, k_sub, v_sub, d_sub, b_sub, A_log, dt_bias, blocks,
-            sub_T, n_heads, decay_lower_bound, neg_exp_a_prebaked, hh_outer);
+            sub_T, n_heads, decay_lower_bound, neg_exp_a_prebaked, hh_outer, f32, nano_act_f16());
         if (wyprof) cudaEventRecord(pe[1], stream);
 
         nc_stamp(71, stream);
@@ -3089,16 +3171,17 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         static const int seq_jw = std::getenv("NCX_WY_JW") ? std::atoi(std::getenv("NCX_WY_JW")) : 8;
         static const int seq_nw = std::getenv("NCX_WY_NW") ? std::atoi(std::getenv("NCX_WY_NW")) : 16;
         static const int seq_v2 = std::getenv("NCX_WY_V2") ? std::atoi(std::getenv("NCX_WY_V2")) : 1;
-        static const bool seq_check = std::getenv("NCX_WY_CHECK") != nullptr;
+        static const bool seq_check_env = std::getenv("NCX_WY_CHECK") != nullptr;
+        const bool seq_check = seq_check_env && !o32;
         const int nch = (sub_T + 31) / 32;
         auto launch_seq = [&](float* st_ptr, __nv_bfloat16* o_ptr) {
-            if (seq_v2) { k_gdp_wy_seq2<<<dim3(8, n_heads), 320, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads); return; }
+            if (seq_v2) { k_gdp_wy_seq2<<<dim3(8, n_heads), 320, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32); return; }
             if (seq_jw == 16) {
-                if (seq_nw == 16) k_gdp_wy_seq<16, 16><<<dim3(4, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
-                else k_gdp_wy_seq<16, 8><<<dim3(4, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
+                if (seq_nw == 16) k_gdp_wy_seq<16, 16><<<dim3(4, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32);
+                else k_gdp_wy_seq<16, 8><<<dim3(4, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32);
             } else {
-                if (seq_nw == 16) k_gdp_wy_seq<8, 16><<<dim3(8, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
-                else k_gdp_wy_seq<8, 8><<<dim3(8, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
+                if (seq_nw == 16) k_gdp_wy_seq<8, 16><<<dim3(8, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32);
+                else k_gdp_wy_seq<8, 8><<<dim3(8, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32);
             }
         };
         float* chk_state = nullptr;
@@ -3120,7 +3203,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                 return false;
             if (mm(160, 64, 96, &z->r[0][0], 96, &z->wu[0][0] + 128, 192, &z->y[0][0], 64, n_heads, false, false, false) != CUBLAS_STATUS_SUCCESS)
                 return false;
-            k_gdp_wy_store<<<dim3(40, n_heads), 256, 0, stream>>>(ssm_state, o_sub, z, sub_T, n_heads, start);
+            k_gdp_wy_store<<<dim3(40, n_heads), 256, 0, stream>>>(ssm_state, o_sub, z, sub_T, n_heads, start, o32);
         }
         if (seq_check) {
             cudaStreamSynchronize(stream);
@@ -3166,7 +3249,7 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
                                    const __nv_bfloat16* __restrict__ w,
                                    __nv_bfloat16* __restrict__ out,
                                    int n_heads, int dv, float eps,
-                                   uint8_t* __restrict__ out_act_q8, int K_tot, size_t cs, size_t dsz) {
+                                   uint8_t* __restrict__ out_act_q8, int K_tot, size_t cs, size_t dsz, bool x32, bool h16) {
     ncpdl::trigger();
     ncpdl::wait();
     int th  = blockIdx.x;
@@ -3176,17 +3259,16 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
 
     __shared__ float s_w[2];
     int64_t idx = (int64_t)th * dv + tid;
-    float g = nc_bf16_to_f32_dev(x[idx]) * d_silu(nc_bf16_to_f32_dev(z[idx]));
+    float g = (x32 ? reinterpret_cast<const float*>(x)[idx] : nc_bf16_to_f32_dev(x[idx])) * d_silu(nano_ld16(z + idx, h16));
     float sq = warp_reduce_sum(g * g);
     if ((tid & 31) == 0) s_w[tid >> 5] = sq;
     __syncthreads();
     float inv_rms = rsqrtf((s_w[0] + s_w[1]) / (float)dv + eps);
     float wt = nc_bf16_to_f32_dev(w[(int64_t)h * dv + tid]);
-    __nv_bfloat16 ob = nc_f32_to_bf16_dev(g * inv_rms * wt);
-    out[idx] = ob;
+    nano_st16(out + idx, g * inv_rms * wt, h16);
     if (out_act_q8 != nullptr) {
         const int col = h * dv + tid;
-        d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), col >> 5, tid & 31,
+        d_store_q8_block_32x1(nano_ld16(out + idx, h16), col >> 5, tid & 31,
                               out_act_q8 + (size_t)t * cs, K_tot, dsz);
     }
 }
@@ -3196,39 +3278,39 @@ __global__ void k_gdp_o_norm_gated_warp64(const __nv_bfloat16* __restrict__ x,
                                           const __nv_bfloat16* __restrict__ z,
                                           const __nv_bfloat16* __restrict__ w,
                                           __nv_bfloat16* __restrict__ out,
-                                          int total_heads, int n_heads, float eps) {
+                                          int total_heads, int n_heads, float eps, bool x32, bool h16) {
     const int th = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (th >= total_heads) return;
     const int h = th % n_heads;
     const int lane = threadIdx.x & 31;
     const int64_t base = (int64_t)th * 64;
     const int64_t wbase = (int64_t)h * 64;
-    const float2 xv = nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(x + base)[lane]);
-    const float2 zv = nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(z + base)[lane]);
+    const float2 xv = x32 ? reinterpret_cast<const float2*>(reinterpret_cast<const float*>(x) + base)[lane] : nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(x + base)[lane]);
+    const float2 zv = nano_ld162(reinterpret_cast<const uint32_t*>(z + base)[lane], h16);
     const float2 wv = nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(w + wbase)[lane]);
     const float g0 = xv.x * d_silu(zv.x);
     const float g1 = xv.y * d_silu(zv.y);
     const float inv_rms = rsqrtf(warp_reduce_sum(g0 * g0 + g1 * g1) * (1.0f / 64.0f) + eps);
-    reinterpret_cast<uint32_t*>(out + base)[lane] = nc_f32x2_to_bf162_bits(g0 * inv_rms * wv.x, g1 * inv_rms * wv.y);
+    reinterpret_cast<uint32_t*>(out + base)[lane] = nano_st162(g0 * inv_rms * wv.x, g1 * inv_rms * wv.y, h16);
 }
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
-                         uint8_t* out_act_q8) {
+                         uint8_t* out_act_q8, bool x32) {
     const int K_tot = n_heads * head_v_dim;
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (head_v_dim & 31) == 0);
     if (!fuse_q8 && head_v_dim == 64 && T >= 16 &&
         ((((uintptr_t)x | (uintptr_t)z | (uintptr_t)w | (uintptr_t)out) & 3u) == 0u)) {
         const int total_heads = T * n_heads;
         k_gdp_o_norm_gated_warp64<<<(total_heads + 3) / 4, 128, 0, stream>>>(
-            x, z, w, out, total_heads, n_heads, eps);
+            x, z, w, out, total_heads, n_heads, eps, x32, nano_act_f16());
         return;
     }
     ncpdl::launch(k_gdp_o_norm_gated, dim3(T * n_heads), dim3(head_v_dim), 0, stream,
         x, z, w, out, n_heads, head_v_dim, eps,
         fuse_q8 ? out_act_q8 : nullptr, K_tot,
-        fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
+        fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0, x32, nano_act_f16());
 }
 
 // ---- UP nc_kernels.cu:2531-3598
@@ -3465,7 +3547,7 @@ void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* h
                          const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
                          __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
                          __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t st) {
-    const NanoLn a{ik, ikw, ikb, idx_k_cache, 128, f16, f16}, b{x, xw, xb, qin, H, false, false};
+    const NanoLn a{ik, ikw, ikb, idx_k_cache, 128, f16, f16}, b{x, xw, xb, qin, H, nano_act_f16(), nano_act_f16()};
     k_nano_dsa_window_pre<<<(unsigned) (1 + 2 * T), 256, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
         static_cast<uint4*>(host_v), static_cast<uint4*>(slot_k), static_cast<uint4*>(slot_v), page_table, a, b, pos_d, T, eps);
 }
@@ -5575,7 +5657,7 @@ void nc_mxfp4_experts_gpu_grouped(
 __global__ void k_gdp_replay_pack(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
                                   const __nv_bfloat16* __restrict__ v, const __nv_bfloat16* __restrict__ decay,
                                   const __nv_bfloat16* __restrict__ beta, uint8_t* __restrict__ replay, int row0,
-                                  int dq, int dk, int dv, int dd, int db, size_t row_bytes) {
+                                  int dq, int dk, int dv, int dd, int db, size_t row_bytes, unsigned f32) {
     const int t = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     uint8_t* row = replay + (size_t)(row0 + t) * row_bytes;
@@ -5584,14 +5666,18 @@ __global__ void k_gdp_replay_pack(const __nv_bfloat16* __restrict__ q, const __n
     if (c < dq) conv_in[c] = q[(int64_t)t * dq + c];
     else if (c < dq + dk) conv_in[c] = k[(int64_t)t * dk + (c - dq)];
     else if (c < dq + dk + dv) conv_in[c] = v[(int64_t)t * dv + (c - dq - dk)];
-    else if (c < dq + dk + dv + dd) gates[c - dq - dk - dv] = nc_bf16_to_f32_dev(decay[(int64_t)t * dd + (c - dq - dk - dv)]);
-    else if (c < dq + dk + dv + dd + db) gates[c - dq - dk - dv] = nc_bf16_to_f32_dev(beta[(int64_t)t * db + (c - dq - dk - dv - dd)]);
+    else if (c < dq + dk + dv + dd) gates[c - dq - dk - dv] = gdp_gate(decay, (int64_t)t * dd + (c - dq - dk - dv), f32);
+    else if (c < dq + dk + dv + dd + db) gates[c - dq - dk - dv] = gdp_gate(beta, (int64_t)t * db + (c - dq - dk - dv - dd), f32);
 }
 
+__device__ __forceinline__ void gdp_put_gate(__nv_bfloat16* p, int64_t i, float v, unsigned f32) {
+    if (f32 & 1u) reinterpret_cast<float*>(p)[i] = v;
+    else p[i] = nc_f32_to_bf16_dev(v);
+}
 __global__ void k_gdp_replay_unpack(const uint8_t* __restrict__ replay, int row0, __nv_bfloat16* __restrict__ q,
                                     __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v,
                                     __nv_bfloat16* __restrict__ decay, __nv_bfloat16* __restrict__ beta,
-                                    int dq, int dk, int dv, int dd, int db, size_t row_bytes) {
+                                    int dq, int dk, int dv, int dd, int db, size_t row_bytes, unsigned f32) {
     const int t = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint8_t* row = replay + (size_t)(row0 + t) * row_bytes;
@@ -5600,24 +5686,24 @@ __global__ void k_gdp_replay_unpack(const uint8_t* __restrict__ replay, int row0
     if (c < dq) q[(int64_t)t * dq + c] = conv_in[c];
     else if (c < dq + dk) k[(int64_t)t * dk + (c - dq)] = conv_in[c];
     else if (c < dq + dk + dv) v[(int64_t)t * dv + (c - dq - dk)] = conv_in[c];
-    else if (c < dq + dk + dv + dd) decay[(int64_t)t * dd + (c - dq - dk - dv)] = nc_f32_to_bf16_dev(gates[c - dq - dk - dv]);
-    else if (c < dq + dk + dv + dd + db) beta[(int64_t)t * db + (c - dq - dk - dv - dd)] = nc_f32_to_bf16_dev(gates[c - dq - dk - dv]);
+    else if (c < dq + dk + dv + dd) gdp_put_gate(decay, (int64_t)t * dd + (c - dq - dk - dv), gates[c - dq - dk - dv], f32);
+    else if (c < dq + dk + dv + dd + db) gdp_put_gate(beta, (int64_t)t * db + (c - dq - dk - dv - dd), gates[c - dq - dk - dv], f32);
 }
 
 void nano_gdp_replay_pack(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                           const __nv_bfloat16* decay, const __nv_bfloat16* beta, void* replay, int row0, int T,
-                          int dq, int dk, int dv, int dd, int db, size_t row_bytes, cudaStream_t stream) {
+                          int dq, int dk, int dv, int dd, int db, size_t row_bytes, cudaStream_t stream, unsigned f32) {
     const int n = dq + dk + dv + dd + db;
     k_gdp_replay_pack<<<dim3((n + 255) / 256, T), 256, 0, stream>>>(q, k, v, decay, beta, static_cast<uint8_t*>(replay), row0,
-                                                                    dq, dk, dv, dd, db, row_bytes);
+                                                                    dq, dk, dv, dd, db, row_bytes, f32);
 }
 
 void nano_gdp_replay_unpack(const void* replay, int row0, int T, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
                             __nv_bfloat16* decay, __nv_bfloat16* beta, int dq, int dk, int dv, int dd, int db,
-                            size_t row_bytes, cudaStream_t stream) {
+                            size_t row_bytes, cudaStream_t stream, unsigned f32) {
     const int n = dq + dk + dv + dd + db;
     k_gdp_replay_unpack<<<dim3((n + 255) / 256, T), 256, 0, stream>>>(static_cast<const uint8_t*>(replay), row0, q, k, v, decay, beta,
-                                                                      dq, dk, dv, dd, db, row_bytes);
+                                                                      dq, dk, dv, dd, db, row_bytes, f32);
 }
 
 
@@ -5640,11 +5726,11 @@ struct NanoQ81 {   // native_mmvq.cu Q81Block: fp16 scale and sum, 32 int8
 static_assert(sizeof(NanoQ81) == 36, "q8_1 block is 36 bytes");
 
 // native_quantize_q8_1_kernel (native_mmvq.cu) on bf16 inputs: one thread per value, a warp per 32-value block
-__global__ void __launch_bounds__(256) k_nano_quant_q8_1(const __nv_bfloat16* __restrict__ x, NanoQ81* __restrict__ y, int n) {
+__global__ void __launch_bounds__(256) k_nano_quant_q8_1(const __nv_bfloat16* __restrict__ x, NanoQ81* __restrict__ y, int n, bool h16) {
 #pragma clang fp reciprocal(off)
     const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
     if (i >= n) return;   // n is a multiple of 32: only whole warps return
-    const float xi = nc_bf16_to_f32_dev(x[i]);
+    const float xi = nano_ld16(x + i, h16);
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -5657,10 +5743,13 @@ __global__ void __launch_bounds__(256) k_nano_quant_q8_1(const __nv_bfloat16* __
 }
 
 __global__ void k_nano_f32_to_bf16_2d(const float* __restrict__ in, int64_t ldi, __nv_bfloat16* __restrict__ out, int64_t ldo,
-                                      int rows, int cols) {
+                                      int rows, int cols, float act, bool h16) {   // act > 0: the clamped ReLU^2 of the sum first
     const int c = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
     const int r = (int) blockIdx.y;
-    if (c < cols && r < rows) out[(int64_t) r * ldo + c] = nc_f32_to_bf16_dev(in[(int64_t) r * ldi + c]);
+    if (c >= cols || r >= rows) return;
+    float v = in[(int64_t) r * ldi + c];
+    if (act > 0.0f) v = d_clamped_relu2_fp32(v, act, 1.0f / act);
+    nano_st16(out + (int64_t) r * ldo + c, v, h16);
 }
 
 // FIX E1: k_nano_f32_to_bf16_2d's conversion, each column into its split buffer (row r0 + r, column c0 + c of the [T][N] product)
@@ -5671,7 +5760,8 @@ __global__ void k_nano_f32_to_bf16_split(const float* __restrict__ in, int64_t l
     int col = c0 + c, i = 0;
     while (i < 5 && col >= sp.d[i]) { col -= sp.d[i]; ++i; }
     const float v = in[(int64_t) r * ldi + c];
-    if ((sp.half >> i) & 1u) reinterpret_cast<__half*>(sp.o[i])[(int64_t) (r0 + r) * sp.d[i] + col] = nano_f32_to_half(v);
+    if ((sp.wide >> i) & 1u) reinterpret_cast<float*>(sp.o[i])[(int64_t) (r0 + r) * sp.d[i] + col] = v;
+    else if ((sp.half >> i) & 1u) reinterpret_cast<__half*>(sp.o[i])[(int64_t) (r0 + r) * sp.d[i] + col] = nano_f32_to_half(v);
     else sp.o[i][(int64_t) (r0 + r) * sp.d[i] + col] = nc_f32_to_bf16_dev(v);
 }
 __global__ void k_nano_bf16_to_f16(__nv_bfloat16* x, int64_t n) {
@@ -5687,11 +5777,11 @@ static void nano_f32_rows_to_split(const float* in, int64_t ldi, const NanoSplit
     }
 }
 
-void nano_f32_rows_to_bf16(const float* in, int64_t ldi, __nv_bfloat16* out, int64_t ldo, int rows, int cols, cudaStream_t st) {
+void nano_f32_rows_to_bf16(const float* in, int64_t ldi, __nv_bfloat16* out, int64_t ldo, int rows, int cols, cudaStream_t st, float act = 0.0f) {
     for (int r0 = 0; r0 < rows; r0 += 65535) {
         const int rr = std::min(65535, rows - r0);
         k_nano_f32_to_bf16_2d<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rr), 256, 0, st>>>(
-            in + (int64_t) r0 * ldi, ldi, out + (int64_t) r0 * ldo, ldo, rr, cols);
+            in + (int64_t) r0 * ldi, ldi, out + (int64_t) r0 * ldo, ldo, rr, cols, act, nano_act_f16());
     }
 }
 
@@ -5710,6 +5800,7 @@ bool nano_wmma_env() {   // Gemm::bf16's switch: STRATA_WMMA_GEMM on, STRATA_WMM
 }  // namespace
 
 void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t st) { k_nano_bf16_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n); }
+bool nano_prompt_wmma() { return nano_wmma_env() && nano_dsa_wmma_on(); }
 void nano_linear_set_mode(int mode) { g_nano_lin_mode = mode; }
 bool nano_q8x_on() {   // STRATA_NANO_Q8X=0: decode's Q8_0 linears on int8 activations (native_mmvq) again
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_Q8X"); return e == nullptr || e[0] != '0'; }();
@@ -5719,17 +5810,18 @@ int nano_linear_mode() { return g_nano_lin_mode; }
 
 void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream) {
     const int n = T * K;
-    k_nano_quant_q8_1<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(x, static_cast<NanoQ81*>(xq), n);
+    k_nano_quant_q8_1<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(x, static_cast<NanoQ81*>(xq), n, nano_act_f16());
 }
 
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
-                    cudaStream_t stream, bool xq_ready, const NanoSplit6* split) {
+                    cudaStream_t stream, bool xq_ready, const NanoSplit6* split, float act) {
+    if (cudaPeekAtLastError() == cudaErrorNotReady) cudaGetLastError();   // a stream query's answer, not a failure: the checks below would refuse the product
     if (W.qtype != NcQuantType::Q8_0 || W.raw == nullptr || g_nano_lin_mode == 0 || T < 1) return false;
     const int N = W.N, K = W.K;
     if (K % 32 != 0) return false;
     if (T <= kNanoNarrowT) {
         if (nano_q8x_on()) {   // bf16 activations, F32 sums, one launch; b.xq is not filled, so what it declines quantises for itself
-            if (stream != nullptr && nano_q8x_linear(A, W.raw, K, N, T, C, Cf, split, stream)) return true;
+            if (stream != nullptr && nano_q8x_linear(A, W.raw, K, N, T, C, Cf, split, stream, act)) return true;
             xq_ready = false;
         }
         if (b.xq == nullptr || (size_t) T * (size_t) (K / 32) * sizeof(NanoQ81) > b.xq_bytes) return false;
@@ -5745,7 +5837,7 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
         }
         if (Cf == nullptr) {
             if (split != nullptr) nano_f32_rows_to_split(y, N, *split, 0, 0, T, N, stream);
-            else nano_f32_rows_to_bf16(y, N, C, N, T, N, stream);
+            else nano_f32_rows_to_bf16(y, N, C, N, T, N, stream, act);
         }
         return true;
     }
@@ -5757,13 +5849,16 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
     bool first = true;
     for (int64_t n0 = 0; n0 < N; n0 += rows_w) {
         const int n = (int) std::min<int64_t>(rows_w, N - n0);
-        strata::kernels::dequant_bf16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
+        const bool h16 = nano_act_f16();
+        if (h16) strata::kernels::dequant_f16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
+        else strata::kernels::dequant_bf16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
+        const auto gemm = h16 ? strata_wmma_gemm_f16 : strata_wmma_gemm_bf16;
         const int tile = Cf ? T : (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (b.f32_elems / (size_t) n)));
         for (int t0 = 0; t0 < T; t0 += tile) {
             const int tt = std::min(tile, T - t0);
             float* y = Cf ? Cf + (int64_t) t0 * N + n0 : b.f32;
             const int64_t ldy = Cf ? N : n;
-            if (!strata_wmma_gemm_bf16(reinterpret_cast<const uint16_t*>(A) + (int64_t) t0 * K, reinterpret_cast<const uint16_t*>(b.deq), y, tt, n, K, ldy, 0.0f, stream)) {
+            if (!gemm(reinterpret_cast<const uint16_t*>(A) + (int64_t) t0 * K, reinterpret_cast<const uint16_t*>(b.deq), y, tt, n, K, ldy, 0.0f, stream)) {
                 if (first) { (void) cudaGetLastError(); return false; }   // nothing written: UP's path runs
                 std::fprintf(stderr, "[nano] FATAL: the WMMA GEMM refused a tile of a product it had started (N %d K %d)\n", N, K);
                 std::abort();
@@ -5771,7 +5866,7 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
             first = false;
             if (Cf == nullptr) {
                 if (split != nullptr) nano_f32_rows_to_split(y, ldy, *split, t0, (int) n0, tt, n, stream);
-                else nano_f32_rows_to_bf16(y, ldy, C + (int64_t) t0 * N + n0, N, tt, n, stream);
+                else nano_f32_rows_to_bf16(y, ldy, C + (int64_t) t0 * N + n0, N, tt, n, stream, act);
             }
         }
     }
@@ -5779,3 +5874,8 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
 }
 
 }  // namespace strata::nano::nk
+namespace strata::nano {
+void act16_rows(const float* in, uint16_t* out, int64_t n, void* stream) {
+    if (n > 0) nk::k_nano_f32_to_bf16_2d<<<dim3((unsigned) ((n + 255) / 256), 1), 256, 0, (cudaStream_t) stream>>>(in, n, reinterpret_cast<__nv_bfloat16*>(out), n, 1, (int) n, 0.0f, nk::nano_act_f16());
+}
+}  // namespace strata::nano

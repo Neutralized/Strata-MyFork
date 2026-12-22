@@ -20,6 +20,7 @@
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
 #include "strata/kernels/cpu/pool_quant.hpp"
 
+#include "strata/nano/f32_mid.hpp"
 #include <algorithm>
 #include <cmath>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -584,7 +585,8 @@ inline float mx_bf16_round(float x) noexcept {   // UP's bf16_round_f32
 inline float mx_clamped_relu2(float x) noexcept {   // UP's clamped_relu2_scalar, clamp 16
     if (x <= 0.0f) return 0.0f;
     float c = kNanoActClamp * std::tanh(x / kNanoActClamp);
-    c = mx_bf16_round(c);
+    if (!strata::nano::f32_mid()) c = mx_bf16_round(c);
+    if (strata::nano::g_act_f16) return c * c;   // fp16 rows on the cards (f32_mid.hpp): here the row is F32 anyway, so it is not rounded
     return c > 0.0f ? mx_bf16_round(c * c) : 0.0f;
 }
 
@@ -727,6 +729,7 @@ MX_AVX2 void mx_row_multi_inv_avx2(const uint8_t* row, const float* const* x, in
 // degree 13 / 6 (a few ulp off std::tanh), which the rounding to bf16 hides unless the 16 dropped bits lie within 64 of the
 // tie - those values take the scalar function.  Checked against it on every positive float up to 1e6; above 7.9 * 16 tanh is 1.
 MX_AVX2 void mx_clamped_relu2_avx2(float* v, int n) noexcept {
+    const bool mid = strata::nano::f32_mid(), wide = strata::nano::g_act_f16;
     const __m256 zero = _mm256_setzero_ps();
     const __m256i one = _mm256_set1_epi32(1), half = _mm256_set1_epi32(0x7FFF), low = _mm256_set1_epi32(0xFFFF);
     const __m256i high = _mm256_set1_epi32((int) 0xFFFF0000u);
@@ -756,13 +759,21 @@ MX_AVX2 void mx_clamped_relu2_avx2(float* v, int n) noexcept {
         const __m256i u = _mm256_castps_si256(_mm256_mul_ps(_mm256_set1_ps(kNanoActClamp), _mm256_div_ps(p, q)));
         const __m256i off = _mm256_abs_epi32(_mm256_sub_epi32(_mm256_and_si256(u, low), _mm256_set1_epi32(0x8000)));
         int near_tie = _mm256_movemask_ps(_mm256_and_ps(pos, _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(64), off))));
-        const __m256 c = _mm256_castsi256_ps(round_bf16(u));
-        const __m256i sq = round_bf16(_mm256_castps_si256(_mm256_mul_ps(c, c)));
+        if (mid) near_tie = 0;   // one rounding, at the end: a value on its edge may take the other neighbour, as on the cards
+        const __m256 c = _mm256_castsi256_ps(mid ? u : round_bf16(u));
+        const __m256i sq0 = _mm256_castps_si256(_mm256_mul_ps(c, c)), sq = wide ? sq0 : round_bf16(sq0);
         alignas(32) float in_s[8];
         if (near_tie != 0) _mm256_store_ps(in_s, in);
         _mm256_storeu_ps(v + i, _mm256_and_ps(_mm256_castsi256_ps(sq), pos));
         for (int k = 0; near_tie != 0; ++k, near_tie >>= 1)
             if (near_tie & 1) v[i + k] = mx_clamped_relu2(in_s[k]);
+    }
+    if (mid && i < n) {   // the last n % 8 through the same eight lanes: a value must not depend on where the pool cut the rows
+        alignas(32) float tail[8] = {};
+        std::memcpy(tail, v + i, sizeof(float) * (size_t) (n - i));
+        mx_clamped_relu2_avx2(tail, 8);
+        std::memcpy(v + i, tail, sizeof(float) * (size_t) (n - i));
+        return;
     }
     for (; i < n; ++i) v[i] = mx_clamped_relu2(v[i]);
 }

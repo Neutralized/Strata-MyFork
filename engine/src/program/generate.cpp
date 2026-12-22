@@ -1,3 +1,4 @@
+#include "strata/nano/f32_mid.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/nano/entry.hpp"
 #include "strata/nano/scratch.hpp"
@@ -5352,6 +5353,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::fprintf(stderr, "strata-nano: K/V cache format %s\n", strata::nano::g_kv_f16 ? "fp16" : "bf16");
+    // STRATA_NANO_ACT_F16=0: the rows between the kernels in bf16 again (f32_mid.hpp g_act_f16)
+    if (const char* e = std::getenv("STRATA_NANO_ACT_F16"); e == nullptr || e[0] != '0') (void) strata::nano::set_act_f16(true);
+    std::fprintf(stderr, "strata-nano: activations %s, layer updates %s\n", strata::nano::g_act_f16 ? "fp16" : "bf16", strata::nano::f32_mid() ? "F32" : "bf16");
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
@@ -14959,6 +14963,7 @@ int main(int argc, char** argv) {
                 c.backend = "cuda";
 #endif
                 c.kv = strata::nano::g_kv_f16 ? "nano-fp16" : o.kv;   // bf16 keeps its old word (and its saved files)
+                if (strata::nano::g_act_f16) c.kv += "-act16";   // the saved convolution state is fp16
                 c.max_context = o.max_context;
                 c.kv_resident = o.kv_resident;
                 c.mtp_window = o.mtp.empty() ? -1 : o.mtp_window;
