@@ -45,7 +45,23 @@ bool hip_device_is_wmma(int dev) {
 //    Y[t, n] = beta * Y[t, n] + sum_k X[t, k] * W[n, k]
 // ===========================================================================
 
-template <typename ElemT>
+#if STRATA_HIP_UNSLOTH_HAS_WMMA
+// 8 accumulated values of one column of Y, a row pointer advanced.  ADD: Y = beta * Y + acc; else Y is written only.
+template <bool ADD>
+__device__ __forceinline__ void hip_store_acc(float* __restrict__ Y, int64_t ldy, int m_base, int hi, int64_t rows, const f32x8_t& acc, float beta) {
+    float* dst = Y + static_cast<int64_t>(m_base + wmma_d_row(0, hi)) * ldy;
+    const int64_t step = (wmma_d_row(1, hi) - wmma_d_row(0, hi)) * ldy;   // (d_row is linear in its first argument)
+#pragma unroll
+    for (int i = 0; i < 8; ++i, dst += step) {
+        if (m_base + wmma_d_row(i, hi) < rows) {
+            if constexpr (ADD) *dst = beta * (*dst) + acc[i];
+            else *dst = acc[i];
+        }
+    }
+}
+#endif
+
+template <typename ElemT, bool ADD>
 __global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
@@ -76,23 +92,14 @@ __global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
     }
 
     const int out_n = n_tile + l16;
-    if (out_n < N) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int out_m = m_tile + wmma_d_row(i, hi);
-            if (out_m < T) {
-                float* dst = Y + static_cast<int64_t>(out_m) * ldy + out_n;
-                *dst = (beta == 0.0f) ? acc[i] : (beta * (*dst) + acc[i]);
-            }
-        }
-    }
+    if (out_n < N) hip_store_acc<ADD>(Y + out_n, ldy, m_tile, hi, T, acc, beta);
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y;
     (void) T; (void) N; (void) K; (void) ldy; (void) beta;
 #endif
 }
 
-template <typename ElemT>
+template <typename ElemT, bool ADD>
 __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
@@ -162,16 +169,7 @@ __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
     const int m_base = m_tile + wave * 16;
     auto store_c = [&](const f32x8_t& acc, int n_base) {
         const int out_n = n_base + l16;
-        if (out_n < N) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int out_m = m_base + wmma_d_row(i, hi);
-                if (out_m < T) {
-                    float* dst = Y + static_cast<int64_t>(out_m) * ldy + out_n;
-                    *dst = (beta == 0.0f) ? acc[i] : (beta * (*dst) + acc[i]);
-                }
-            }
-        }
+        if (out_n < N) hip_store_acc<ADD>(Y + out_n, ldy, m_base, hi, T, acc, beta);
     };
     store_c(c0, n_tile + 0);
     store_c(c1, n_tile + 16);
@@ -185,11 +183,11 @@ __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
 
 // High-throughput 128 x 128, BK = 64, 8-wave (256 threads), grouped-tile order, register-prefetched
 // prefill GEMM supporting BOTH gfx11* and gfx12* for FP16 and BF16.
-template <typename ElemT>
+template <typename ElemT, bool ADD>
 __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
-    float* __restrict__ Y, int M, int N, int K, int64_t ldy, int accumulate) {
+    float* __restrict__ Y, int M, int N, int K, int64_t ldy) {   // ADD: Y += the product
 #if STRATA_HIP_UNSLOTH_HAS_WMMA
     using Traits = WmmaWave32<ElemT>;
     using frag_t = typename Traits::frag_t;
@@ -210,13 +208,12 @@ __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
 
     const int num_m = (M + BM - 1) / BM;
     const int num_n = (N + BN - 1) / BN;
-    const int b = static_cast<int>(blockIdx.x);
-    const int group = b / (GM * num_n);
-    const int first_m = group * GM;
-    const int gsize = min(GM, num_m - first_m);
-    const int rem = b % (GM * num_n);
-    const int m0 = (first_m + rem % gsize) * BM;
-    const int n0 = (rem / gsize) * BN;
+    const unsigned b = blockIdx.x, per = static_cast<unsigned>(GM * num_n), group = b / per, rem = b - group * per;
+    const int first_m = static_cast<int>(group) * GM;
+    const unsigned gsize = static_cast<unsigned>(min(GM, num_m - first_m));
+    const unsigned rn = gsize == GM ? rem / GM : rem / gsize;   // a whole group: a shift
+    const int m0 = (first_m + static_cast<int>(rem - rn * gsize)) * BM;
+    const int n0 = static_cast<int>(rn) * BN;
 
     const int sr = tid >> 3;  // 0..31
     const int sq = tid & 7;   // 0..7 (8 x 8 = 64 elems)
@@ -296,20 +293,12 @@ __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int n = n0 + 32 * wn + 16 * j + l16;
-            if (n >= N) continue;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
-                if (m < M) {
-                    float* dst = Y + static_cast<int64_t>(m) * ldy + n;
-                    *dst = accumulate ? (*dst + acc[i][j][e]) : acc[i][j][e];
-                }
-            }
+            if (n < N) hip_store_acc<ADD>(Y + n, ldy, m0 + 64 * wm + 16 * i, hi, M, acc[i][j], 1.0f);
         }
     }
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y;
-    (void) M; (void) N; (void) K; (void) ldy; (void) accumulate;
+    (void) M; (void) N; (void) K; (void) ldy;
 #endif
 }
 
@@ -332,15 +321,16 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
 
     if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30)) {
         const unsigned grid = static_cast<unsigned>(((T + 127) / 128) * ((N + 127) / 128));
-        hip_wmma_gemm_128x128_bk64<ElemT><<<grid, 256, 0, s>>>(
-            Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
-            ldy, beta == 1.0f ? 1 : 0);
+        const auto k = beta == 0.0f ? hip_wmma_gemm_128x128_bk64<ElemT, false> : hip_wmma_gemm_128x128_bk64<ElemT, true>;
+        k<<<grid, 256, 0, s>>>(Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy);
     } else if (T >= 32 && N >= 32) {
         dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((T + 63) / 64), 1);
-        hip_wmma_gemm_64x64_4w<ElemT><<<grid, 128, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
+        const auto k = beta == 0.0f ? hip_wmma_gemm_64x64_4w<ElemT, false> : hip_wmma_gemm_64x64_4w<ElemT, true>;
+        k<<<grid, 128, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     } else {
         dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>((T + 15) / 16), 1);
-        hip_wmma_gemm_16x16_1w<ElemT><<<grid, 32, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
+        const auto k = beta == 0.0f ? hip_wmma_gemm_16x16_1w<ElemT, false> : hip_wmma_gemm_16x16_1w<ElemT, true>;
+        k<<<grid, 32, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     }
     return hipGetLastError() == hipSuccess;
 }
