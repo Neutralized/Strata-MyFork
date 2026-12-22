@@ -7,6 +7,7 @@
 #include "strata/core/token_list.hpp"
 #include "strata/core/window_groups.hpp"
 #include "strata/nano/act16.hpp"
+#include "strata/nano/load_convert.hpp"
 #include "strata/platform/tick.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -620,6 +621,118 @@ void test_tick() {
     check(std::fabs(t / s - 1.0) < 2e-3, "tick_ns runs at steady_clock's rate");
     check(strata::platform::elapsed_ns(strata::platform::tick_ns() + 1'000'000'000) > 1ull << 62, "a counter that went back reads as long ago");
 }
+
+// ---- the load's conversions (load_convert.hpp) against nano_weights.cu's loops as they were
+uint16_t old_f32_to_bf16_rn(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t) (u >> 16);
+}
+float old_fp16_to_f32(uint16_t h) {
+    const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu;
+    uint32_t u = 0;
+    if (e == 0) {
+        if (m != 0) {
+            uint32_t mm = m;
+            int shift = -14;
+            while ((mm & 0x0400u) == 0) { mm <<= 1; --shift; }
+            u = s | ((uint32_t) (shift + 127) << 23) | ((mm & 0x03FFu) << 13);
+        } else {
+            u = s;
+        }
+    } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+void test_load() {
+    namespace load = strata::nano::load;
+    {   // every fp16 value, from an odd address
+        std::vector<uint8_t> in(1 + 65536 * 2);
+        for (uint32_t i = 0; i < 65536; ++i) { const uint16_t h = (uint16_t) i; std::memcpy(&in[1 + 2 * i], &h, 2); }
+        std::vector<float> a(65536), b(65536);
+        for (uint32_t i = 0; i < 65536; ++i) { uint16_t h; std::memcpy(&h, &in[1 + 2 * i], 2); a[i] = old_fp16_to_f32(h); }
+        load::fp16_rows(in.data() + 1, 65536, b.data());
+        check(same_bits(a, b), "fp16_rows: all values");
+        for (uint32_t i = 0; i < 65536; ++i) { const float f = load::fp16_to_f32((uint16_t) i); check(std::memcmp(&f, &a[i], 4) == 0, "fp16_to_f32"); }
+    }
+    {   // F32 patterns: every 251st (--full: all)
+        const uint64_t step = g_full ? 1 : 251;
+        std::vector<float> in(4096);
+        std::vector<uint16_t> a(4096), b(4096);
+        for (uint64_t v = 0; v < (1ull << 32); v += step * 4096) {
+            for (size_t i = 0; i < 4096; ++i) { const uint32_t u = (uint32_t) (v + i * step); std::memcpy(&in[i], &u, 4); a[i] = old_f32_to_bf16_rn(in[i]); }
+            load::bf16_rows(in.data(), 4096, b.data());
+            check(same_bits(a, b), "bf16_rows: F32 patterns");
+        }
+    }
+    for (int it = 0; it < 20000; ++it) {   // lengths, tails, unaligned, and the exactness test
+        const size_t n = (size_t) pick(0, 70), off = (size_t) pick(0, 3);
+        std::vector<uint8_t> in(off + n * 4 + 1);
+        for (auto& x : in) x = (uint8_t) rng();
+        std::vector<float> fa(n + 1, 7.0f), fb(n + 1, 7.0f), v(n);
+        for (size_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, &in[off + 2 * i], 2); fa[i] = old_fp16_to_f32(h); v[i] = any_float(); }
+        load::fp16_rows(in.data() + off, n, fb.data());
+        check(same_bits(fa, fb), "fp16_rows");
+        std::vector<uint16_t> a(n + 1, 7), b(n + 1, 7);
+        for (size_t i = 0; i < n; ++i) a[i] = old_f32_to_bf16_rn(v[i]);
+        load::bf16_rows(v.data(), n, b.data());
+        check(same_bits(a, b), "bf16_rows");
+        for (size_t i = 0; i < n; ++i) { in[off + 4 * i] = 0; in[off + 4 * i + 1] = 0; }
+        if (it % 2 && n > 0) in[off + 4 * (size_t) pick(0, (int64_t) n - 1) + (size_t) pick(0, 1)] = (uint8_t) (1u << (rng() % 8));
+        bool old_ok = true;
+        std::vector<uint16_t> c(n + 1, 7), d(n + 1, 7);
+        for (size_t i = 0; i < n && old_ok; ++i) {
+            uint32_t u;
+            std::memcpy(&u, &in[off + 4 * i], 4);
+            if (u & 0xFFFFu) old_ok = false;
+            else c[i] = (uint16_t) (u >> 16);
+        }
+        const bool ok = load::bf16_exact_rows(in.data() + off, n, d.data());
+        check(ok == old_ok && (!ok || same_bits(c, d)), "bf16_exact_rows");
+    }
+}
+
+// ---- a prompt call's CPU rows (prefill.cpp begin_cb): the packed rows and their places against every row at its entry
+void test_packed() {
+    for (int it = 0; it < 3000; ++it) {
+        const int E = 512, K = 10, T = (int) pick(1, it % 20 == 0 ? 4096 : 200), ne = T * K;
+        std::vector<int32_t> ids, cnt(E, 0), off(E + 1, 0), order((size_t) ne);
+        for (int i = 0; i < ne; ++i) ids.push_back((int32_t) (rng() % 3 ? pick(0, E - 1) : pick(0, 20)));
+        for (int32_t e : ids) ++cnt[(size_t) e];
+        for (int e = 0; e < E; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
+        std::vector<int32_t> at(off.begin(), off.end() - 1), used;
+        for (int i = 0; i < ne; ++i) order[(size_t) at[(size_t) ids[(size_t) i]]++] = i;
+        std::vector<char> cpu(E, 0);
+        const int share = (int) pick(0, 4);   // 0: no expert, 4: every expert
+        for (int e = 0; e < E; ++e) if (cnt[(size_t) e] > 0) { used.push_back(e); cpu[(size_t) e] = share == 4 || (int) (rng() % 4) < share; }
+        auto value = [&](int ent) { return (int32_t) (ent * 7 + 3); };   // what the pool computes for an entry
+        std::vector<int32_t> before((size_t) ne, -1), now((size_t) ne, -1), edst((size_t) ne, -1), packed((size_t) ne, -1);
+        int ei = 0, ec, k = 0;
+        for (int32_t e : used) if (!cpu[(size_t) e]) for (int32_t q = off[(size_t) e]; q < off[(size_t) e + 1]; ++q) edst[(size_t) ei++] = order[(size_t) q];
+        ec = ei;
+        for (int32_t e : used) if (cpu[(size_t) e]) for (int32_t q = off[(size_t) e]; q < off[(size_t) e + 1]; ++q) edst[(size_t) ec++] = order[(size_t) q];
+        for (int32_t e : used) {   // the job list: groups of up to 8 entries
+            if (!cpu[(size_t) e]) continue;
+            for (int32_t a = off[(size_t) e]; a < off[(size_t) e + 1]; a += 8)
+                for (int r = 0; r < std::min(8, off[(size_t) e + 1] - a); ++r) {
+                    const int ent = order[(size_t) (a + r)];
+                    before[(size_t) ent] = value(ent);
+                    packed[(size_t) k++] = value(ent);
+                }
+        }
+        check(ec == ne && k == ec - ei, "packed: every entry has one place");
+        for (int i = 0; i < k; ++i) now[(size_t) edst[(size_t) (ei + i)]] = packed[(size_t) i];
+        check(same_bits(before, now), "packed: the rows at their entries");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -631,7 +744,7 @@ int main(int argc, char** argv) {
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
         {"q8row", test_q8_row}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
-        {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking},
+        {"load", test_load}, {"packed", test_packed}, {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking},
     };
     for (const auto& p : parts) {
         if (!only.empty() && only != p.name) continue;
