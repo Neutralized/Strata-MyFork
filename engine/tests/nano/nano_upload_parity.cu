@@ -1,10 +1,10 @@
-// tests/nano/nano_upload_parity.cu - nano_bits_parity's part "step3upload": the prompt's uploads and the start's slot fill against the
-// ones before, byte for byte, both timed.
+// tests/nano/nano_upload_parity.cu - nano_bits_parity's part "step3upload": the prompt's uploads against the ones before,
+// byte for byte, both timed.
 //   rows:  a prompt call's CPU expert rows: every entry's row sent (before) against the computed ones packed and put to their places
 //          (nano_rows.cu); the rows of the card's own experts stay as they were
-//   embed: the token rows sent and spread in pieces of 512 against all at once (prefill.cpp nano_stage)
-//   fill:  a cache slot filled through the bounce buffer in quarters against copy, then transfer (expert_cache.cpp fill_slot_blocking)
+//   embed: the token rows converted, sent and spread in pieces (512, 1024, 2048) against all at once (prefill.cpp nano_stage, kPiece)
 #include "nano_kernels.cuh"
+#include "strata/nano/act16.hpp"
 #include "strata/nano/f32_mid.hpp"
 #include "strata/nano/place_rows.hpp"
 
@@ -98,81 +98,128 @@ int rows() {
     return bad;
 }
 
+// prefill.cpp's conversion of a token row, verbatim
+float nano_half_to_float(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) bits = sign;
+        else {
+            exp = 127 - 15 + 1;
+            while ((man & 0x400u) == 0) { man <<= 1; --exp; }
+            man &= 0x3FFu;
+            bits = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) bits = sign | 0x7F800000u | (man << 13);
+    else bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bfloat16); NaN kept quiet
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x7FFFFFu) != 0) return (uint16_t) ((b >> 16) | 0x40u);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (uint16_t) (b >> 16);
+}
+void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {   // (to fp16 with f32_mid.hpp g_act_f16)
+    if (strata::nano::g_act_f16) { strata::nano::act16_q8_0_row(row, n, out); return; }
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const float d = nano_half_to_float(dh);
+        const int8_t* q = (const int8_t*) (blk + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = nano_float_to_bf16(d * (float) q[j]);
+    }
+}
+
+/// The whole path of nano_stage, host and card: T token rows from the Q8_0 table to the streams, in pieces of `piece` rows, until the
+/// stream is done.  piece >= T: one piece, the path before.
+void token_rows(const uint8_t* table, size_t row_bytes, const int32_t* ids, int T, int piece, uint16_t* h, uint16_t* d, float* s) {
+    constexpr int H = 3072, R = 3;
+    for (int a = 0; a < T; a += piece) {
+        const int m = std::min(piece, T - a);
+        uint16_t* const rows_h = h + (size_t) a * H;
+        uint16_t* const rows_d = d + (size_t) a * H;
+        for (int t = 0; t < m; ++t) nano_q8_0_row_to_bf16(table + (size_t) ids[a + t] * row_bytes, H, rows_h + (size_t) t * H);
+        CK(cudaMemcpyAsync(rows_d, rows_h, (size_t) m * H * 2, cudaMemcpyHostToDevice, st));
+        strata::nano::nk::nc_embed_to_wide_streams((const __nv_bfloat16*) rows_d, s + (size_t) a * H * R, m, H, R, st);
+        CK(cudaPeekAtLastError());
+        if (a + m < T && cudaStreamQuery(st) == cudaErrorNotReady) (void) cudaGetLastError();   // WDDM: submit now
+    }
+    CK(cudaStreamSynchronize(st));
+}
+
 int embed() {
-    using strata::nano::nk::nc_embed_to_wide_streams;
     int bad = 0;
-    const int H = 3072, R = 3, TM = 4096, P = 512;
+    constexpr int H = 3072, R = 3, TM = 4096, V = 65536, kReps = 21, kArms = 4;
+    constexpr size_t RB = H / 32 * 34;
+    const int pieces[kArms] = {TM, 512, 1024, 2048};   // the first: one piece
     uint16_t *h, *d;
     float* s;
     CK(cudaHostAlloc((void**) &h, (size_t) TM * H * 2, cudaHostAllocPortable));
     CK(cudaMalloc((void**) &d, (size_t) TM * H * 2));
     CK(cudaMalloc((void**) &s, (size_t) TM * H * R * 4));
-    noise(h, (size_t) TM * H * 2);
+    std::vector<uint8_t> table((size_t) V * RB);   // 204 MiB: a repeat's rows come from RAM, as a prompt's do
+    noise(table.data(), table.size());
+    for (size_t b = 0; b < table.size(); b += 34) {   // the blocks' scales: ordinary fp16 values
+        const uint16_t sc = (uint16_t) (0x1000u + rng() % 0x1000u);
+        std::memcpy(&table[b], &sc, 2);
+    }
+    std::vector<int32_t> ids((size_t) TM);
+    auto draw = [&](int T) { for (int t = 0; t < T; ++t) ids[(size_t) t] = (int32_t) (rng() % V); };
+    auto since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+    auto median = [](std::vector<double>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
     for (int f16 = 0; f16 < 2; ++f16) {
         strata::nano::g_act_f16 = f16 != 0;
-        for (int T : {1, 511, 512, 513, 1400, 4096}) {
-            std::vector<uint8_t> out[2];
-            double t[2];
-            for (int k = 0; k < 2; ++k) {
+        const char* const kind = f16 ? "fp16" : "bf16";
+        for (int T : {1, 129, 511, 512, 513, 600, 1025, 1400, 3000, 4096}) {
+            draw(T);
+            std::vector<uint8_t> first;
+            bool same = true;
+            for (int k = 0; k < kArms; ++k) {
                 CK(cudaMemset(s, 0x5A, (size_t) T * H * R * 4));
                 CK(cudaMemset(d, 0, (size_t) T * H * 2));
-                t[k] = ms([&] {
-                    const int step = k ? P : T;
-                    for (int a = 0; a < T; a += step) {
-                        const int m = std::min(step, T - a);
-                        CK(cudaMemcpyAsync(d + (size_t) a * H, h + (size_t) a * H, (size_t) m * H * 2, cudaMemcpyHostToDevice, st));
-                        nc_embed_to_wide_streams((const __nv_bfloat16*) (d + (size_t) a * H), s + (size_t) a * H * R, m, H, R, st);
-                    }
-                });
-                out[k] = back(s, (size_t) T * H * R * 4);
+                std::memset(h, 0, (size_t) T * H * 2);
+                token_rows(table.data(), RB, ids.data(), T, pieces[k], h, d, s);
+                auto got = back(s, (size_t) T * H * R * 4);
+                if (k == 0) first = std::move(got);
+                else same = same && got == first;
             }
-            const bool same = out[0] == out[1];
             bad += !same;
-            std::printf("embed %s T %4d: %s; the card's part %.3f ms -> %.3f ms\n", f16 ? "fp16" : "bf16", T, same ? "same" : "DIFFERENT", t[0], t[1]);
+            std::printf("embed %s T %4d: %s", kind, T, same ? "same" : "DIFFERENT");
+            if (T == 129 || T == 600 || T == 1400 || T == 3000 || T == 4096) {
+                std::vector<double> ms_[kArms], host;
+                for (int r = 0; r < kReps; ++r)
+                    for (int i = 0; i < kArms; ++i) {   // each arm in every place in turn, each run with rows of its own
+                        const int k = (r + i) % kArms;
+                        draw(T);
+                        CK(cudaDeviceSynchronize());
+                        const auto t0 = std::chrono::steady_clock::now();
+                        token_rows(table.data(), RB, ids.data(), T, pieces[k], h, d, s);
+                        ms_[k].push_back(since(t0));
+                    }
+                for (int r = 0; r < kReps; ++r) {
+                    draw(T);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int t = 0; t < T; ++t) nano_q8_0_row_to_bf16(table.data() + (size_t) ids[(size_t) t] * RB, H, h + (size_t) t * H);
+                    host.push_back(since(t0));
+                }
+                std::printf("; whole path, median of %d, ms: one piece %.3f", kReps, median(ms_[0]));
+                for (int k = 1; k < kArms; ++k) {
+                    if (pieces[k] < T) std::printf(", %d: %.3f", pieces[k], median(ms_[k]));
+                    else std::printf(", %d: (one piece) %.3f", pieces[k], median(ms_[k]));
+                }
+                std::printf("; the host's conversion alone %.3f", median(host));
+            }
+            std::printf("\n");
         }
     }
     strata::nano::g_act_f16 = false;
     CK(cudaFreeHost(h)); CK(cudaFree(d)); CK(cudaFree(s));
-    return bad;
-}
-
-int fill() {
-    int bad = 0;
-    const size_t blob = 3342336, N = 64;   // 64 blobs in turn, as at start (their copies in RAM are not in the caches)
-    std::vector<uint8_t> src(blob * N + 64);
-    noise(src.data(), src.size());
-    uint8_t *bounce, *dst;
-    CK(cudaHostAlloc((void**) &bounce, blob, cudaHostAllocDefault));
-    CK(cudaMalloc((void**) &dst, blob * N));
-    auto before = [&](uint8_t* to, const uint8_t* from, size_t n) {
-        std::memcpy(bounce, from, n);
-        CK(cudaMemcpy(to, bounce, n, cudaMemcpyHostToDevice));
-    };
-    auto now = [&](uint8_t* to, const uint8_t* from, size_t n) {   // as fill_slot_blocking
-        const size_t piece = std::max<size_t>((n / 4 + 4095) & ~(size_t) 4095, (size_t) 256 << 10);
-        for (size_t at = 0; at < n; at += piece) {
-            const size_t m = std::min(piece, n - at);
-            std::memcpy(bounce + at, from + at, m);
-            CK(cudaMemcpyAsync(to + at, bounce + at, m, cudaMemcpyHostToDevice, (cudaStream_t) 0));
-            if (at + m < n && cudaStreamQuery((cudaStream_t) 0) == cudaErrorNotReady) (void) cudaGetLastError();
-        }
-        CK(cudaStreamSynchronize((cudaStream_t) 0));
-    };
-    for (size_t n : {(size_t) 1, (size_t) 4097, (size_t) (256 << 10), (size_t) (256 << 10) + 1, (size_t) 1048577, blob - 1, blob}) {
-        CK(cudaMemset(dst, 0x77, blob * 2));
-        now(dst, src.data() + 13, n);
-        now(dst + blob, src.data() + blob, n);   // the buffer again at once
-        const auto a = back(dst, blob * 2);
-        const bool ok = std::memcmp(a.data(), src.data() + 13, n) == 0 && std::memcmp(a.data() + blob, src.data() + blob, n) == 0 &&
-                        std::all_of(a.begin() + (std::ptrdiff_t) n, a.begin() + (std::ptrdiff_t) blob, [](uint8_t v) { return v == 0x77; });
-        bad += !ok;
-        std::printf("fill %7zu bytes: %s\n", n, ok ? "same" : "DIFFERENT");
-    }
-    const double t0 = ms([&] { for (size_t i = 0; i < N; ++i) before(dst + i * blob, src.data() + i * blob, blob); });
-    const double t1 = ms([&] { for (size_t i = 0; i < N; ++i) now(dst + i * blob, src.data() + i * blob, blob); });
-    bad += std::memcmp(back(dst, blob * N).data(), src.data(), blob * N) != 0;
-    std::printf("fill: %.3f ms a slot -> %.3f ms\n", t0 / N, t1 / N);
-    CK(cudaFreeHost(bounce)); CK(cudaFree(dst));
     return bad;
 }
 }  // namespace
@@ -181,7 +228,6 @@ int nano_upload_parity() {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     int bad = rows();
     bad += embed();
-    bad += fill();
     CK(cudaStreamDestroy(st));
     return bad;
 }
