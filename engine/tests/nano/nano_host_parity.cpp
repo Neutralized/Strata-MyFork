@@ -178,6 +178,85 @@ void test_widen() {
     check(std::memcmp(a.data(), b.data(), (h.size() / 768) * 768 * 4) == 0, "act16_widen by rows");
 }
 
+// ---- a Q8_0 row to fp16: the scalar path (d * q, float_to_half) is the reference; every scale, every code
+void test_q8_row() {
+    using namespace strata::nano;
+    constexpr int N = 128;
+    std::vector<uint8_t> row(N / 32 * 34);
+    uint16_t want[N], got[N + 8];
+    for (int it = 0; it < 65536 + 20000; ++it) {
+        for (auto& b : row) b = (uint8_t) rng();
+        for (int b = 0; b < N / 32; ++b) {
+            uint16_t s = it < 65536 ? (uint16_t) it : (uint16_t) (rng() % 0x5C00 | (rng() % 2 ? 0x8000 : 0));   // every code; then a usual row
+            if (it < 65536 && b != it % 4) s = (uint16_t) (rng() % 0x5C00);   // with one unusual block among usual ones
+            if (it >= 80000 && b == N / 32 - 1) s = (uint16_t) (0x5C00 + rng() % 0x2400);   // the last block alone
+            std::memcpy(row.data() + b * 34, &s, 2);
+        }
+        for (int b = 0; b < N / 32; ++b) {
+            uint16_t s;
+            std::memcpy(&s, row.data() + b * 34, 2);
+            for (int j = 0; j < 32; ++j) want[b * 32 + j] = float_to_half(half_to_float(s) * (float) (int8_t) row[(size_t) (b * 34 + 2 + j)]);
+        }
+        std::memset(got, 0xAB, sizeof got);
+        act16_q8_0_row(row.data(), N, got);
+        bool ok = got[N] == 0xABAB;
+        for (int i = 0; i < N; ++i) ok = ok && got[i] == want[i];
+        check(ok, "act16_q8_0_row");
+    }
+}
+
+// ---- F32 to fp16 by eight: against float_to_half, over the floats' bit patterns (all of them with --full)
+bool g_full = false;
+void test_narrow() {
+    using namespace strata::nano;
+    const uint64_t step = g_full ? 1 : 97;
+    float in[4096];
+    uint16_t out[4096];
+    size_t k = 0;
+    auto flush = [&](size_t n) {
+        act16_narrow(in, n, out);
+        for (size_t i = 0; i < n; ++i) if (out[i] != float_to_half(in[i])) { check(false, "act16_narrow"); break; }
+    };
+    for (uint64_t b = 0; b < 1ull << 32; b += step) {
+        const uint32_t u = (uint32_t) b;
+        std::memcpy(&in[k++], &u, 4);
+        if (k == 4096) { flush(k); k = 0; }
+    }
+    if (k > 0) flush(k);
+    for (size_t n : {1, 7, 8, 15, 768}) { for (size_t i = 0; i < n; ++i) in[i] = any_float(); flush(n); }
+}
+
+// ---- a prompt layer's entries by expert, and the experts it uses (prefill.cpp begin_cb)
+void test_prompt_groups() {
+    constexpr int kE = 512, kK = 10;
+    std::vector<int32_t> at, used;
+    for (int it = 0; it < 400; ++it) {
+        const int64_t ne = pick(1, 600) * kK;
+        std::vector<int32_t> ids((size_t) ne);
+        const int64_t range = it % 3 == 0 ? pick(1, 20) : kE;
+        for (auto& e : ids) e = (int32_t) pick(0, range - 1);
+        if (it % 7 == 0) ids[(size_t) pick(0, ne - 1)] = rng() % 2 ? -1 : kE;
+        std::vector<int32_t> cnt0(kE, 0), off0(kE + 1, 0), order0((size_t) ne, 0), used0;
+        bool good = true;
+        for (int64_t i = 0; i < ne && good; ++i) {
+            const int32_t e = ids[(size_t) i];
+            if (e < 0 || e >= kE) good = false; else ++cnt0[(size_t) e];
+        }
+        check((strata::core::scan::first_outside(ids.data(), (size_t) ne, kE) == (size_t) ne) == good, "the prompt's id test");
+        if (!good) continue;
+        for (int e = 0; e < kE; ++e) off0[(size_t) e + 1] = off0[(size_t) e] + cnt0[(size_t) e];
+        { std::vector<int32_t> a(off0.begin(), off0.end() - 1); for (int64_t i = 0; i < ne; ++i) order0[(size_t) a[(size_t) ids[(size_t) i]]++] = (int32_t) i; }
+        for (int e = 0; e < kE; ++e) if (cnt0[(size_t) e] != 0) used0.push_back(e);
+        std::vector<int32_t> order1((size_t) ne);
+        at.assign(off0.begin(), off0.end() - 1);
+        for (int64_t i = 0; i < ne; ++i) order1[(size_t) at[(size_t) ids[(size_t) i]]++] = (int32_t) i;
+        used.clear();
+        for (int b = 0; b < kE; b += 64)
+            strata::core::scan::each_bit(strata::core::scan::positive_bits(cnt0.data() + b, std::min(64, kE - b)), b, [&](int e) { used.push_back(e); });
+        check(order0 == order1 && used0 == used, "the prompt's grouping");
+    }
+}
+
 void test_tick() {
     const int64_t s0 = strata::platform::steady_ns(), t0 = strata::platform::tick_ns();
     int64_t last = t0;
@@ -191,9 +270,14 @@ void test_tick() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::string only = argc > 2 && std::strcmp(argv[1], "--only") == 0 ? argv[2] : "";
+    std::string only;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--full") == 0) g_full = true;
+        else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) only = argv[++i];
+    }
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
+        {"q8row", test_q8_row}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
     };
     for (const auto& p : parts) {
         if (!only.empty() && only != p.name) continue;
