@@ -564,44 +564,41 @@ __global__ void __launch_bounds__(kPlanThreads) nano_plan_kernel(const int32_t* 
                                                                  unsigned long long* __restrict__ grp_down,
                                                                  int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
                                                                  int32_t* __restrict__ ent_tok, int32_t* __restrict__ ent_dst) {
-    __shared__ int s_cnt[kPlanMaxExperts], s_ebase[kPlanMaxExperts], s_gbase[kPlanMaxExperts];
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) s_cnt[e] = 0;
+    static_assert(kPlanMaxExperts <= kPlanThreads, "a thread an expert");
+    __shared__ int s_cnt[kPlanMaxExperts], s_ebase[kPlanMaxExperts], s_ents[32], s_grps[32];
+    const int e = threadIdx.x, lane = e & 31, w = e >> 5;
+    if (e < n_expert) s_cnt[e] = 0;
     lanes::lds_barrier();
     for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
-        int e = ids[i];
-        e = e < 0 ? 0 : (e >= n_expert ? n_expert - 1 : e);
-        atomicAdd(&s_cnt[e], 1);
+        int x = ids[i];
+        x = x < 0 ? 0 : (x >= n_expert ? n_expert - 1 : x);
+        atomicAdd(&s_cnt[x], 1);
     }
     lanes::lds_barrier();
-    if (threadIdx.x == 0) {   // 512 adds: serial is cheaper than a tree here
-        int eb = 0, gb = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            s_ebase[e] = eb;
-            s_gbase[e] = gb;
-            eb += s_cnt[e];
-            gb += (s_cnt[e] + 7) >> 3;
-        }
-        grp_start[gb] = n_ent;
-        *n_groups = gb;
-    }
+    // the entries and groups of the experts before this one: within the wave, then the waves before it
+    const int c = e < n_expert ? s_cnt[e] : 0, ng = (c + 7) >> 3;
+    const int ents = (int) lanes::lane_scan((uint32_t) c, lane), grps = (int) lanes::lane_scan((uint32_t) ng, lane);
+    if (lane == 31) { s_ents[w] = ents; s_grps[w] = grps; }
     lanes::lds_barrier();
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-        const int c = s_cnt[e];
+    const uint32_t we = lanes::lane_scan((uint32_t) s_ents[lane], lane), wg = lanes::lane_scan((uint32_t) s_grps[lane], lane);
+    const int eb = ents - c + (w > 0 ? (int) lanes::lane_read(we, w - 1) : 0), gb = grps - ng + (w > 0 ? (int) lanes::lane_read(wg, w - 1) : 0);
+    if (e == 31) { grp_start[wg] = n_ent; *n_groups = (int) wg; }
+    if (e < n_expert) {
+        s_ebase[e] = eb;
         const unsigned long long up = (unsigned long long) (uintptr_t) (up_base + (size_t) e * up_stride);
         const unsigned long long dn = (unsigned long long) (uintptr_t) (down_base + (size_t) e * down_stride);
-        for (int j = 0; 8 * j < c; ++j) {
-            const int g = s_gbase[e] + j;
-            grp_up[g] = up;
-            grp_down[g] = dn;
-            grp_start[g] = s_ebase[e] + 8 * j;
+        for (int g = 0; g < ng; ++g) {
+            grp_up[gb + g] = up;
+            grp_down[gb + g] = dn;
+            grp_start[gb + g] = eb + 8 * g;
         }
     }
     lanes::lds_barrier();
     // s_ebase becomes each expert's cursor
     for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
-        int e = ids[i];
-        e = e < 0 ? 0 : (e >= n_expert ? n_expert - 1 : e);
-        const int slot = atomicAdd(&s_ebase[e], 1);
+        int x = ids[i];
+        x = x < 0 ? 0 : (x >= n_expert ? n_expert - 1 : x);
+        const int slot = atomicAdd(&s_ebase[x], 1);
         ent_tok[slot] = i / k;
         ent_dst[slot] = i;
     }

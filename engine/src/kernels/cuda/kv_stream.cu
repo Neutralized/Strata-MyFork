@@ -69,10 +69,9 @@ __device__ int block_scan(bool v, int* warp_sums, int& total) {
     const int before = lanes::lane_count(v, lane, all);
     if (lane == 0) warp_sums[w] = all;
     lanes::lds_barrier();
-    if (w == 0) warp_sums[lane] = (int) lanes::lane_scan((uint32_t) warp_sums[lane], lane);
-    lanes::lds_barrier();   // (the caller's next barrier comes before the next scan)
-    total = warp_sums[31];
-    return before + (w > 0 ? warp_sums[w - 1] : 0);
+    const uint32_t t = lanes::lane_scan((uint32_t) warp_sums[lane], lane);   // (the caller's next barrier comes before the next scan)
+    total = (int) lanes::lane_read(t, 31);
+    return before + (w > 0 ? (int) lanes::lane_read(t, w - 1) : 0);
 }
 
 // Step 1 of a resolve for one block id `b`: a hit takes this epoch and its reference bit; a missing block is claimed

@@ -61,7 +61,7 @@ __device__ __forceinline__ float nd_kvf(__nv_bfloat16 x) {
 }
 __device__ __forceinline__ uint32_t nd_key(float f) {   // nano_kernels.cu float_to_ordered_u32
     const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    return u ^ ((uint32_t) ((int32_t) u >> 31) | 0x80000000u);
 }
 }  // namespace
 

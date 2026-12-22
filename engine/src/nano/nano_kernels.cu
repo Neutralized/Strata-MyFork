@@ -4633,98 +4633,68 @@ __device__ __forceinline__ bool better_pair(float v_a, int i_a, float v_b, int i
     return (v_a > v_b) || (v_a == v_b && i_a < i_b);
 }
 
-__global__ void k_moe_router_topk_par(const float* __restrict__ logits,
+// better_pair's order as one integer: the key above, the lower id first, 0 = no candidate.  Keys are never NaN (nc_sanitize_router_key);
+// a denormal compares as 0 in these kernels.
+__device__ __forceinline__ uint64_t router_order(float ky, int32_t id) {
+    if ((__float_as_uint(ky) & 0x7F800000u) == 0u) ky = 0.0f;
+    return ((uint64_t) lanes::order_key(ky) << 32) | (uint32_t) ~id;
+}
+
+// 1 block of 256 threads per token, E <= 512, K <= 16: each warp lists the first K of its 64 experts, warp 0 merges the eight lists.  The
+// weights are the experts' own scores, summed in rank order.
+__global__ void __launch_bounds__(256) k_moe_router_topk_par(const float* __restrict__ logits,
                                       const float* __restrict__ biases,
                                       int32_t* __restrict__ topk_ids,
                                       float* __restrict__ topk_weights,
                                       int E, int K, float routed_scale,
                                       bool bias_in_score_space) {
-    // 1 block of 256 threads per token; each thread holds 2 experts in registers (E <= 512)
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid  = tid >> 5;
-    const int e0 = tid;
-    const int e1 = tid + 256;
-    // sp-micro: the router bias is a weight, requested before the PDL wait
-    float b0 = (biases && e0 < E) ? biases[e0] : 0.0f;
-    float b1 = (biases && e1 < E) ? biases[e1] : 0.0f;
-    if (nc_f32_isnan_bits(b0)) b0 = 0.0f;
-    if (nc_f32_isnan_bits(b1)) b1 = 0.0f;
-    ncpdl::trigger();
-    ncpdl::wait();
-
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const float* l_row = logits + (int64_t)t * E;
+    __shared__ float    s_sc[512];
+    __shared__ uint64_t s_top[8 * 16];
 
-    int32_t id0 = (e0 < E) ? e0 : 0x7FFFFFFF;
-    int32_t id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
-    float ky0 = -FLT_MAX, sc0 = 0.0f;
-    float ky1 = -FLT_MAX, sc1 = 0.0f;
-    if (e0 < E) {
-        float lg = l_row[e0];
-        sc0 = nc_safe_sigmoid(lg);
-        ky0 = nc_sanitize_router_key(bias_in_score_space ? (sc0 + b0) : (lg + b0));
+    uint64_t ky[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int e = tid + j * 256;
+        ky[j] = 0;
+        if (e < E) {
+            const float lg = l_row[e], sc = nc_safe_sigmoid(lg);
+            float b = biases ? biases[e] : 0.0f;
+            if (nc_f32_isnan_bits(b)) b = 0.0f;
+            ky[j] = router_order(nc_sanitize_router_key(bias_in_score_space ? (sc + b) : (lg + b)), e);
+            s_sc[e] = sc;
+        }
     }
-    if (e1 < E) {
-        float lg = l_row[e1];
-        sc1 = nc_safe_sigmoid(lg);
-        ky1 = nc_sanitize_router_key(bias_in_score_space ? (sc1 + b1) : (lg + b1));
-    }
-
-    // sp-micro: one barrier per round. Every thread reduces the 8 warp winners itself (better_pair is a total order on valid pairs, so the
-    // winner is the same as in the tree reduction), and the warp winners alternate between two smem buffers so the next round's writes cannot
-    // overtake a slow reader of this round.
-    __shared__ float   s_val[2][8];
-    __shared__ int32_t s_idx[2][8];
-    __shared__ float   s_sc[2][8];
-    __shared__ float   s_out_w[16];
-
-    float sum_w = 0.0f;
-    int32_t* ids = topk_ids + (int64_t)t * K;
-    float*   wts = topk_weights + (int64_t)t * K;
-
+    uint64_t mine = 0;   // the entry of rank `lane`
     for (int k = 0; k < K; ++k) {
-        float   bv = ky0;
-        int32_t bi = id0;
-        float   bs = sc0;
-        if (better_pair(ky1, id1, bv, bi)) { bv = ky1; bi = id1; bs = sc1; }
-
+        const uint64_t win = lanes::lane_max(ky[0] > ky[1] ? ky[0] : ky[1]);
+        if (lane == k) mine = win;
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-            float   os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
-            if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
-        }
-        const int buf = k & 1;
-        if (lane == 0) { s_val[buf][wid] = bv; s_idx[buf][wid] = bi; s_sc[buf][wid] = bs; }
-        lanes::lds_barrier();
-
-        float   wv = s_val[buf][0];
-        int32_t wi = s_idx[buf][0];
-        float   ws = s_sc[buf][0];
-        #pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            const float   ov = s_val[buf][w];
-            const int32_t oi = s_idx[buf][w];
-            if (better_pair(ov, oi, wv, wi)) { wv = ov; wi = oi; ws = s_sc[buf][w]; }
-        }
-        if (tid == 0) {
-            const bool valid_win = (wi >= 0 && wi < E);
-            ids[k] = valid_win ? wi : 0;
-            const float safe_ws = valid_win ? ws : 0.0f;
-            s_out_w[k] = safe_ws;
-            sum_w += safe_ws;
-        }
-
-        int32_t win = wi;
-        if (id0 == win) { id0 = 0x7FFFFFFF; ky0 = -FLT_MAX; sc0 = 0.0f; }
-        if (id1 == win) { id1 = 0x7FFFFFFF; ky1 = -FLT_MAX; sc1 = 0.0f; }
+        for (int j = 0; j < 2; ++j) if (ky[j] == win) ky[j] = 0;
     }
+    if (lane < K) s_top[wid * K + lane] = mine;
+    lanes::lds_barrier();
+    if (wid != 0) return;
 
-    if (tid == 0) {
-        float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
-        for (int k = 0; k < K; ++k) wts[k] = s_out_w[k] * inv;
+    uint64_t c[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) c[j] = lane + 32 * j < 8 * K ? s_top[lane + 32 * j] : 0;
+    for (int k = 0; k < K; ++k) {
+        const uint64_t a = c[0] > c[1] ? c[0] : c[1], b = c[2] > c[3] ? c[2] : c[3];
+        const uint64_t win = lanes::lane_max(a > b ? a : b);
+        if (lane == k) mine = win;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) if (c[j] == win) c[j] = 0;
+    }
+    const int32_t id = mine != 0 ? (int32_t) ~(uint32_t) mine : 0;
+    const float w = lane < K && mine != 0 ? s_sc[id] : 0.0f;
+    float sum_w = 0.0f;
+    for (int k = 0; k < K; ++k) sum_w += lanes::lane_read(w, k);
+    if (lane < K) {
+        const float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+        topk_ids[(int64_t)t * K + lane] = id;
+        topk_weights[(int64_t)t * K + lane] = w * inv;
     }
 }
 

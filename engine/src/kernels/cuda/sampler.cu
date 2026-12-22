@@ -462,12 +462,21 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
 // associative and commutative in a strict total order (two lanes never hold different candidates that compare
 // equal - an id is in one lane at most, and two sentinels are the same pair), so every lane ends with the same pair.
 __device__ __forceinline__ void warp_first(float& bv, int& bi) {
+#if STRATA_LANE_OPS_AMD
+    // the order as one integer: the value (never a NaN; -0 and +0 alike), the lower id, whether the value is -0 (no two share an id)
+    const uint32_t neg0 = __float_as_uint(bv) == 0x80000000u ? 1u : 0u;
+    const uint64_t m = lanes::lane_max(((uint64_t) lanes::order_key(bv) << 32) | ((0x7fffffffu - (uint32_t) bi) << 1) | neg0);
+    const uint32_t hi = (uint32_t) (m >> 32), lo = (uint32_t) m;
+    bi = (int) (0x7fffffffu - (lo >> 1));
+    bv = __uint_as_float(lo & 1u ? 0x80000000u : hi & 0x80000000u ? hi ^ 0x80000000u : ~hi);
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor_sync(kFullMask, bv, off);
         const int oi = __shfl_xor_sync(kFullMask, bi, off);
         take_first(bv, bi, ov, oi);
     }
+#endif
 }
 
 /// **THE TAIL ON ONE WARP, WITH `sampler_kernel`'S ARITHMETIC.**  `sel_ids` / `sel_logit` (shared, `k` entries) are
@@ -692,7 +701,7 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 
 /// **SPLIT STAGE 1: THE top_k OF EACH 4,096-LOGIT BLOCK.**  Grid (blocks per row, rows), 128 threads.  Each warp
 /// loads its 1,024 penalised logits once into registers (lane + 32 j: every load is one coalesced 128-byte line)
-/// and runs `k` warp-argmax rounds over them with the threshold of `sampler_one_block_kernel` - no shared memory
+/// and runs `k` warp-argmax rounds over them, each taking its pick out of the registers - no shared memory
 /// and no block barrier per round.  Warp 0 then merges the four warp lists into the block's list in `cand`
 /// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).
 __global__ void __launch_bounds__(kSplitWarps * 32)
@@ -744,8 +753,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
 
     __shared__ int2 wl[kSplitWarps][kSelMax];
-    float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
-    int prev_i = -1;
+    int taken = -1;   // the j of this lane's value that the round before took: it becomes -inf, which no round picks
     int i = 0;
     for (; i < k; ++i) {
         // two chains (even and odd j), each walked in ascending id with a strict `>`, so each keeps its first in
@@ -755,16 +763,17 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; j += 2) {
             const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
-            const float x0 = s[j], x1 = s[j + 1];
-            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
-            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
+            const float x0 = taken == j ? __int_as_float(0xff800000) : s[j], x1 = taken == j + 1 ? __int_as_float(0xff800000) : s[j + 1];
+            s[j] = x0;
+            s[j + 1] = x1;
+            if (x0 > b0) { b0 = x0; i0 = v0; }
+            if (x1 > b1) { b1 = x1; i1 = v1; }
         }
         take_first(b0, i0, b1, i1);
         warp_first(b0, i0);
         if (i0 >= n_vocab) break;                // the same in every lane: nothing left in these 1,024 logits
         if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
-        prev_v = b0;
-        prev_i = i0;
+        taken = ((i0 - lo) & 31) == lane ? (i0 - lo) >> 5 : -1;
     }
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
     lanes::lds_barrier();
