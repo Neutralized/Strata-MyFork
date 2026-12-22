@@ -16810,11 +16810,9 @@ int main(int argc, char** argv) {
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
-                    a_usage = drive.d.usage;
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
-                    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
-                    for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    snapshot_usage(a_usage);
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -16966,7 +16964,11 @@ int main(int argc, char** argv) {
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
-            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
+            {
+                const int32_t* const r = host_res.data();
+                uint8_t* const y = resident.data();
+                for (size_t i = 0, m = host_res.size(); i < m; ++i) y[i] = r[i] >= 0;
+            }
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
@@ -26723,8 +26725,8 @@ int main(int argc, char** argv) {
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-                std::vector<float> usnap = drive.d.usage;
-                for (float& v : drive.d.usage) v *= o.adapt_decay;
+                std::vector<float> usnap(drive.d.usage.size());
+                strata::core::scan::usage_round(drive.d.usage.data(), usnap.size(), nullptr, o.adapt_decay, usnap.data());
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);

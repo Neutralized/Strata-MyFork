@@ -3368,15 +3368,19 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     }
     std::vector<DWORD>& got = sc.got;
     got.assign(sc.req.size(), 0);
-    for (size_t q = 0; q < issued; ++q)
+    // each request's windows are copied out as soon as it is in, while the later ones still arrive (sc.order lists the windows
+    // by request); every request issued is waited for, also after a failure
+    size_t w = 0;
+    for (size_t q = 0; q < issued; ++q) {
         if (!GetOverlappedResult(sc.req[q].h, &sc.ov[q], &got[q], TRUE)) ok = false;
-    if (!ok || issued < sc.req.size()) return false;
-    for (const Window& x : sc.win) {
-        // a request may run past the end of the file: only the role's own bytes have to arrive
-        if ((uint64_t) got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+        for (; ok && w < sc.order.size() && sc.win[sc.order[w]].req == q; ++w) {
+            const Window& x = sc.win[sc.order[w]];
+            // a request may run past the end of the file: only the role's own bytes have to arrive
+            if ((uint64_t) got[q] < x.in_req + x.skip + x.n) ok = false;
+            else std::memcpy(x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, (size_t) x.n);
+        }
     }
-    return true;
+    return ok && w == sc.order.size();
 #elif defined(__linux__)
     // Linux: O_DIRECT descriptors (open_direct) and the kernel's asynchronous reads - every window of the batch is
     // queued with one io_submit before the first wait, so the drive sees the batch as one queue, as the overlapped
@@ -4428,7 +4432,9 @@ bool FileExpertSource::pin_cache_complement(
     std::vector<uint8_t> split_gpu_less;
     if (split_pin) {
         split_gpu_less.assign(offsets.size(), 0);
-        for (size_t i = 0; i < offsets.size(); ++i) split_gpu_less[i] = offsets[i] != kNoComplement;
+        const uint64_t* const off = offsets.data();
+        uint8_t* const none = split_gpu_less.data();
+        for (size_t i = 0, m = offsets.size(); i < m; ++i) none[i] = off[i] != kNoComplement;
     }
     int64_t stage_lent = 0;
     uint64_t stage_lent_bytes = 0;
@@ -6082,7 +6088,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.counts[0] = groups;
             P.counts[1] = entries;
             P.counts[2] = fetches;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::atomic_signal_fence(std::memory_order_release);   // the compiler's order; the processor's: publish's own store fence
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
