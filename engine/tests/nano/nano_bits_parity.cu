@@ -1,14 +1,14 @@
 // tests/nano/nano_bits_parity.cu - NemoChonk-Nano kernels that replace another one with the same bits: both run on the same random
-// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only head,window,end,rest (some parts) or step3 (that part alone).  Exit code 1 on a difference.
+// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 //   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
 //           over blocks against one block, and the end word: the host polls memory only and must never see the word before the data
 //   head:   the output head in two halves: read from both, the Q8_0 head's bits; the drafter's read of the upper half against the host.
 //           With --head GGUF --offset BYTES --h FILE also on a model's own head and activations
-//   step3upload: the prompt's uploads (nano_upload_parity.cu; --only step3upload, alone)
-//   step3launches:  launches joined into one against the sequence they stand for (nano_step3b_launches.cu)
-//   step3kernels, step3probe (alone): the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
+//   step3upload: the prompt's uploads (nano_upload_parity.cu)
+//   step3launches: launches joined into one against the sequence they stand for (nano_step3b_launches.cu)
+//   step3kernels, step3probe: the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
 #include "nano_kernels.cuh"
 #include "nano_planes.hpp"
@@ -275,12 +275,24 @@ int main(int argc, char** argv) {
     int dev = 1, bad = 0; std::string only = "head,window,end,rest"; const char *hg = nullptr, *hh = nullptr; long long ho = 0;
     for (int i = 1; i + 1 < argc; i += 2) if (!std::strcmp(argv[i], "--dev")) dev = std::atoi(argv[i + 1]); else if (!std::strcmp(argv[i], "--only")) only = argv[i + 1];
         else if (!std::strcmp(argv[i], "--head")) hg = argv[i + 1]; else if (!std::strcmp(argv[i], "--offset")) ho = std::atoll(argv[i + 1]); else if (!std::strcmp(argv[i], "--h")) hh = argv[i + 1];
-    auto part = [&](const char* p) { return only.find(p) != std::string::npos; };
+    std::vector<std::string> names(1);   // (cmd.exe may leave the quotes on)
+    for (char c : only) if (c == ',') names.emplace_back(); else if (c != '"' && c != ' ') names.back() += c;
+    auto part = [&](const char* p) { return std::find(names.begin(), names.end(), p) != names.end(); };
+    int group = -1;
+    for (const auto& n : names) {
+        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : 9;
+        if (g == 9 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 9 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches in one call"); return 1; }
+        group = g;
+    }
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
-    if (only.find("step3upload") != std::string::npos) { bad = nano_upload_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
-    if (only.find("step3launches") != std::string::npos) { bad = nano_step3b_launches(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
-    if (part("step3kernels") || part("step3probe")) { bad = part("step3probe") ? nano_step3b_probe() : nano_step3b_kernels(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
-    if (only.find("step3") != std::string::npos) { bad = nano_step3_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
+    if (group > 0) {
+        if (part("step3kernels")) bad += nano_step3b_kernels();
+        if (part("step3probe")) bad += nano_step3b_probe();
+        if (part("step3")) bad += nano_step3_parity();
+        if (part("step3upload")) bad += nano_upload_parity();
+        if (part("step3launches")) bad += nano_step3b_launches();
+        std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0;
+    }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     std::printf("part step3 not run (the kernels before the rewrite against now): --only step3\n");
     if (part("head")) bad += head_planes();
@@ -288,7 +300,6 @@ int main(int argc, char** argv) {
     if (part("window")) { bad += window_experts(); bad += draft_prob(); }
     if (part("end")) { bad += end_word(); bad += end_word_graph(dev, true); (void) end_word_graph(dev, false); }
     if (!part("rest")) {
-        if (!part("head") && !part("window") && !part("end") && hg == nullptr) { std::printf("--only %s: no such part\n", only.c_str()); bad = 1; }
         std::printf(bad ? "FAILED\n" : "ALL SAME BITS\n");
         return bad != 0;
     }
