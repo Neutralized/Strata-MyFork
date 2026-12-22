@@ -124,7 +124,7 @@ __device__ __forceinline__ uint32_t nc_f32x2_to_bf162_bits(float a, float b) {
 
 // NANO: the 16-bit formats of the rows between the kernels: bf16, or fp16 (nano_kv_f16 for the attention's K/V side, nano_act_f16 for the
 // activations): nearest even, the largest finite value instead of an infinity, a NaN stays one
-__device__ __forceinline__ __half nano_f32_to_half(float x) { return __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x); }
+__device__ __forceinline__ __half nano_f32_to_half(float x) { return __float2half(lanes::clamp_half(x)); }
 __device__ __forceinline__ float nano_ld16(const __nv_bfloat16* p, bool f16) {
     return f16 ? __half2float(*reinterpret_cast<const __half*>(p)) : nc_bf16_to_f32_dev(*p);
 }
@@ -148,6 +148,26 @@ __device__ __forceinline__ uint32_t nano_st162(float a, float b, bool f16) {
     memcpy(&ra, &ha, 2);
     memcpy(&rb, &hb, 2);
     return (uint32_t) ra | ((uint32_t) rb << 16);
+}
+
+// ---- The live shapes: a kernel's LIVE instance has the model's sizes and the running configuration's switches as constants
+constexpr int kLiveH = 3072;
+/// total / H (H = kLiveH when LIVE); a NaN, an infinity and what `+ eps` leaves of a tiny total come out as from the division
+template <bool LIVE>
+__device__ __forceinline__ float d_mean_sq(float total, int H) {
+#pragma clang fp reciprocal(off)
+    if constexpr (LIVE) return lanes::div_const<kLiveH>(total);
+    else return total / (float)H;
+}
+template <typename... P>
+bool nano_al16(const P*... p) { return ((reinterpret_cast<uintptr_t>(p) | ...) & 15u) == 0; }   // 16-byte loads and stores of the rows
+__device__ __forceinline__ uint4 nano_st168(const float (&v)[8], bool f16) {
+    return make_uint4(nano_st162(v[0], v[1], f16), nano_st162(v[2], v[3], f16), nano_st162(v[4], v[5], f16), nano_st162(v[6], v[7], f16));
+}
+__device__ __forceinline__ void nano_ld168(uint4 u, bool f16, float (&v)[8]) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) { const float2 p = nano_ld162(w[k], f16); v[2 * k] = p.x; v[2 * k + 1] = p.y; }
 }
 
 // ---- Device math helpers ----
@@ -257,9 +277,26 @@ __global__ void k_embed_to_wide_streams(const __nv_bfloat16* __restrict__ emb_ro
     streams[idx] = nano_ld16(emb_rows + (int64_t)t * H + h, h16);
 }
 
+// the same for 3 streams of a multiple of 8 values, 16-byte aligned: a block row per token, 8 values a thread
+__global__ void __launch_bounds__(256) k_embed_to_wide_streams8(const uint4* __restrict__ emb_rows, float4* __restrict__ streams, int H8, bool h16) {
+    const int i = (int)(blockIdx.x * 256u + threadIdx.x), t = blockIdx.y;
+    if (i >= H8) return;
+    float v[8];
+    nano_ld168(emb_rows[(int64_t)t * H8 + i], h16, v);
+    const float4 a = make_float4(v[0], v[1], v[2], v[3]), b = make_float4(v[4], v[5], v[6], v[7]);
+    float4* s = streams + (int64_t)t * 6 * H8 + 2 * i;
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) { s[2 * H8 * r] = a; s[2 * H8 * r + 1] = b; }
+}
+
 void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
                               int T, int H, int R, cudaStream_t stream) {
     int64_t total = (int64_t)T * R * H;
+    if (R == 3 && (H & 7) == 0 && T <= 65535 && nano_al16(emb_rows, streams)) {
+        k_embed_to_wide_streams8<<<dim3((unsigned)((H / 8 + 255) / 256), (unsigned)T), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(emb_rows), reinterpret_cast<float4*>(streams), H / 8, nano_act_f16());
+        return;
+    }
     k_embed_to_wide_streams<<<(int)((total + 255) / 256), 256, 0, stream>>>(emb_rows, streams, T, H, R, nano_act_f16());
 }
 
@@ -277,13 +314,17 @@ __device__ __forceinline__ void hc_update4(const __nv_bfloat16* u, int64_t i, bo
         a = nc_bf162_to_f32x2_dev(x.x); b = nc_bf162_to_f32x2_dev(x.y);
     }
 }
-__global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
+template <bool LIVE>
+constexpr int kHcParts = LIVE ? kLiveH / 4 / 256 : 6;   // the float4s of a stream a thread has
+template <bool LIVE>
+__global__ void __launch_bounds__(256) k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                                        const float* __restrict__ read_param,
                                        const __nv_bfloat16* __restrict__ norm_w,
                                        __nv_bfloat16* __restrict__ out,
                                        int H, float eps, bool prebaked,
                                        uint8_t* __restrict__ out_act_q8,
                                        size_t col_bytes, size_t dsz, unsigned mid) {
+    if constexpr (LIVE) { H = kLiveH; prebaked = true; mid = 3u; out_act_q8 = nullptr; }
     const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
@@ -297,9 +338,9 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
     uint2 wreg[6];
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         const int i = tid + k * 256;
-        wreg[k] = (i < H4) ? nw4[i] : make_uint2(0u, 0u);
+        wreg[k] = (LIVE || i < H4) ? nw4[i] : make_uint2(0u, 0u);
     }
     ncpdl::trigger();
     ncpdl::wait();  // PDL: the streams are written by earlier kernels
@@ -311,9 +352,9 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     float4 xr[6];
     float sumsq = 0.0f;
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             float4 a = st0[i];
             float4 b = st1[i];
             float4 c = st2[i];
@@ -334,15 +375,15 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     lanes::lds_barrier();
     float total = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) total = warp_reduce_sum(total);
-    if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
+    if (tid == 0) s_warp[0] = rsqrtf(d_mean_sq<LIVE>(total, H) + eps);
     lanes::lds_barrier();
     const float inv_rms = s_warp[0];
 
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             uint2 wbits = wreg[k];
             float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
             float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
@@ -413,7 +454,8 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           uint8_t* out_act_q8) {
     if (R == 3 && (H & 3) == 0 && H <= 6144) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
-        ncpdl::launch(k_wide_read_rmsnorm_v4, dim3(T), dim3(256), 0, stream,
+        const bool live = H == kLiveH && prebaked && !fuse_q8 && hc_flags() == 3u;
+        ncpdl::launch(live ? k_wide_read_rmsnorm_v4<true> : k_wide_read_rmsnorm_v4<false>, dim3(T), dim3(256), 0, stream,
             streams, d_read_param, norm_w, out, H, eps, prebaked,
             fuse_q8 ? out_act_q8 : nullptr,
             fuse_q8 ? nc_act_img_col_bytes(H) : 0,
@@ -424,17 +466,19 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
     }
 }
 
-__global__ void k_wide_write_v4(float* __restrict__ streams,
+template <bool LIVE>
+__global__ void __launch_bounds__(256) k_wide_write_v4(float* __restrict__ streams,
                                 const __nv_bfloat16* __restrict__ update,
                                 const __nv_bfloat16* __restrict__ extra_update,
                                 const float* __restrict__ write_param,
                                 const float* __restrict__ ret_param,
-                                float max_forget, int T, int H, bool prebaked, bool u32) {
+                                float max_forget, int H, bool prebaked, bool u32) {   // a block row per token, a float4 of each stream a thread
+    if constexpr (LIVE) { H = kLiveH; prebaked = true; u32 = true; }
     const int H4 = H >> 2;
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t total = (int64_t)T * H4;
+    const int t = blockIdx.y, i = (int)(blockIdx.x * 256u + threadIdx.x);
     ncpdl::trigger();
-    if (idx >= total) return;
+    if (i >= H4) return;
+    const int64_t idx = (int64_t)t * H4 + i;
 
     const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
     const float w1 = prebaked ? write_param[1] : (2.0f * d_sigmoid(write_param[1]));
@@ -444,8 +488,6 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
     const float r2 = ret_param == nullptr ? 1.0f : prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
 
     ncpdl::wait();  // PDL: update / streams come from earlier kernels
-    const int t = (int)(idx / H4);
-    const int i = (int)(idx % H4);
 
     float2 u01, u23;
     hc_update4(update, idx, u32, u01, u23);
@@ -478,13 +520,14 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
 // are read once instead of twice.  tests/nano/nano_parity.cu mode `hc` checks both bit for bit against the two-kernel order.
 // - read2: the MoE side's read (router input) and the mixer's read of the same pre-mixer streams
 // - write_read: a block's write (update [+ extra]) and the next read of the streams it wrote
+template <bool LIVE>
 __device__ __forceinline__ void hc_scale_store(const float4 (&xr)[6], float inv_rms, const uint2 (&wreg)[6], __nv_bfloat16* out,
                                                int t, int H, int H4, int tid, unsigned mid) {
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             uint2 wbits = wreg[k];
             float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
             float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
@@ -496,6 +539,7 @@ __device__ __forceinline__ void hc_scale_store(const float4 (&xr)[6], float inv_
         }
     }
 }
+template <bool LIVE>
 __device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq, const uint2 (&wreg)[6], __nv_bfloat16* out,
                                               int t, int H, int H4, float eps, float* s_warp, int tid, unsigned mid) {
     sumsq = warp_reduce_sum(sumsq);
@@ -505,9 +549,9 @@ __device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq
     lanes::lds_barrier();
     float total = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) total = warp_reduce_sum(total);
-    if (tid == 0) s_warp[8] = rsqrtf(total / (float)H + eps);
+    if (tid == 0) s_warp[8] = rsqrtf(d_mean_sq<LIVE>(total, H) + eps);
     lanes::lds_barrier();
-    hc_scale_store(xr, s_warp[8], wreg, out, t, H, H4, tid, mid);
+    hc_scale_store<LIVE>(xr, s_warp[8], wreg, out, t, H, H4, tid, mid);
 }
 
 // NANO f32_mid: `mid` - the mix goes on as F32, not rounded to bf16 first
@@ -521,11 +565,13 @@ __device__ __forceinline__ float4 hc_mix(float4 a, float4 b, float4 c, float f0,
     return m;
 }
 
+template <bool LIVE>
 __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __restrict__ streams,
                                         const float* __restrict__ read_a, const __nv_bfloat16* __restrict__ norm_a,
                                         __nv_bfloat16* __restrict__ out_a,
                                         const float* __restrict__ read_b, const __nv_bfloat16* __restrict__ norm_b,
                                         __nv_bfloat16* __restrict__ out_b, int H, float eps, bool prebaked, unsigned mid) {
+    if constexpr (LIVE) { H = kLiveH; prebaked = true; mid = 3u; }
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int H4 = H >> 2;
@@ -540,10 +586,10 @@ __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __re
     const uint2* nwb = reinterpret_cast<const uint2*>(norm_b);
     uint2 wa[6], wb[6];
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         const int i = tid + k * 256;
-        wa[k] = (i < H4) ? nwa[i] : make_uint2(0u, 0u);
-        wb[k] = (i < H4) ? nwb[i] : make_uint2(0u, 0u);
+        wa[k] = (LIVE || i < H4) ? nwa[i] : make_uint2(0u, 0u);
+        wb[k] = (LIVE || i < H4) ? nwb[i] : make_uint2(0u, 0u);
     }
     const float4* st0 = reinterpret_cast<const float4*>(streams + (int64_t)t * 3 * H);
     const float4* st1 = st0 + H4;
@@ -551,9 +597,9 @@ __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __re
     float4 xa[6], xb[6];
     float sa = 0.0f, sb = 0.0f;
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             const float4 a = st0[i], b = st1[i], c = st2[i];
             xa[k] = hc_mix(a, b, c, a0, a1, a2, sa, mid);
             xb[k] = hc_mix(a, b, c, b0, b1, b2, sb, mid);
@@ -566,16 +612,16 @@ __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __re
     if ((lane & 15) == 0) s_warp[lane >> 4][wid] = part;
     lanes::lds_barrier();
     if (wid == 0) {
-#pragma clang fp reciprocal(off)   // each a full division as in hc_norm_store: two by the same H would become products with 1 / H
         float v[2] = {(tid < 8) ? s_warp[0][tid] : 0.0f, (tid < 8) ? s_warp[1][tid] : 0.0f};
         const float total = lanes::tsum<2>(v, lane);
-        if ((lane & 15) == 0) s_warp[lane >> 4][8] = rsqrtf(total / (float)H + eps);
+        if ((lane & 15) == 0) s_warp[lane >> 4][8] = rsqrtf(d_mean_sq<LIVE>(total, H) + eps);
     }
     lanes::lds_barrier();
-    hc_scale_store(xa, s_warp[0][8], wa, out_a, t, H, H4, tid, mid);
-    hc_scale_store(xb, s_warp[1][8], wb, out_b, t, H, H4, tid, mid);
+    hc_scale_store<LIVE>(xa, s_warp[0][8], wa, out_a, t, H, H4, tid, mid);
+    hc_scale_store<LIVE>(xb, s_warp[1][8], wb, out_b, t, H, H4, tid, mid);
 }
 
+template <bool LIVE>
 __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ streams,
                                      const __nv_bfloat16* __restrict__ update,
                                      const __nv_bfloat16* __restrict__ extra_update,
@@ -583,6 +629,7 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
                                      const float* __restrict__ ret_param, float max_forget,
                                      const float* __restrict__ read_param, const __nv_bfloat16* __restrict__ norm_w,
                                      __nv_bfloat16* __restrict__ out, int H, float eps, bool prebaked, bool u32, unsigned mid) {
+    if constexpr (LIVE) { H = kLiveH; prebaked = true; mid = 3u; u32 = true; }
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int H4 = H >> 2;
@@ -599,9 +646,9 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
     const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
     uint2 wreg[6];
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         const int i = tid + k * 256;
-        wreg[k] = (i < H4) ? nw4[i] : make_uint2(0u, 0u);
+        wreg[k] = (LIVE || i < H4) ? nw4[i] : make_uint2(0u, 0u);
     }
     float4* st0 = reinterpret_cast<float4*>(streams + (int64_t)t * 3 * H);
     float4* st1 = st0 + H4;
@@ -609,9 +656,9 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
     float4 xr[6];
     float sumsq = 0.0f;
     #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < kHcParts<LIVE>; ++k) {
         int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             const int64_t idx = (int64_t)t * H4 + i;
             float2 u01, u23;
             hc_update4(update, idx, u32, u01, u23);
@@ -636,7 +683,7 @@ __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ 
             xr[k] = hc_mix(a, b, c, f0, f1, f2, sumsq, mid);
         }
     }
-    hc_norm_store(xr, sumsq, wreg, out, t, H, H4, eps, s_warp, tid, mid);
+    hc_norm_store<LIVE>(xr, sumsq, wreg, out, t, H, H4, eps, s_warp, tid, mid);
 }
 
 bool nc_wide_fuse_ok(int H, int R) { return R == 3 && (H & 3) == 0 && H <= 6144; }
@@ -644,14 +691,16 @@ bool nc_wide_fuse_ok(int H, int R) { return R == 3 && (H & 3) == 0 && H <= 6144;
 void nc_wide_read2_rmsnorm(const float* streams, const float* read_a, const __nv_bfloat16* norm_a, __nv_bfloat16* out_a,
                            const float* read_b, const __nv_bfloat16* norm_b, __nv_bfloat16* out_b,
                            int T, int H, float eps, cudaStream_t stream, bool prebaked) {
-    k_wide_read2_rmsnorm_v4<<<T, 256, 0, stream>>>(streams, read_a, norm_a, out_a, read_b, norm_b, out_b, H, eps, prebaked, hc_flags());
+    const auto k = H == kLiveH && prebaked && hc_flags() == 3u ? k_wide_read2_rmsnorm_v4<true> : k_wide_read2_rmsnorm_v4<false>;
+    k<<<T, 256, 0, stream>>>(streams, read_a, norm_a, out_a, read_b, norm_b, out_b, H, eps, prebaked, hc_flags());
 }
 
 void nc_wide_write_read(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
                         const float* d_ret_param, float max_forget, const float* d_read_param, const __nv_bfloat16* norm_w,
                         __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked, bool u32) {
-    k_wide_write_read_v4<<<T, 256, 0, stream>>>(streams, update, extra_update, d_write_param, d_ret_param, max_forget, d_read_param,
-                                               norm_w, out, H, eps, prebaked, u32, hc_flags());
+    const auto k = H == kLiveH && prebaked && u32 && hc_flags() == 3u ? k_wide_write_read_v4<true> : k_wide_write_read_v4<false>;
+    k<<<T, 256, 0, stream>>>(streams, update, extra_update, d_write_param, d_ret_param, max_forget, d_read_param, norm_w,
+                             out, H, eps, prebaked, u32, hc_flags());
 }
 
 __global__ void k_wide_write(float* __restrict__ streams,
@@ -692,9 +741,8 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const float* d_write_param, const float* d_ret_param,
                    float max_forget, int T, int H, int R, cudaStream_t stream, bool prebaked, bool u32) {
     if (R == 3 && (H & 3) == 0) {
-        int64_t total = (int64_t)T * (H >> 2);
-        ncpdl::launch(k_wide_write_v4, dim3((int)((total + 255) / 256)), dim3(256), 0, stream,
-            streams, update, extra_update, d_write_param, d_ret_param, max_forget, T, H, prebaked, u32);
+        ncpdl::launch(H == kLiveH && prebaked && u32 ? k_wide_write_v4<true> : k_wide_write_v4<false>, dim3((H / 4 + 255) / 256, T), dim3(256), 0,
+            stream, streams, update, extra_update, d_write_param, d_ret_param, max_forget, H, prebaked, u32);
     } else {
         if (u32 || d_ret_param == nullptr) { std::fprintf(stderr, "[nano] FATAL: F32 updates need the 3-stream write\n"); std::abort(); }
         int64_t total = (int64_t)T * H;
@@ -707,25 +755,29 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
 // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
 
 // ---- UP nc_kernels.cu:475-672
-template <typename InT>
-__global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
+template <typename InT, bool LIVE>
+__global__ void __launch_bounds__(256) k_rmsnorm_tmpl(const InT* __restrict__ in,
                                const __nv_bfloat16* __restrict__ w,
                                __nv_bfloat16* __restrict__ out,
                                int H, float eps,
                                uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz, bool h16) {
+    if constexpr (LIVE) { H = kLiveH; out_act_q8 = nullptr; h16 = true; }
     ncpdl::trigger();
     ncpdl::wait();
     int t = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float s_warp[8];
     const InT* row = in + (int64_t)t * H;
+    const auto load = [&](int h) {
+        if constexpr (std::is_same_v<InT, __nv_bfloat16>) return nano_ld16(row + h, h16);
+        else return row[h];
+    };
+    float held[LIVE ? kLiveH / 256 : 1];   // LIVE: the thread's values of the row stay in registers for the second pass
     float sumsq = 0.0f;
-    for (int h = tid; h < H; h += blockDim.x) {
-        float x;
-        if constexpr (std::is_same_v<InT, __nv_bfloat16>) x = nano_ld16(row + h, h16);
-        else x = row[h];
-        sumsq = fmaf(x, x, sumsq);
-    }
+    if constexpr (LIVE) {
+        #pragma unroll
+        for (int k = 0; k < kLiveH / 256; ++k) { held[k] = load(tid + 256 * k); sumsq = fmaf(held[k], held[k], sumsq); }
+    } else for (int h = tid; h < H; h += 256) { const float x = load(h); sumsq = fmaf(x, x, sumsq); }
     sumsq = warp_reduce_sum(sumsq);
     int lane = tid & 31;
     int wid  = tid >> 5;
@@ -733,16 +785,16 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
     lanes::lds_barrier();
     float tot = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) tot = warp_reduce_sum(tot);
-    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+    if (tid == 0) s_warp[0] = rsqrtf(d_mean_sq<LIVE>(tot, H) + eps);
     lanes::lds_barrier();
     float inv_rms = s_warp[0];
 
     __nv_bfloat16* dst = out + (int64_t)t * H;
-    for (int h = tid; h < H; h += blockDim.x) {
-        float x;
-        if constexpr (std::is_same_v<InT, __nv_bfloat16>) x = nano_ld16(row + h, h16);
-        else x = row[h];
-        nano_st16(dst + h, x * inv_rms * nc_bf16_to_f32_dev(w[h]), h16);
+    if constexpr (LIVE) {
+        #pragma unroll
+        for (int k = 0; k < kLiveH / 256; ++k) nano_st16(dst + tid + 256 * k, held[k] * inv_rms * nc_bf16_to_f32_dev(w[tid + 256 * k]), true);
+    } else for (int h = tid; h < H; h += 256) {
+        nano_st16(dst + h, load(h) * inv_rms * nc_bf16_to_f32_dev(w[h]), h16);
         if (out_act_q8 != nullptr) {
             d_store_q8_block_32x1(nano_ld16(dst + h, h16), h >> 5, h & 31,
                                   out_act_q8 + (size_t)t * cs, H, dsz);
@@ -752,66 +804,80 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
 
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream) {
-    ncpdl::launch(k_rmsnorm_tmpl<__nv_bfloat16>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0, nano_act_f16());
+    ncpdl::launch(H == kLiveH && nano_act_f16() ? k_rmsnorm_tmpl<__nv_bfloat16, true> : k_rmsnorm_tmpl<__nv_bfloat16, false>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0, nano_act_f16());
 }
 
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
                             __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream,
                             uint8_t* out_act_q8) {
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
-    k_rmsnorm_tmpl<float><<<T, 256, 0, stream>>>(
+    const auto k = H == kLiveH && !fuse_q8 && nano_act_f16() ? k_rmsnorm_tmpl<float, true> : k_rmsnorm_tmpl<float, false>;
+    k<<<T, 256, 0, stream>>>(
         in, w, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
         fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0, nano_act_f16());
 }
 
-__global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
-                                 const __nv_bfloat16* __restrict__ w,
-                                 const __nv_bfloat16* __restrict__ b,
-                                 __nv_bfloat16* __restrict__ out,
-                                 int H, float eps,
-                                 uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz, bool f16) {   // f16: in and out are fp16 (w, b stay bf16)
-    int t = blockIdx.x;
-    int tid = threadIdx.x;
-    __shared__ float s_sum[8];
-    __shared__ float s_sq[8];
-    const __nv_bfloat16* row = in + (int64_t)t * H;
+// One row's LayerNorm by a block of NT threads (256; 128 for a row of 128: the upper waves would add zeros).  HC: H as a constant (0: any),
+// then `out_act_q8` is null and the row stays in registers for the second pass.  s: 16 floats of the block's local memory.
+template <int HC, int NT = 256>
+__device__ __forceinline__ void d_layernorm_row(const __nv_bfloat16* __restrict__ row, const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ b,
+                                                __nv_bfloat16* __restrict__ dst, int H, float eps, bool in16, bool out16, float* s,
+                                                uint8_t* __restrict__ act_q8 = nullptr, size_t dsz = 0) {
+    static_assert(NT == 256 || (NT == 128 && HC == 128), "a row of 128 values only");
+    if constexpr (HC != 0) H = HC;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    constexpr int NK = HC != 0 ? (HC + NT - 1) / NT : 1;
+    constexpr bool full = HC != 0 && HC % NT == 0;
+    float held[NK];
     float sum = 0.0f, sumsq = 0.0f;
-    for (int h = tid; h < H; h += blockDim.x) {
-        float x = nano_ld16(row + h, f16);
+    if constexpr (HC != 0) {
+        #pragma unroll
+        for (int k = 0; k < NK; ++k) if (full || tid + NT * k < HC) { held[k] = nano_ld16(row + tid + NT * k, in16); sum += held[k]; sumsq = fmaf(held[k], held[k], sumsq); }
+    } else for (int h = tid; h < H; h += NT) {
+        const float x = nano_ld16(row + h, in16);
         sum += x;
         sumsq = fmaf(x, x, sumsq);
     }
-    int lane = tid & 31;
-    int wid  = tid >> 5;
     float two[2] = {sum, sumsq};
     const float part = lanes::tsum<2>(two, lane);
-    if (lane == 0) s_sum[wid] = part;
-    if (lane == 16) s_sq[wid] = part;
+    if ((lane & 15) == 0) s[(lane >> 1) + wid] = part;
     lanes::lds_barrier();
     float ts = 0.0f, tq = 0.0f;
     if (wid == 0) {
-        float v[2] = {(tid < 8) ? s_sum[tid] : 0.0f, (tid < 8) ? s_sq[tid] : 0.0f};
+        float v[2] = {(tid < NT / 32) ? s[tid] : 0.0f, (tid < NT / 32) ? s[8 + tid] : 0.0f};
         ts = lanes::tsum<2>(v, lane);
         tq = lanes::lane_read(ts, 16);
     }
     if (tid == 0) {
-        float mean = ts / (float)H;
-        float var = fmaxf(0.0f, tq / (float)H - mean * mean);
-        s_sum[0] = mean;
-        s_sq[0]  = rsqrtf(var + eps);
+        const float rh = 1.0f / (float)H, mean = ts * rh;   // one reciprocal, two products
+        const float var = fmaxf(0.0f, fmaf(-mean, mean, tq * rh));
+        s[0] = mean;
+        s[8] = rsqrtf(var + eps);
     }
     lanes::lds_barrier();
-    float mean = s_sum[0];
-    float inv_std = s_sq[0];
-    __nv_bfloat16* dst = out + (int64_t)t * H;
-    for (int h = tid; h < H; h += blockDim.x) {
-        float x = (nano_ld16(row + h, f16) - mean) * inv_std;
-        float y = fmaf(x, nc_bf16_to_f32_dev(w[h]), nc_bf16_to_f32_dev(b[h]));
-        nano_st16(dst + h, y, f16);
-        if (out_act_q8 != nullptr) {
-            d_store_q8_block_32x1(nano_ld16(dst + h, f16), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
-        }
+    const float mean = s[0], inv_std = s[8];
+    if constexpr (HC != 0) {
+        #pragma unroll
+        for (int k = 0; k < NK; ++k) if (const int h = tid + NT * k; full || h < HC)
+            nano_st16(dst + h, fmaf((held[k] - mean) * inv_std, nc_bf16_to_f32_dev(w[h]), nc_bf16_to_f32_dev(b[h])), out16);
+    } else for (int h = tid; h < H; h += NT) {
+        const float x = (nano_ld16(row + h, in16) - mean) * inv_std;
+        nano_st16(dst + h, fmaf(x, nc_bf16_to_f32_dev(w[h]), nc_bf16_to_f32_dev(b[h])), out16);
+        if (act_q8 != nullptr) d_store_q8_block_32x1(nano_ld16(dst + h, out16), h >> 5, h & 31, act_q8, H, dsz);
     }
+}
+template <int HC, bool F16>   // F16: in and out are fp16 (w, b stay bf16)
+__global__ void __launch_bounds__(256) k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
+                                 const __nv_bfloat16* __restrict__ w,
+                                 const __nv_bfloat16* __restrict__ b,
+                                 __nv_bfloat16* __restrict__ out,
+                                 int H, float eps,
+                                 uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
+    __shared__ float s[16];
+    if constexpr (HC != 0) { H = HC; out_act_q8 = nullptr; }
+    const int64_t at = (int64_t)blockIdx.x * H;
+    d_layernorm_row<HC, HC == 128 ? 128 : 256>(in + at, w, b, out + at, H, eps, F16, F16, s,
+                                               out_act_q8 != nullptr ? out_act_q8 + (size_t)blockIdx.x * cs : nullptr, dsz);
 }
 
 void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
@@ -819,9 +885,13 @@ void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        int T, int H, float eps, cudaStream_t stream,
                        uint8_t* out_act_q8, bool f16) {
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
-    k_layernorm_bf16<<<T, 256, 0, stream>>>(
+    const bool row128 = H == 128 && !fuse_q8;
+    const auto k = H == kLiveH && !fuse_q8 ? (f16 ? k_layernorm_bf16<kLiveH, true> : k_layernorm_bf16<kLiveH, false>)
+                 : row128                  ? (f16 ? k_layernorm_bf16<128, true> : k_layernorm_bf16<128, false>)
+                                           : (f16 ? k_layernorm_bf16<0, true> : k_layernorm_bf16<0, false>);
+    k<<<T, row128 ? 128 : 256, 0, stream>>>(
         in, w, b, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
-        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0, f16);
+        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
 }
 
 __global__ void k_clamped_relu2_inplace(__nv_bfloat16* __restrict__ x, int64_t n,
@@ -840,10 +910,24 @@ __global__ void k_clamped_relu2_inplace(__nv_bfloat16* __restrict__ x, int64_t n
     }
 }
 
+__global__ void __launch_bounds__(256) k_clamped_relu2_inplace8(uint4* x, int64_t n8, float clamp_scale, float inv_clamp, bool h16) {   // 8 values a thread
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n8) return;
+    float v[8];
+    nano_ld168(x[i], h16, v);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = d_clamped_relu2_fp32(v[k], clamp_scale, inv_clamp);
+    x[i] = nano_st168(v, h16);
+}
+
 void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cudaStream_t stream,
                               uint8_t* out_act_q8, int K_per_tok) {
     const int K = (K_per_tok > 0) ? K_per_tok : (int)n;
     const bool fuse_q8 = (out_act_q8 != nullptr && K > 0 && (K & 31) == 0 && (n % K) == 0 && (n / K) <= 6);
+    if (!fuse_q8 && (n & 7) == 0 && nano_al16(x)) {
+        k_clamped_relu2_inplace8<<<(int)((n / 8 + 255) / 256), 256, 0, stream>>>(reinterpret_cast<uint4*>(x), n / 8, clamp_scale, 1.0f / clamp_scale, nano_act_f16());
+        return;
+    }
     k_clamped_relu2_inplace<<<(int)((n + 255) / 256), 256, 0, stream>>>(
         x, n, clamp_scale, 1.0f / clamp_scale,
         fuse_q8 ? out_act_q8 : nullptr, K,
@@ -855,7 +939,22 @@ __global__ void k_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_
     if (i < n) nano_st16(out + i, nano_ld16(a + i, h16) + nano_ld16(b + i, h16), h16);
 }
 
+__global__ void __launch_bounds__(256) k_add_bf16_8(const uint4* a, const uint4* b, uint4* out, int64_t n8, bool h16) {   // 8 values a thread
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n8) return;
+    float x[8], y[8];
+    nano_ld168(a[i], h16, x);
+    nano_ld168(b[i], h16, y);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) x[k] += y[k];
+    out[i] = nano_st168(x, h16);
+}
+
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n, cudaStream_t stream) {
+    if ((n & 7) == 0 && nano_al16(a, b, out)) {
+        k_add_bf16_8<<<(int)((n / 8 + 255) / 256), 256, 0, stream>>>(reinterpret_cast<const uint4*>(a), reinterpret_cast<const uint4*>(b), reinterpret_cast<uint4*>(out), n / 8, nano_act_f16());
+        return;
+    }
     k_add_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(a, b, out, n, nano_act_f16());
 }
 
@@ -901,9 +1000,19 @@ __global__ void k_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
     out[idx] = (c < H) ? a[(int64_t)t * H + c] : b[(int64_t)t * H + (c - H)];
 }
 
+__global__ void __launch_bounds__(256) k_concat_bf16_8(const uint4* a, const uint4* b, uint4* out, int H8) {   // a block row per token, 8 values a thread
+    const int c = (int)(blockIdx.x * 256u + threadIdx.x), t = blockIdx.y;
+    if (c >= 2 * H8) return;
+    out[(int64_t)t * 2 * H8 + c] = (c < H8 ? a : b - H8)[(int64_t)t * H8 + c];
+}
+
 void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                     __nv_bfloat16* out, int T, int H, cudaStream_t stream) {
     int64_t total = (int64_t)T * 2 * H;
+    if ((H & 7) == 0 && T <= 65535 && nano_al16(a, b, out)) {
+        k_concat_bf16_8<<<dim3((unsigned)((H / 4 + 255) / 256), (unsigned)T), 256, 0, stream>>>(reinterpret_cast<const uint4*>(a), reinterpret_cast<const uint4*>(b), reinterpret_cast<uint4*>(out), H / 8);
+        return;
+    }
     k_concat_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(a, b, out, T, H);
 }
 
@@ -1646,9 +1755,14 @@ __global__ void __launch_bounds__(128) k_nano_f32_h16(const __half* __restrict__
     const int lane = threadIdx.x & 31, m = blockIdx.y, row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= N) return;
     float s = 0.0f;
+    using WT = std::conditional_t<WB, __nv_bfloat16, float>;
+    const __half* a = A + (int64_t) m * K;
+    const WT* wr = static_cast<const WT*>(W) + (int64_t) row * K;
     for (int k = lane; k < K; k += 32) {
-        const int64_t i = (int64_t) row * K + k;
-        s = fmaf(__half2float(A[(int64_t) m * K + k]), WB ? nc_bf16_to_f32_dev(static_cast<const __nv_bfloat16*>(W)[i]) : static_cast<const float*>(W)[i], s);
+        float wv;
+        if constexpr (WB) wv = nc_bf16_to_f32_dev(wr[k]);
+        else wv = wr[k];
+        s = fmaf(__half2float(a[k]), wv, s);
     }
     s = warp_reduce_sum(s);
     if (lane != 0) return;
@@ -1891,51 +2005,68 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm_f64(const __nv_bfloat16* 
 }
 
 // FIX E1 (STRATA_NANO_WY_RT, default on): the batched FP32 product of the GDP WY steps with a register tile, (16 TM) x (16 TN)
-// outputs a block, TM x TN a thread (rows tm + 16 i, columns tn + 16 j).  Every output is k_nano_f32_gemm's: the products of a
-// 16-wide k slice summed by fmaf in ascending k from 0, the slices' sums added to the output in ascending order, then C (+)= it.
-template <int TM, int TN>
+// outputs a block, TM x TN a thread.  Every output is k_nano_f32_gemm's: the products of a 16-wide k slice summed by fmaf in
+// ascending k from 0, the slices' sums added to the output in ascending order, then C (+)= it.  Whole tiles, K a multiple of 16,
+// rows and strides of whole 16 bytes.  A thread has the rows tm + 16 i and the columns tn + 16 j (TRB) or TN tn + j.
+// lower: A is lower triangular, the slices right of a tile's diagonal are left out (exact zeros: the same sums for a finite B).
+template <int TM, int TN, bool TRB, bool ADD>
 __global__ void __launch_bounds__(256) k_nano_f32_gemm_rt(const float* __restrict__ A, int lda, long long sA, const float* __restrict__ B,
-                                                          int ldb, long long sB, bool trB, float* __restrict__ C, int ldc, long long sC,
-                                                          int M, int N, int K, bool add) {
-    constexpr int BM = 16 * TM, BN = 16 * TN;
-    __shared__ float As[16][BM + 1], Bs[16][BN + 1];   // [k][m], [k][n]
+                                                          int ldb, long long sB, float* __restrict__ C, int ldc, long long sC, int K, bool lower) {
+    constexpr int BM = 16 * TM, BN = 16 * TN, LD = 20;   // LD: a row of 16 and 4 to spread the banks
+    __shared__ __align__(16) float As[BM][LD];                          // [m][k]
+    __shared__ __align__(16) float Bs[TRB ? BN : 16][TRB ? LD : BN];    // [n][k], or [k][n]
     const int z = blockIdx.z;
-    A += (long long) z * sA; B += (long long) z * sB; C += (long long) z * sC;
     const int tid = threadIdx.x, tn = tid & 15, tm = tid >> 4;
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    A += (long long) z * sA + (long long) m0 * lda;
+    B += (long long) z * sB + (TRB ? (long long) n0 * ldb : (long long) n0);
+    C += (long long) z * sC + (long long) (m0 + tm) * ldc + n0;
+    if (lower) K = min(K, m0 + BM);
     float acc[TM][TN];
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int j = 0; j < TN; ++j) acc[i][j] = 0.0f;
     for (int k0 = 0; k0 < K; k0 += 16) {
-        for (int i = tid; i < 16 * BM; i += 256) {   // A tile: BM rows x 16 k (k fastest: coalesced rows)
-            const int r = i >> 4, kk = i & 15, m = m0 + r, k = k0 + kk;
-            As[kk][r] = (m < M && k < K) ? A[(long long) m * lda + k] : 0.0f;
-        }
-        for (int i = tid; i < 16 * BN; i += 256) {
-            int kk, c;
-            if (trB) { c = i >> 4; kk = i & 15; } else { kk = i / BN; c = i - kk * BN; }
-            const int n = n0 + c, k = k0 + kk;
-            Bs[kk][c] = (n < N && k < K) ? (trB ? B[(long long) n * ldb + k] : B[(long long) k * ldb + n]) : 0.0f;
+        if (tid < BM * 4) *reinterpret_cast<float4*>(&As[tid >> 2][(tid & 3) * 4]) = *reinterpret_cast<const float4*>(A + (long long) (tid >> 2) * lda + k0 + (tid & 3) * 4);
+        if constexpr (TRB) {
+            if (tid < BN * 4) *reinterpret_cast<float4*>(&Bs[tid >> 2][(tid & 3) * 4]) = *reinterpret_cast<const float4*>(B + (long long) (tid >> 2) * ldb + k0 + (tid & 3) * 4);
+        } else {
+            const int kk = tid / (BN / 4), c = tid % (BN / 4) * 4;
+            if (kk < 16) *reinterpret_cast<float4*>(&Bs[kk][c]) = *reinterpret_cast<const float4*>(B + (long long) (k0 + kk) * ldb + c);
         }
         lanes::lds_barrier();
-        const int kk_end = min(16, K - k0);
         float part[TM][TN];
 #pragma unroll
         for (int i = 0; i < TM; ++i)
 #pragma unroll
             for (int j = 0; j < TN; ++j) part[i][j] = 0.0f;
-        for (int kk = 0; kk < kk_end; ++kk) {
-            float a[TM], b[TN];
+#pragma unroll 1
+        for (int k4 = 0; k4 < 16; k4 += 4) {
+            float a[TM][4], b[4][TN];
 #pragma unroll
-            for (int i = 0; i < TM; ++i) a[i] = As[kk][tm + 16 * i];
+            for (int i = 0; i < TM; ++i) *reinterpret_cast<float4*>(a[i]) = *reinterpret_cast<const float4*>(&As[tm + 16 * i][k4]);
+            if constexpr (TRB) {
 #pragma unroll
-            for (int j = 0; j < TN; ++j) b[j] = Bs[kk][tn + 16 * j];
+                for (int j = 0; j < TN; ++j) {
+                    const float4 v = *reinterpret_cast<const float4*>(&Bs[tn + 16 * j][k4]);
+                    b[0][j] = v.x; b[1][j] = v.y; b[2][j] = v.z; b[3][j] = v.w;
+                }
+            } else {
+                using V = std::conditional_t<TN == 4, float4, float2>;
 #pragma unroll
-            for (int i = 0; i < TM; ++i)
+                for (int q = 0; q < 4; ++q) {
+                    const V v = *reinterpret_cast<const V*>(&Bs[k4 + q][TN * tn]);
+                    b[q][0] = v.x; b[q][1] = v.y;
+                    if constexpr (TN == 4) { b[q][2] = v.z; b[q][3] = v.w; }
+                }
+            }
 #pragma unroll
-                for (int j = 0; j < TN; ++j) part[i][j] = fmaf(a[i], b[j], part[i][j]);
+            for (int q = 0; q < 4; ++q)
+#pragma unroll
+                for (int i = 0; i < TM; ++i)
+#pragma unroll
+                    for (int j = 0; j < TN; ++j) part[i][j] = fmaf(a[i][q], b[q][j], part[i][j]);
         }
 #pragma unroll
         for (int i = 0; i < TM; ++i)
@@ -1945,12 +2076,14 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm_rt(const float* __restric
     }
 #pragma unroll
     for (int i = 0; i < TM; ++i) {
-        const int m = m0 + tm + 16 * i;
-        if (m >= M) continue;
+        float* c = C + (long long) (16 * i) * ldc + (TRB ? tn : TN * tn);
+        if constexpr (TRB || TN != 4) {
 #pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int n = n0 + tn + 16 * j;
-            if (n < N) { float* c = C + (long long) m * ldc + n; *c = add ? *c + acc[i][j] : acc[i][j]; }
+            for (int j = 0; j < TN; ++j) { float* o = c + (TRB ? 16 * j : j); *o = ADD ? *o + acc[i][j] : acc[i][j]; }
+        } else {
+            float4 o = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+            if constexpr (ADD) { const float4 v = *reinterpret_cast<const float4*>(c); o = make_float4(v.x + o.x, v.y + o.y, v.z + o.z, v.w + o.w); }
+            *reinterpret_cast<float4*>(c) = o;
         }
     }
 }
@@ -1964,18 +2097,23 @@ static bool nano_wy_rt_env() {
 
 // FIX E1: the register-tiled product where the shape fits whole tiles (the WY steps' 128 x 96 x 128 and 96 x 192 x 96); false: not taken
 static bool nano_f32_gemm_rt(const float* A, int lda, long long sA, const float* B, int ldb, long long sB, bool trB, float* C, int ldc,
-                             long long sC, int M, int N, int K, bool add, int batch, cudaStream_t st) {
+                             long long sC, int M, int N, int K, bool add, bool lower, int batch, cudaStream_t st) {
     if (!nano_wy_rt_env()) return false;
     const int tm = M % 64 == 0 ? 4 : M % 32 == 0 ? 2 : 0, tn = N % 64 == 0 ? 4 : N % 32 == 0 ? 2 : 0;
-    if (tm == 0 || tn == 0) return false;
+    if (tm == 0 || tn == 0 || K % 16 != 0 || ((lda | ldb | ldc | sA | sB | sC) & 3) != 0 || !nano_al16(A, B, C)) return false;
     for (int b0 = 0; b0 < batch; b0 += 65535) {
         const int nb = std::min(65535, batch - b0);
         const dim3 g((unsigned) (N / (16 * tn)), (unsigned) (M / (16 * tm)), (unsigned) nb);
         const float* a = A + (long long) b0 * sA; const float* b = B + (long long) b0 * sB; float* c = C + (long long) b0 * sC;
-        if (tm == 4 && tn == 4) k_nano_f32_gemm_rt<4, 4><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
-        else if (tm == 4) k_nano_f32_gemm_rt<4, 2><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
-        else if (tn == 4) k_nano_f32_gemm_rt<2, 4><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
-        else k_nano_f32_gemm_rt<2, 2><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
+        auto go = [&](auto TM, auto TN) {
+            constexpr int tM = decltype(TM)::value, tN = decltype(TN)::value;
+            const auto k = trB ? (add ? k_nano_f32_gemm_rt<tM, tN, true, true> : k_nano_f32_gemm_rt<tM, tN, true, false>)
+                               : (add ? k_nano_f32_gemm_rt<tM, tN, false, true> : k_nano_f32_gemm_rt<tM, tN, false, false>);
+            k<<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, c, ldc, sC, K, lower);
+        };
+        using I2 = std::integral_constant<int, 2>; using I4 = std::integral_constant<int, 4>;
+        if (tm == 4) { if (tn == 4) go(I4{}, I4{}); else go(I4{}, I2{}); }
+        else { if (tn == 4) go(I2{}, I4{}); else go(I2{}, I2{}); }
     }
     return true;
 }
@@ -2444,6 +2582,59 @@ __global__ void __launch_bounds__(256) k_nano_conv1d_silu_qkv_rows(
 #pragma unroll
     for (int i = 0; i < 3; ++i) nano_st16(st + i, nano_ld16(col + (int64_t) (T - 3 + i) * C, h16), h16);
 }
+// The two kernels above where every part has a multiple of 512 channels and nothing keeps a history: 2 neighbouring channels a thread
+// (their weights and states in one load each), 512 a block, so a block belongs to one part.  ROWS: a block per kConvRows rows of T, else one
+// block walks them all.  The same expression per value.
+struct ConvPart { const __nv_bfloat16* in; __nv_bfloat16* out; __nv_bfloat16* st; const __nv_bfloat16* w; int C; };
+template <bool ROWS, bool RO, bool H16>
+__global__ void __launch_bounds__(256) k_nano_conv_pairs(ConvPart q, ConvPart k, ConvPart v, int T) {
+    int c = (int)(blockIdx.x * 512u);
+    ConvPart p = q;
+    if (c >= q.C) { c -= q.C; p = k; if (c >= k.C) { c -= k.C; p = v; } }
+    c += 2 * (int)threadIdx.x;
+    const uint32_t* col = reinterpret_cast<const uint32_t*>(p.in + c);
+    uint32_t* dst = p.out != nullptr ? reinterpret_cast<uint32_t*>(p.out + c) : nullptr;
+    uint3* stp = reinterpret_cast<uint3*>(p.st + 3 * c);   // s0 s1 s2 of one channel, then of the next
+    const uint4 wv = reinterpret_cast<const uint4*>(p.w)[c >> 1];
+    const float2 a01 = nc_bf162_to_f32x2_dev(wv.x), a23 = nc_bf162_to_f32x2_dev(wv.y), b01 = nc_bf162_to_f32x2_dev(wv.z), b23 = nc_bf162_to_f32x2_dev(wv.w);
+    const int row = p.C / 2;   // in pairs
+    const int t0 = ROWS ? (int)blockIdx.y * kConvRows : 0, t1 = ROWS ? min(T, t0 + kConvRows) : T;
+    float2 s0, s1, s2;
+    if (t0 == 0) {
+        const uint3 s = *stp;
+        const float2 x = nano_ld162(s.x, H16), y = nano_ld162(s.y, H16), z = nano_ld162(s.z, H16);
+        s0 = make_float2(x.x, y.y); s1 = make_float2(x.y, z.x); s2 = make_float2(y.x, z.y);
+    } else {
+        s0 = nano_ld162(col[(int64_t)(t0 - 3) * row], H16);
+        s1 = nano_ld162(col[(int64_t)(t0 - 2) * row], H16);
+        s2 = nano_ld162(col[(int64_t)(t0 - 1) * row], H16);
+    }
+    for (int t = t0; t < t1; t += 8) {
+        uint32_t xb[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) if (ROWS || t + i < t1) xb[i] = col[(int64_t)(t + i < t1 ? t + i : t1 - 1) * row];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (t + i < t1) {
+                const float2 x = nano_ld162(xb[i], H16);
+                if (dst != nullptr) {
+                    const float y0 = fmaf(s0.x, a01.x, fmaf(s1.x, a01.y, fmaf(s2.x, a23.x, x.x * a23.y)));
+                    const float y1 = fmaf(s0.y, b01.x, fmaf(s1.y, b01.y, fmaf(s2.y, b23.x, x.y * b23.y)));
+                    dst[(int64_t)(t + i) * row] = nano_st162(d_silu(y0), d_silu(y1), H16);
+                }
+                s0 = s1; s1 = s2; s2 = x;
+            }
+        }
+    }
+    if (RO || (ROWS && t0 != 0)) return;
+    if (ROWS) {   // the chunk's last three rows
+        s0 = nano_ld162(col[(int64_t)(T - 3) * row], H16);
+        s1 = nano_ld162(col[(int64_t)(T - 2) * row], H16);
+        s2 = nano_ld162(col[(int64_t)(T - 1) * row], H16);
+    }
+    *stp = make_uint3(nano_st162(s0.x, s1.x, H16), nano_st162(s2.x, s0.y, H16), nano_st162(s1.y, s2.y, H16));
+}
+
 int g_nano_conv_rows = [] {   // STRATA_NANO_CONV_ROWS=0: the row after row kernel for every length
     const char* e = std::getenv("STRATA_NANO_CONV_ROWS");
     return e == nullptr || e[0] != '0' ? 1 : 0;
@@ -2456,7 +2647,19 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist, bool ro) {
     int tot = dq + dk + dv;
-    if (g_nano_conv_rows && T >= 16 && q_out != nullptr && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr && q_in != q_out && k_in != k_out && v_in != v_out) {
+    const bool no_hist = q_hist == nullptr && k_hist == nullptr && v_hist == nullptr;
+    const bool rows = g_nano_conv_rows && T >= 16 && q_out != nullptr && no_hist && q_in != q_out && k_in != k_out && v_in != v_out;
+    if (no_hist && ((dq | dk | dv) & 511) == 0 && nano_al16(q_w, k_w, v_w) && nano_al16(q_in, q_out, q_st, k_in, k_out, k_st, v_in, v_out, v_st)) {
+        const bool h = nano_act_f16();
+        const auto kern = rows ? (ro ? (h ? k_nano_conv_pairs<true, true, true> : k_nano_conv_pairs<true, true, false>)
+                                     : (h ? k_nano_conv_pairs<true, false, true> : k_nano_conv_pairs<true, false, false>))
+                               : (ro ? (h ? k_nano_conv_pairs<false, true, true> : k_nano_conv_pairs<false, true, false>)
+                                     : (h ? k_nano_conv_pairs<false, false, true> : k_nano_conv_pairs<false, false, false>));
+        kern<<<dim3((unsigned) (tot / 512), rows ? (unsigned) ((T + kConvRows - 1) / kConvRows) : 1u), 256, 0, stream>>>(
+            ConvPart{q_in, q_out, q_st, q_w, dq}, ConvPart{k_in, k_out, k_st, k_w, dk}, ConvPart{v_in, v_out, v_st, v_w, dv}, T);
+        return;
+    }
+    if (rows) {
         k_nano_conv1d_silu_qkv_rows<<<dim3((unsigned) ((tot + 255) / 256), (unsigned) ((T + kConvRows - 1) / kConvRows)), 256, 0, stream>>>(
             q_in, q_out, q_st, q_w, dq, k_in, k_out, k_st, k_w, dk, v_in, v_out, v_st, v_w, dv, T, ro, nano_act_f16());
         return;
@@ -2737,16 +2940,18 @@ struct alignas(128) GdpWyBlock {
 };
 
 __device__ __forceinline__ float4 d_gdp_wy_norm4(const __nv_bfloat16* x, int lane, bool h16) {
-    const __nv_bfloat16* p = x + lane * 4;
-    float4 a = make_float4(nano_ld16(p, h16), nano_ld16(p + 1, h16),
-                           nano_ld16(p + 2, h16), nano_ld16(p + 3, h16));
+    const uint2 p = reinterpret_cast<const uint2*>(x)[lane];
+    const float2 lo = nano_ld162(p.x, h16), hi = nano_ld162(p.y, h16);
+    float4 a = make_float4(lo.x, lo.y, hi.x, hi.y);
     float sq = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
     sq = warp_reduce_sum(sq);
     float inv = rsqrtf(sq + 1e-6f);
     return make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
 }
 
-__global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
+// LIVE: the block's call: heads x reflectors inside, -exp(a) stored, F32 gates, fp16 q / k / v.
+template <bool LIVE>
+__global__ void __launch_bounds__(128) k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
                                  const __nv_bfloat16* __restrict__ k,
                                  const __nv_bfloat16* __restrict__ v,
                                  const __nv_bfloat16* __restrict__ decay_raw,
@@ -2756,6 +2961,7 @@ __global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
                                  GdpWyBlock* __restrict__ blocks,
                                  int T, int H, float decay_lower_bound,
                                  bool neg_exp_a_prebaked, bool hh_outer, unsigned f32, bool h16) {
+    if constexpr (LIVE) { neg_exp_a_prebaked = hh_outer = h16 = true; f32 = 1u; }
     const int b = blockIdx.y;
     const int h = b % H;
     const int t0 = (b / H) * 32;
@@ -2796,14 +3002,15 @@ __global__ void k_gdp_wy_prepare(const __nv_bfloat16* __restrict__ q,
                 }
             }
         }
-        for (int d = l; d < 64; d += 32) {
-            z.rhs[i][128 + d] = (t < T) ? nano_ld16(v + kh_idx * 64 + d, h16) : 0.0f;
-        }
+        reinterpret_cast<float2*>(&z.rhs[i][128])[l] =
+            (t < T) ? nano_ld162(reinterpret_cast<const uint32_t*>(v + kh_idx * 64)[l], h16) : make_float2(0.0f, 0.0f);
     }
 }
 
+// Both factors are lower triangular.  M >= 8: the products that are exact zeros for a whole wave are left out (the same sums for a
+// finite L), a row's 4 values in one load.
 template <int M>
-__device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][97]) {
+__device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][100]) {
     constexpr int bottom = (M == 64) ? 32 : M;
     constexpr int items = ((96 + 2 * M - 1) / (2 * M)) * M * bottom;
     constexpr int count = (items + 255) / 256;
@@ -2818,10 +3025,24 @@ __device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][97]) {
             const int col = base + (id % M);
             float x = 0.0f;
             if (row < 96) {
-                #pragma unroll 4
-                for (int kk = 0; kk < (phase ? bottom : M); ++kk) {
-                    const int p = base + (phase ? M : 0) + kk;
-                    x = fmaf(L[row][p], L[p][col], x);
+                if constexpr (M >= 8) {
+                    const int k0 = phase ? 0 : (id % M) & ~31;                         // columns below a wave's first: zeros
+                    const int k1 = phase ? ((id / M) % bottom | 3) + 1 : M;            // rows above its last: zeros
+                    const int p0 = base + (phase ? M : 0);
+                    #pragma unroll 1
+                    for (int kk = k0; kk < k1; kk += 4) {
+                        const float4 l = *reinterpret_cast<const float4*>(&L[row][p0 + kk]);
+                        x = fmaf(l.x, L[p0 + kk][col], x);
+                        x = fmaf(l.y, L[p0 + kk + 1][col], x);
+                        x = fmaf(l.z, L[p0 + kk + 2][col], x);
+                        x = fmaf(l.w, L[p0 + kk + 3][col], x);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int kk = 0; kk < (phase ? bottom : M); ++kk) {
+                        const int p = base + (phase ? M : 0) + kk;
+                        x = fmaf(L[row][p], L[p][col], x);
+                    }
                 }
             }
             v[j] = phase ? -x : x;
@@ -2841,7 +3062,7 @@ __device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][97]) {
 
 __global__ void k_gdp_wy_factor(GdpWyBlock* __restrict__ blocks) {
     GdpWyBlock& z = blocks[blockIdx.x];
-    __shared__ float L[96][97];
+    __shared__ __align__(16) float L[96][100];
     __shared__ float g[32][33];
     const int id = threadIdx.x;
     if (id < 32) {
@@ -2853,9 +3074,17 @@ __global__ void k_gdp_wy_factor(GdpWyBlock* __restrict__ blocks) {
         g[id][0] = f;
     }
     lanes::lds_barrier();
-    for (int p = id; p < 96 * 96; p += 256) {
-        const int i = p / 96, j = p % 96;
-        L[i][j] = (j == i) ? 1.0f : ((j < i) ? (z.beta[i] * z.gram[i][j] * g[i / 3][j / 3 + 1]) : 0.0f);
+    for (int p = id; p < 96 * 24; p += 256) {
+        const int i = p / 24, j0 = p % 24 * 4;
+        const float bi = z.beta[i];
+        float v[4];
+        *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(&z.gram[i][j0]);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int j = j0 + q;
+            v[q] = (j == i) ? 1.0f : ((j < i) ? (bi * v[q] * g[i / 3][j / 3 + 1]) : 0.0f);
+        }
+        *reinterpret_cast<float4*>(&L[i][j0]) = *reinterpret_cast<const float4*>(v);
     }
     lanes::lds_barrier();
     d_gdp_wy_invert<1>(L);
@@ -2865,24 +3094,42 @@ __global__ void k_gdp_wy_factor(GdpWyBlock* __restrict__ blocks) {
     d_gdp_wy_invert<16>(L);
     d_gdp_wy_invert<32>(L);
     d_gdp_wy_invert<64>(L);
-    for (int p = id; p < 96 * 96; p += 256) {
-        const int i = p / 96, j = p % 96;
-        z.gram[i][j] = L[i][j] * z.beta[j];
+    for (int p = id; p < 96 * 24; p += 256) {
+        const int i = p / 24, j = p % 24 * 4;
+        const float4 l = *reinterpret_cast<const float4*>(&L[i][j]), be = *reinterpret_cast<const float4*>(&z.beta[j]);
+        *reinterpret_cast<float4*>(&z.gram[i][j]) = make_float4(l.x * be.x, l.y * be.y, l.z * be.z, l.w * be.w);
     }
-    for (int p = id; p < 128 * 96; p += 256) {
-        const int i = p / 128, j = p % 128;
-        const float kk = z.qk[i][j];
-        z.rhs[i][j] = -g[i / 3][0] * kk;
-        z.r[32 + j][i] = g[31][i / 3 + 1] * kk;
+    for (int p = id; p < 96 * 32; p += 256) {
+        const int i = p / 32, j = p % 32 * 4;
+        const float4 kk = *reinterpret_cast<const float4*>(&z.qk[i][j]);
+        const float g0 = -g[i / 3][0], g1 = g[31][i / 3 + 1];
+        *reinterpret_cast<float4*>(&z.rhs[i][j]) = make_float4(g0 * kk.x, g0 * kk.y, g0 * kk.z, g0 * kk.w);
+        z.r[32 + j][i] = g1 * kk.x;
+        z.r[33 + j][i] = g1 * kk.y;
+        z.r[34 + j][i] = g1 * kk.z;
+        z.r[35 + j][i] = g1 * kk.w;
     }
-    for (int p = id; p < 32 * 96; p += 256) {
-        const int i = p / 96, j = p % 96;
-        z.r[i][j] = ((j / 3) <= i) ? (g[i][j / 3 + 1] * z.gram[96 + i][j]) : 0.0f;
+    for (int p = id; p < 32 * 24; p += 256) {
+        const int i = p / 24, j0 = p % 24 * 4;
+        float v[4];
+        *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(&z.gram[96 + i][j0]);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int j3 = (j0 + q) / 3;
+            v[q] = j3 <= i ? g[i][j3 + 1] * v[q] : 0.0f;
+        }
+        *reinterpret_cast<float4*>(&z.r[i][j0]) = *reinterpret_cast<const float4*>(v);
     }
     if (id == 0) z.total = g[31][0];
-    for (int p = id; p < 32 * 192; p += 256) {
-        const int i = p / 192, j = p % 192;
-        z.wu[96 + i][j] = (j < 128) ? (g[i][0] * z.qk[96 + i][j]) : 0.0f;
+    for (int p = id; p < 32 * 48; p += 256) {
+        const int i = p / 48, j = p % 48 * 4;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (j < 128) {
+            const float4 kk = *reinterpret_cast<const float4*>(&z.qk[96 + i][j]);
+            const float g0 = g[i][0];
+            v = make_float4(g0 * kk.x, g0 * kk.y, g0 * kk.z, g0 * kk.w);
+        }
+        *reinterpret_cast<float4*>(&z.wu[96 + i][j]) = v;
     }
 }
 
@@ -3009,15 +3256,17 @@ __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_
 
 // v2 of the above: no cross-lane reductions. A thread owns (row, 4 columns j) and walks the K dimension with float4 loads of the row (the 4 state / U
 // vectors come from shared memory): 16 FMA per 1 global + 4 shared float4 loads, no shuffles. 8 columns per block, 320 threads.
+template <bool o32>
 __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
-                                                     const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H, bool o32) {
+                                                     const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H) {
     constexpr int JW = 8, LD = 132;
     __shared__ __align__(16) float S_s[JW][LD];
     __shared__ __align__(16) float U_s[JW][LD];
     const int h = blockIdx.y, jb = blockIdx.x * JW;
     const int tid = threadIdx.x;
     const int row = tid >> 1, jg = tid & 1;
-    for (int p = tid; p < JW * 128; p += 320) S_s[p / 128][p % 128] = ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)];
+    float4* state = reinterpret_cast<float4*>(ssm_state + ((int64_t)h * 64 + jb) * 128);
+    if (tid < JW * 32) *reinterpret_cast<float4*>(&S_s[tid >> 5][(tid & 31) * 4]) = state[tid];
     lanes::lds_barrier();
     for (int c = 0; c < nchunks; ++c) {
         const GdpWyBlock& z = blocks[(int64_t)c * H + h];
@@ -3043,8 +3292,9 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
         {  // y[row][4jg..4jg+3], row < 160
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             const float4* rr = reinterpret_cast<const float4*>(&z.r[row][0]);
+            const int k4_end = row < 16 ? 16 : 24;   // r[row][k] is zero from k = 3 row + 3 on
             #pragma unroll 8
-            for (int k4 = 0; k4 < 24; ++k4) {
+            for (int k4 = 0; k4 < k4_end; ++k4) {
                 const float4 r = rr[k4];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
@@ -3077,7 +3327,7 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
         }
         lanes::lds_barrier();
     }
-    for (int p = tid; p < JW * 128; p += 320) ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)] = S_s[p / 128][p % 128];
+    if (tid < JW * 32) state[tid] = *reinterpret_cast<const float4*>(&S_s[tid >> 5][(tid & 31) * 4]);
 }
 
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
@@ -3115,7 +3365,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
     // WP11: C[m][n] (+)= sum_k A[m][k] * op(B)(k, n) per block (the column-major call above, read row-major), no hipBLAS.
     // STRATA_NANO_F32_BLAS=1 keeps hipBLAS; STRATA_NANO_WY_CHECK=1 runs both on the first calls and prints the difference.
     auto mm = [&](int M, int N, int K, const float* A, int lda, const float* Bp, int ldb,
-                  float* C, int ldc, int batch, bool tr, bool add, bool state) -> cublasStatus_t {
+                  float* C, int ldc, int batch, bool tr, bool add, bool state, bool lower = false) -> cublasStatus_t {
         if (nano_f32_blas_env('w')) return mm_blas(M, N, K, A, lda, Bp, ldb, C, ldc, batch, tr, add, state);
         static int nchk = 0;
         if (wy_check && !add && nchk < 12) {
@@ -3142,7 +3392,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
             cudaFree(ref);
             return CUBLAS_STATUS_SUCCESS;
         }
-        if (!nano_f32_gemm_rt(A, lda, stride, Bp, ldb, state ? 8192LL : stride, tr, C, ldc, stride, M, N, K, add, batch, stream))
+        if (!nano_f32_gemm_rt(A, lda, stride, Bp, ldb, state ? 8192LL : stride, tr, C, ldc, stride, M, N, K, add, lower, batch, stream))
             nano_f32_gemm<float>(A, lda, stride, Bp, ldb, state ? 8192LL : stride, tr, C, ldc, stride, M, N, K, add, batch, stream);
         return cudaPeekAtLastError() == cudaSuccess ? CUBLAS_STATUS_SUCCESS : (cublasStatus_t) 1;
     };
@@ -3165,7 +3415,9 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         static int pcalls = 0;
         if (wyprof) { if (!pe[0]) for (auto& e : pe) cudaEventCreate(&e); cudaEventRecord(pe[0], stream); }
         nc_stamp(70, stream);
-        k_gdp_wy_prepare<<<dim3(32, count), 128, 0, stream>>>(
+        const bool live = neg_exp_a_prebaked && hh_outer && (f32 & 1u) != 0 && nano_act_f16();
+        const auto prepare = live ? k_gdp_wy_prepare<true> : k_gdp_wy_prepare<false>;
+        prepare<<<dim3(32, count), 128, 0, stream>>>(
             q_sub, k_sub, v_sub, d_sub, b_sub, A_log, dt_bias, blocks,
             sub_T, n_heads, decay_lower_bound, neg_exp_a_prebaked, hh_outer, f32, nano_act_f16());
         if (wyprof) cudaEventRecord(pe[1], stream);
@@ -3179,7 +3431,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         k_gdp_wy_factor<<<count, 256, 0, stream>>>(z);
         nc_stamp(73, stream);
         if (wyprof) cudaEventRecord(pe[3], stream);
-        if (mm(96, 192, 96, &z->gram[0][0], 96, &z->rhs[0][0], 192, &z->wu[0][0], 192, count, false, false, false) != CUBLAS_STATUS_SUCCESS)
+        if (mm(96, 192, 96, &z->gram[0][0], 96, &z->rhs[0][0], 192, &z->wu[0][0], 192, count, false, false, false, true) != CUBLAS_STATUS_SUCCESS)
             return false;
 
         if (wyprof) cudaEventRecord(pe[4], stream);
@@ -3192,7 +3444,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         const bool seq_check = seq_check_env && !o32;
         const int nch = (sub_T + 31) / 32;
         auto launch_seq = [&](float* st_ptr, __nv_bfloat16* o_ptr) {
-            if (seq_v2) { k_gdp_wy_seq2<<<dim3(8, n_heads), 320, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32); return; }
+            if (seq_v2) { (o32 ? k_gdp_wy_seq2<true> : k_gdp_wy_seq2<false>)<<<dim3(8, n_heads), 320, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads); return; }
             if (seq_jw == 16) {
                 if (seq_nw == 16) k_gdp_wy_seq<16, 16><<<dim3(4, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32);
                 else k_gdp_wy_seq<16, 8><<<dim3(4, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads, o32);
@@ -3290,12 +3542,27 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-// Zero-barrier, zero-shared-mem 4-warps/block bf162 gated RMSNorm for prefill (dv == 64, T >= 16).
-__global__ void k_gdp_o_norm_gated_warp64(const __nv_bfloat16* __restrict__ x,
+// k_gdp_o_norm_gated's order of the sum of 64 squares (wave w adds the values 32 w ..: first each to the one 16 on, then 8, 4, 2, 1) from
+// one wave a head, lane l holding the values 2 l and 2 l + 1: the lanes 0 .. 15 add the first 32, the others the rest.
+__device__ __forceinline__ float d_o_norm_sum(float g0, float g1, int lane) {
+#pragma clang fp contract(off)
+    const float p0 = lanes::lane_xor<8>(g0), p1 = lanes::lane_xor<8>(g1);
+    const bool lo = (lane & 8) == 0;   // the sum's first operand is the lower value: a fused square onto the upper one's rounded square
+    const float a0 = lo ? g0 : p0, b0 = lo ? p0 : g0, a1 = lo ? g1 : p1, b1 = lo ? p1 : g1;
+    const float v0 = lanes::lane_sum<4>(fmaf(a0, a0, b0 * b0)), v1 = lanes::lane_sum<4>(fmaf(a1, a1, b1 * b1));
+    const float half = v0 + v1;
+    return half + lanes::lane_xor<16>(half);
+}
+// One wave a head, no barrier, no local memory (dv == 64).  PROMPT: the sum in the order of the pairs (T >= 16), else d_o_norm_sum's.
+// LIVE: F32 x, fp16 z and out, kLiveOHeads heads as constants.
+constexpr int kLiveOHeads = 24;
+template <bool PROMPT, bool LIVE>
+__global__ void __launch_bounds__(128) k_gdp_o_norm_gated_warp64(const __nv_bfloat16* __restrict__ x,
                                           const __nv_bfloat16* __restrict__ z,
                                           const __nv_bfloat16* __restrict__ w,
                                           __nv_bfloat16* __restrict__ out,
                                           int total_heads, int n_heads, float eps, bool x32, bool h16) {
+    if constexpr (LIVE) { n_heads = kLiveOHeads; x32 = h16 = true; }
     const int th = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (th >= total_heads) return;
     const int h = th % n_heads;
@@ -3307,7 +3574,8 @@ __global__ void k_gdp_o_norm_gated_warp64(const __nv_bfloat16* __restrict__ x,
     const float2 wv = nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(w + wbase)[lane]);
     const float g0 = xv.x * d_silu(zv.x);
     const float g1 = xv.y * d_silu(zv.y);
-    const float inv_rms = rsqrtf(warp_reduce_sum(g0 * g0 + g1 * g1) * (1.0f / 64.0f) + eps);
+    const float sq = PROMPT ? warp_reduce_sum(g0 * g0 + g1 * g1) : d_o_norm_sum(g0, g1, lane);
+    const float inv_rms = rsqrtf(sq * (1.0f / 64.0f) + eps);
     reinterpret_cast<uint32_t*>(out + base)[lane] = nano_st162(g0 * inv_rms * wv.x, g1 * inv_rms * wv.y, h16);
 }
 
@@ -3317,10 +3585,13 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          uint8_t* out_act_q8, bool x32) {
     const int K_tot = n_heads * head_v_dim;
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (head_v_dim & 31) == 0);
-    if (!fuse_q8 && head_v_dim == 64 && T >= 16 &&
+    if (!fuse_q8 && head_v_dim == 64 &&
         ((((uintptr_t)x | (uintptr_t)z | (uintptr_t)w | (uintptr_t)out) & 3u) == 0u)) {
         const int total_heads = T * n_heads;
-        k_gdp_o_norm_gated_warp64<<<(total_heads + 3) / 4, 128, 0, stream>>>(
+        const bool live = n_heads == kLiveOHeads && x32 && nano_act_f16();
+        const auto k = T >= 16 ? (live ? k_gdp_o_norm_gated_warp64<true, true> : k_gdp_o_norm_gated_warp64<true, false>)
+                               : (live ? k_gdp_o_norm_gated_warp64<false, true> : k_gdp_o_norm_gated_warp64<false, false>);
+        k<<<(total_heads + 3) / 4, 128, 0, stream>>>(
             x, z, w, out, total_heads, n_heads, eps, x32, nano_act_f16());
         return;
     }
@@ -3430,12 +3701,31 @@ __global__ void k_kv_cache_append_q4_0(const __nv_bfloat16* __restrict__ k,
     quant_one(v, v_cache);
 }
 
+// rows of 16-byte aligned bf16 / fp16 values into their caches at row pos_start (pos_d: the device's), 8 values a thread; b may be null
+__global__ void __launch_bounds__(256) k_rows_append16(const uint4* __restrict__ a, uint4* __restrict__ a_cache, const uint4* __restrict__ b,
+                                                       uint4* __restrict__ b_cache, int pos_start, int row_u4, int n_u4, const int32_t* __restrict__ pos_d) {
+    const int i = (int)(blockIdx.x * 256u + threadIdx.x);
+    if (i >= n_u4) return;
+    const int64_t at = (int64_t)(pos_d ? pos_d[0] : pos_start) * row_u4 + i;
+    a_cache[at] = a[i];
+    if (b) b_cache[at] = b[i];
+}
+static bool rows_append16(const __nv_bfloat16* a, void* a_cache, const __nv_bfloat16* b, void* b_cache, int pos_start, int T, int D, const int32_t* pos_d,
+                          cudaStream_t st) {
+    const int64_t n = (int64_t)T * D / 8;
+    if ((D & 7) != 0 || n > (1 << 30) || !nano_al16(a, static_cast<const __nv_bfloat16*>(a_cache), b, static_cast<const __nv_bfloat16*>(b_cache))) return false;
+    k_rows_append16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(reinterpret_cast<const uint4*>(a), static_cast<uint4*>(a_cache),
+        reinterpret_cast<const uint4*>(b), static_cast<uint4*>(b_cache), pos_start, D / 8, (int)n, pos_d);
+    return true;
+}
+
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
                         NcKvType kv_type, const int32_t* pos_d) {
     if (T <= 0) return;
     if (kv_type == NcKvType::BF16) {
+        if (rows_append16(k, k_cache, v, v_cache, pos_start, T, head_dim, pos_d, stream)) return;
         int64_t total = (int64_t)T * head_dim;
         k_kv_cache_append<<<(int)((total + 255) / 256), 256, 0, stream>>>(
             k, v, static_cast<__nv_bfloat16*>(k_cache), static_cast<__nv_bfloat16*>(v_cache),
@@ -3459,14 +3749,16 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 // reads), and to the cell's VRAM slot only when the cell is resident (page_table >= 0) - so a slot never holds a stale
 // row and nothing needs invalidating after a rejected draft.  16-byte stores (one thread per 8 values of K and of V);
 // the values are the bf16 rows k_kv_cache_append writes, unchanged.
-__global__ void k_kv_cache_append_stream(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* host_k, uint4* host_v,
+template <int ROW>   // row_u4 as a constant (0: any)
+__global__ void __launch_bounds__(256) k_kv_cache_append_stream(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* host_k, uint4* host_v,
                                          uint4* stage_k, uint4* stage_v, uint4* slot_k, uint4* slot_v,
                                          const int32_t* __restrict__ page_table, int pos_start, int T, int row_u4,
                                          const int32_t* __restrict__ pos_d) {
+    if constexpr (ROW != 0) row_u4 = ROW;
     if (pos_d) pos_start = pos_d[0];
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (int64_t)T * row_u4) return;
-    const int t = (int)(idx / row_u4), c = (int)(idx % row_u4);
+    const unsigned idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= (unsigned)T * (unsigned)row_u4) return;
+    const int t = (int)(idx / (unsigned)row_u4), c = (int)(idx % (unsigned)row_u4);
     const int64_t pos = pos_start + t;
     const uint4 kk = k[idx], vv = v[idx];
     const int64_t at = pos * row_u4 + c;
@@ -3482,7 +3774,8 @@ void nano_kv_append_stream(const __nv_bfloat16* k, const __nv_bfloat16* v, void*
     if (T <= 0) return;
     const int row_u4 = head_dim * 2 / 16;
     const int64_t total = (int64_t)T * row_u4;
-    k_kv_cache_append_stream<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+    const auto kern = row_u4 == 32 ? k_kv_cache_append_stream<32> : k_kv_cache_append_stream<0>;
+    kern<<<(int)((total + 255) / 256), 256, 0, stream>>>(
         reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
         static_cast<uint4*>(host_v), static_cast<uint4*>(stage_k), static_cast<uint4*>(stage_v), static_cast<uint4*>(slot_k),
         static_cast<uint4*>(slot_v), page_table, pos_start, T, row_u4, pos_d);
@@ -3502,6 +3795,7 @@ __global__ void k_idx_k_cache_append(const __nv_bfloat16* __restrict__ k_idx,
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream, const int32_t* pos_d) {
+    if (rows_append16(k_idx, idx_k_cache, nullptr, nullptr, pos_start, T, idx_dim, pos_d, stream)) return;
     int64_t total = (int64_t)T * idx_dim;
     k_idx_k_cache_append<<<(int)((total + 255) / 256), 256, 0, stream>>>(
         k_idx, idx_k_cache, pos_start, T, idx_dim, pos_d);
@@ -3510,11 +3804,13 @@ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cach
 // NANO: a decode window's launches between the input product and the selection, one block a job (256 threads): block 0 appends the K/V
 // rows (k_kv_cache_append_stream; page_table null: the cache holds every cell), blocks 1 .. T the LayerNorm of the indexer keys straight
 // into their cache, blocks T + 1 .. 2 T the LayerNorm of the indexer's query input.  They read the product and x only and write apart.
-// The LayerNorm is k_layernorm_bf16's, step for step (the same bits).  f16: K, V, the key's input and its cache hold fp16.
+// The LayerNorm is k_layernorm_bf16's (d_layernorm_row).  f16: K, V, the key's input and its cache hold fp16.
 struct NanoLn { const __nv_bfloat16 *in, *w, *b; __nv_bfloat16* out; int H; bool in16, out16; };
+template <bool LIVE>
 __global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* host_k, uint4* host_v,
                                                              uint4* slot_k, uint4* slot_v, const int32_t* __restrict__ page_table, NanoLn ik, NanoLn x,
                                                              const int32_t* __restrict__ pos_d, int T, float eps) {
+    if constexpr (LIVE) { x.H = kLiveH; ik.in16 = ik.out16 = x.in16 = x.out16 = true; }
     const int tid = threadIdx.x, pos = pos_d[0];
     if (blockIdx.x == 0) {
         if (tid >= T * 32) return;
@@ -3526,51 +3822,48 @@ __global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __rest
         if (sl >= 0) { slot_k[(int64_t) sl * 32 + c] = kk; slot_v[(int64_t) sl * 32 + c] = vv; }
         return;
     }
-    const int job = blockIdx.x - 1, t = job % T;
-    const NanoLn& L = job < T ? ik : x;
-    const int H = L.H;
-    __shared__ float s_sum[8];
-    __shared__ float s_sq[8];
-    const __nv_bfloat16* row = L.in + (int64_t) t * H;
-    float sum = 0.0f, sumsq = 0.0f;
-    for (int h = tid; h < H; h += 256) {
-        const float y = nano_ld16(row + h, L.in16);
-        sum += y;
-        sumsq = fmaf(y, y, sumsq);
-    }
-    const int lane = tid & 31, wid = tid >> 5;
-    float two[2] = {sum, sumsq};
-    const float part = lanes::tsum<2>(two, lane);
-    if (lane == 0) s_sum[wid] = part;
-    if (lane == 16) s_sq[wid] = part;
-    lanes::lds_barrier();
-    float ts = 0.0f, tq = 0.0f;
-    if (wid == 0) {
-        float v[2] = {(tid < 8) ? s_sum[tid] : 0.0f, (tid < 8) ? s_sq[tid] : 0.0f};
-        ts = lanes::tsum<2>(v, lane);
-        tq = lanes::lane_read(ts, 16);
-    }
-    if (tid == 0) {
-        const float mean = ts / (float) H;
-        const float var = fmaxf(0.0f, tq / (float) H - mean * mean);
-        s_sum[0] = mean;
-        s_sq[0] = rsqrtf(var + eps);
-    }
-    lanes::lds_barrier();
-    const float mean = s_sum[0], inv_std = s_sq[0];
-    __nv_bfloat16* dst = L.out + (int64_t) (job < T ? pos + t : t) * H;
-    for (int h = tid; h < H; h += 256) {
-        const float y = (nano_ld16(row + h, L.in16) - mean) * inv_std;
-        nano_st16(dst + h, fmaf(y, nc_bf16_to_f32_dev(L.w[h]), nc_bf16_to_f32_dev(L.b[h])), L.out16);
-    }
+    __shared__ float s[16];
+    const int job = blockIdx.x - 1;
+    if (job < T) d_layernorm_row<128>(ik.in + (int64_t) job * 128, ik.w, ik.b, ik.out + (int64_t) (pos + job) * 128, 128, eps, ik.in16, ik.out16, s);
+    else d_layernorm_row<LIVE ? kLiveH : 0>(x.in + (int64_t) (job - T) * x.H, x.w, x.b, x.out + (int64_t) (job - T) * x.H, x.H, eps, x.in16, x.out16, s);
 }
 void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* slot_k, void* slot_v,
                          const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
                          __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
                          __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t st) {
     const NanoLn a{ik, ikw, ikb, idx_k_cache, 128, f16, f16}, b{x, xw, xb, qin, H, nano_act_f16(), nano_act_f16()};
-    k_nano_dsa_window_pre<<<(unsigned) (1 + 2 * T), 256, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
+    const auto kern = H == kLiveH && f16 && nano_act_f16() ? k_nano_dsa_window_pre<true> : k_nano_dsa_window_pre<false>;
+    kern<<<(unsigned) (1 + 2 * T), 256, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
         static_cast<uint4*>(host_v), static_cast<uint4*>(slot_k), static_cast<uint4*>(slot_v), page_table, a, b, pos_d, T, eps);
+}
+// The same for a prompt, a block a token: its K/V row to the host copy, the staging pool and its slot (each if given; page_table null: the
+// slot of a cell is the cell), its indexer key's LayerNorm straight into the cache.
+template <bool F16>
+__global__ void __launch_bounds__(128) k_nano_dsa_prompt_pre(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* host_k, uint4* host_v,
+                                                             uint4* stage_k, uint4* stage_v, uint4* slot_k, uint4* slot_v,
+                                                             const int32_t* __restrict__ page_table, const __nv_bfloat16* __restrict__ ik,
+                                                             const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ b,
+                                                             __nv_bfloat16* __restrict__ idx_k_cache, int pos_start, float eps) {
+    const int t = blockIdx.x, pos = pos_start + t, c = threadIdx.x;
+    if (c < 32) {
+        const uint4 kk = k[(int64_t) t * 32 + c], vv = v[(int64_t) t * 32 + c];
+        const int64_t at = (int64_t) pos * 32 + c;
+        if (host_k) { host_k[at] = kk; host_v[at] = vv; }
+        if (stage_k) { stage_k[at] = kk; stage_v[at] = vv; }
+        const int sl = page_table ? page_table[pos] : pos;
+        if (sl >= 0) { slot_k[(int64_t) sl * 32 + c] = kk; slot_v[(int64_t) sl * 32 + c] = vv; }
+    }
+    __shared__ float s[16];
+    d_layernorm_row<128, 128>(ik + (int64_t) t * 128, w, b, idx_k_cache + (int64_t) pos * 128, 128, eps, F16, F16, s);
+}
+void nano_dsa_prompt_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* stage_k, void* stage_v, void* slot_k,
+                         void* slot_v, const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
+                         __nv_bfloat16* idx_k_cache, int pos_start, int T, float eps, bool f16, cudaStream_t st) {
+    if (T <= 0) return;
+    const auto kern = f16 ? k_nano_dsa_prompt_pre<true> : k_nano_dsa_prompt_pre<false>;
+    kern<<<(unsigned) T, 128, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
+        static_cast<uint4*>(host_v), static_cast<uint4*>(stage_k), static_cast<uint4*>(stage_v), static_cast<uint4*>(slot_k),
+        static_cast<uint4*>(slot_v), page_table, ik, ikw, ikb, idx_k_cache, pos_start, eps);
 }
 
 // Vectorized 128-bit LDG.E.128 DSA Lightning Indexer scorer (8 keys/block, shared Q_idx, ~850 GB/s at 256K!)
@@ -4654,27 +4947,35 @@ __device__ __forceinline__ uint64_t router_order(float ky, int32_t id) {
     return ((uint64_t) lanes::order_key(ky) << 32) | (uint32_t) ~id;
 }
 
-// 1 block of 256 threads per token, E <= 512, K <= 16: each warp lists the first K of its 64 experts, warp 0 merges the eight lists.  The
-// weights are the experts' own scores, summed in rank order.
+// 1 block of 256 threads per token, E <= 512, K <= 16: each warp lists the first K of its 64 experts (two neighbours a thread), warp 0
+// merges the eight lists.  The weights are the experts' own scores, summed in rank order.  LIVE: E, K and the biases' use as constants.
+constexpr int kLiveE = 512, kLiveK = 10;
+template <bool LIVE>
 __global__ void __launch_bounds__(256) k_moe_router_topk_par(const float* __restrict__ logits,
                                       const float* __restrict__ biases,
                                       int32_t* __restrict__ topk_ids,
                                       float* __restrict__ topk_weights,
                                       int E, int K, float routed_scale,
                                       bool bias_in_score_space) {
+    if constexpr (LIVE) { E = kLiveE; K = kLiveK; bias_in_score_space = true; }
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const float* l_row = logits + (int64_t)t * E;
     __shared__ float    s_sc[512];
     __shared__ uint64_t s_top[8 * 16];
 
+    float2 lv, bv = make_float2(0.0f, 0.0f);
+    if constexpr (LIVE) {
+        lv = reinterpret_cast<const float2*>(l_row)[tid];
+        bv = reinterpret_cast<const float2*>(biases)[tid];
+    }
     uint64_t ky[2];
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
-        const int e = tid + j * 256;
+        const int e = 2 * tid + j;
         ky[j] = 0;
-        if (e < E) {
-            const float lg = l_row[e], sc = nc_safe_sigmoid(lg);
-            float b = biases ? biases[e] : 0.0f;
+        if (LIVE || e < E) {
+            const float lg = LIVE ? (j ? lv.y : lv.x) : l_row[e], sc = nc_safe_sigmoid(lg);
+            float b = LIVE ? (j ? bv.y : bv.x) : biases ? biases[e] : 0.0f;
             if (nc_f32_isnan_bits(b)) b = 0.0f;
             ky[j] = router_order(nc_sanitize_router_key(bias_in_score_space ? (sc + b) : (lg + b)), e);
             s_sc[e] = sc;
@@ -4781,7 +5082,8 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
             router_logits, router_biases, topk_ids, topk_weights, E, K, routed_scale, bias_in_score_space);
         return;
     }
-    ncpdl::launch(k_moe_router_topk_par, dim3(T), dim3(256), 0, stream,
+    const bool live = E == kLiveE && K == kLiveK && router_biases != nullptr && bias_in_score_space;
+    ncpdl::launch(live ? k_moe_router_topk_par<true> : k_moe_router_topk_par<false>, dim3(T), dim3(256), 0, stream,
         router_logits, router_biases, topk_ids, topk_weights,
         E, K, routed_scale, bias_in_score_space);
 }
@@ -5681,9 +5983,39 @@ __global__ void k_gdp_replay_unpack(const uint8_t* __restrict__ replay, int row0
     else if (c < dq + dk + dv + dd + db) gdp_put_gate(beta, (int64_t)t * db + (c - dq - dk - dv - dd), gates[c - dq - dk - dv], f32);
 }
 
+// Both ways where a row is a plain copy (F32 gates, every part and the row a multiple of 16 bytes): 16 bytes a thread
+struct ReplayParts { uint4* p[5]; int n[5]; };   // q, k, v, decay, beta: [T][n] uint4
+template <bool PACK>
+__global__ void __launch_bounds__(256) k_gdp_replay_copy(uint4* replay, ReplayParts s, int row_u4) {
+    int c = (int)(blockIdx.x * 256u + threadIdx.x), i = 0;
+    const int t = blockIdx.y;
+    uint4* row = replay + (int64_t)t * row_u4 + c;
+    while (i < 5 && c >= s.n[i]) { c -= s.n[i]; ++i; }
+    if (i == 5) return;
+    uint4* part = s.p[i] + (int64_t)t * s.n[i] + c;
+    if (PACK) *row = *part;
+    else *part = *row;
+}
+static bool replay_copy(bool pack, const void* replay, int row0, int T, const void* const (&p)[5], const int (&bytes)[5], size_t row_bytes, cudaStream_t st) {
+    ReplayParts s;
+    uintptr_t al = reinterpret_cast<uintptr_t>(replay) | row_bytes;
+    int n = 0;
+    for (int i = 0; i < 5; ++i) {
+        al |= reinterpret_cast<uintptr_t>(p[i]) | (unsigned) bytes[i];
+        s.p[i] = static_cast<uint4*>(const_cast<void*>(p[i]));
+        n += s.n[i] = bytes[i] / 16;
+    }
+    if ((al & 15u) != 0) return false;
+    uint4* rows = static_cast<uint4*>(const_cast<void*>(replay)) + (size_t) row0 * (row_bytes / 16);
+    const auto k = pack ? k_gdp_replay_copy<true> : k_gdp_replay_copy<false>;
+    k<<<dim3((unsigned) ((n + 255) / 256), (unsigned) T), 256, 0, st>>>(rows, s, (int) (row_bytes / 16));
+    return true;
+}
+
 void nano_gdp_replay_pack(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                           const __nv_bfloat16* decay, const __nv_bfloat16* beta, void* replay, int row0, int T,
                           int dq, int dk, int dv, int dd, int db, size_t row_bytes, cudaStream_t stream, unsigned f32) {
+    if ((f32 & 1u) && replay_copy(true, replay, row0, T, {q, k, v, decay, beta}, {2 * dq, 2 * dk, 2 * dv, 4 * dd, 4 * db}, row_bytes, stream)) return;
     const int n = dq + dk + dv + dd + db;
     k_gdp_replay_pack<<<dim3((n + 255) / 256, T), 256, 0, stream>>>(q, k, v, decay, beta, static_cast<uint8_t*>(replay), row0,
                                                                     dq, dk, dv, dd, db, row_bytes, f32);
@@ -5692,6 +6024,7 @@ void nano_gdp_replay_pack(const __nv_bfloat16* q, const __nv_bfloat16* k, const 
 void nano_gdp_replay_unpack(const void* replay, int row0, int T, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
                             __nv_bfloat16* decay, __nv_bfloat16* beta, int dq, int dk, int dv, int dd, int db,
                             size_t row_bytes, cudaStream_t stream, unsigned f32) {
+    if ((f32 & 1u) && replay_copy(false, replay, row0, T, {q, k, v, decay, beta}, {2 * dq, 2 * dk, 2 * dv, 4 * dd, 4 * db}, row_bytes, stream)) return;
     const int n = dq + dk + dv + dd + db;
     k_gdp_replay_unpack<<<dim3((n + 255) / 256, T), 256, 0, stream>>>(static_cast<const uint8_t*>(replay), row0, q, k, v, decay, beta,
                                                                       dq, dk, dv, dd, db, row_bytes, f32);
@@ -5722,13 +6055,11 @@ __global__ void __launch_bounds__(256) k_nano_quant_q8_1(const __nv_bfloat16* __
     const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
     if (i >= n) return;   // n is a multiple of 32: only whole warps return
     const float xi = nano_ld16(x + i, h16);
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
-    }
-    const float d = strata::kernels::q8_1_finite(amax / 127.0f);
+    const float amax = lanes::lane_fmax(fabsf(xi)), sum = lanes::lane_sum(xi);
+    float d;
+    if (amax >= 1e-30f) d = lanes::div_const<127>(amax);
+    else d = amax / 127.0f;   // a NaN, or a quotient that may be denormal
+    d = strata::kernels::q8_1_finite(d);
     y[i >> 5].qs[i & 31] = strata::kernels::q8_1_quant(xi, d, amax);
     if ((i & 31) == 0) y[i >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
@@ -5755,14 +6086,59 @@ __global__ void k_nano_f32_to_bf16_split(const float* __restrict__ in, int64_t l
     else if ((sp.half >> i) & 1u) reinterpret_cast<__half*>(sp.o[i])[(int64_t) (r0 + r) * sp.d[i] + col] = nano_f32_to_half(v);
     else sp.o[i][(int64_t) (r0 + r) * sp.d[i] + col] = nc_f32_to_bf16_dev(v);
 }
+__global__ void __launch_bounds__(256) k_nano_bf16_to_f16_8(uint4* x, int64_t n8) {   // 8 values a thread
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n8) return;
+    float v[8];
+    nano_ld168(x[i], false, v);
+    x[i] = nano_st168(v, true);
+}
 __global__ void k_nano_bf16_to_f16(__nv_bfloat16* x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
     if (i < n) reinterpret_cast<__half*>(x)[i] = nano_f32_to_half(nc_bf16_to_f32_dev(x[i]));
 }
 
+// The kernels above for columns in fours (every boundary, the strides and the pointers with them): 4 values a thread
+template <bool ACT, bool H16>
+__global__ void __launch_bounds__(256) k_nano_f32_to_16_2d4(const float4* __restrict__ in, int64_t ldi4, uint2* __restrict__ out, int64_t ldo4, int cols4, float act,
+                                                            float inv_act) {
+    const int c = (int)(blockIdx.x * 256u + threadIdx.x), r = blockIdx.y;
+    if (c >= cols4) return;
+    float4 v = in[r * ldi4 + c];
+    if (ACT) {
+        v.x = d_clamped_relu2_fp32(v.x, act, inv_act); v.y = d_clamped_relu2_fp32(v.y, act, inv_act);
+        v.z = d_clamped_relu2_fp32(v.z, act, inv_act); v.w = d_clamped_relu2_fp32(v.w, act, inv_act);
+    }
+    out[r * ldo4 + c] = make_uint2(nano_st162(v.x, v.y, H16), nano_st162(v.z, v.w, H16));
+}
+__global__ void __launch_bounds__(256) k_nano_f32_to_split4(const float4* __restrict__ in, int64_t ldi4, NanoSplit6 sp, int r0, int c0, int cols4) {
+    const int c = (int)(blockIdx.x * 256u + threadIdx.x), r = blockIdx.y;
+    if (c >= cols4) return;
+    int col = c0 + 4 * c, i = 0;
+    while (i < 5 && col >= sp.d[i]) { col -= sp.d[i]; ++i; }
+    const float4 v = in[r * ldi4 + c];
+    const int64_t at = ((int64_t)(r0 + r) * sp.d[i] + col) >> 2;
+    if ((sp.wide >> i) & 1u) reinterpret_cast<float4*>(sp.o[i])[at] = v;
+    else {
+        const bool h = ((sp.half >> i) & 1u) != 0;
+        reinterpret_cast<uint2*>(sp.o[i])[at] = make_uint2(nano_st162(v.x, v.y, h), nano_st162(v.z, v.w, h));
+    }
+}
+static bool split_in_fours(const NanoSplit6& sp, int cols_end) {   // the parts the columns up to cols_end reach
+    int at = 0;
+    for (int i = 0; i < 6 && at < cols_end; at += sp.d[i++])
+        if ((sp.d[i] & 3) != 0 || (reinterpret_cast<uintptr_t>(sp.o[i]) & 15u) != 0) return false;
+    return true;
+}
+
 static void nano_f32_rows_to_split(const float* in, int64_t ldi, const NanoSplit6& sp, int r0, int c0, int rows, int cols, cudaStream_t st) {
     for (int a = 0; a < rows; a += 65535) {
         const int rr = std::min(65535, rows - a);
+        if (((ldi | c0 | cols) & 3) == 0 && nano_al16(in) && split_in_fours(sp, c0 + cols)) {
+            k_nano_f32_to_split4<<<dim3((unsigned) ((cols / 4 + 255) / 256), (unsigned) rr), 256, 0, st>>>(reinterpret_cast<const float4*>(in + (int64_t) a * ldi), ldi / 4,
+                                                                                                         sp, r0 + a, c0, cols / 4);
+            continue;
+        }
         k_nano_f32_to_bf16_split<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rr), 256, 0, st>>>(in + (int64_t) a * ldi, ldi, sp, r0 + a,
                                                                                                          c0, rr, cols);
     }
@@ -5771,6 +6147,14 @@ static void nano_f32_rows_to_split(const float* in, int64_t ldi, const NanoSplit
 void nano_f32_rows_to_bf16(const float* in, int64_t ldi, __nv_bfloat16* out, int64_t ldo, int rows, int cols, cudaStream_t st, float act = 0.0f) {
     for (int r0 = 0; r0 < rows; r0 += 65535) {
         const int rr = std::min(65535, rows - r0);
+        if (((ldi | ldo | cols) & 3) == 0 && nano_al16(in) && (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+            const bool h = nano_act_f16();
+            const auto k = act > 0.0f ? (h ? k_nano_f32_to_16_2d4<true, true> : k_nano_f32_to_16_2d4<true, false>)
+                                      : (h ? k_nano_f32_to_16_2d4<false, true> : k_nano_f32_to_16_2d4<false, false>);
+            k<<<dim3((unsigned) ((cols / 4 + 255) / 256), (unsigned) rr), 256, 0, st>>>(reinterpret_cast<const float4*>(in + (int64_t) r0 * ldi), ldi / 4,
+                reinterpret_cast<uint2*>(out + (int64_t) r0 * ldo), ldo / 4, cols / 4, act, act > 0.0f ? 1.0f / act : 0.0f);
+            continue;
+        }
         k_nano_f32_to_bf16_2d<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rr), 256, 0, st>>>(
             in + (int64_t) r0 * ldi, ldi, out + (int64_t) r0 * ldo, ldo, rr, cols, act, nano_act_f16());
     }
@@ -5790,7 +6174,11 @@ bool nano_wmma_env() {   // Gemm::bf16's switch: STRATA_WMMA_GEMM on, STRATA_WMM
 }
 }  // namespace
 
-void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t st) { if (n > 0) k_nano_bf16_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n); }
+void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t st) {
+    if (n <= 0) return;
+    if ((n & 7) == 0 && nano_al16(x)) k_nano_bf16_to_f16_8<<<(unsigned) ((n / 8 + 255) / 256), 256, 0, st>>>(reinterpret_cast<uint4*>(x), n / 8);
+    else k_nano_bf16_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n);
+}
 bool nano_prompt_wmma() { return nano_wmma_env() && nano_dsa_wmma_on(); }
 void nano_linear_set_mode(int mode) { g_nano_lin_mode = mode; }
 bool nano_q8x_on() {   // STRATA_NANO_Q8X=0: decode's Q8_0 linears on int8 activations (native_mmvq) again
@@ -5867,6 +6255,12 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
 }  // namespace strata::nano::nk
 namespace strata::nano {
 void act16_rows(const float* in, uint16_t* out, int64_t n, void* stream) {
-    if (n > 0) nk::k_nano_f32_to_bf16_2d<<<dim3((unsigned) ((n + 255) / 256), 1), 256, 0, (cudaStream_t) stream>>>(in, n, reinterpret_cast<__nv_bfloat16*>(out), n, 1, (int) n, 0.0f, nk::nano_act_f16());
+    if (n <= 0) return;
+    if ((n & 3) == 0 && nk::nano_al16(in) && (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+        const auto k = nk::nano_act_f16() ? nk::k_nano_f32_to_16_2d4<false, true> : nk::k_nano_f32_to_16_2d4<false, false>;
+        k<<<dim3((unsigned) ((n / 4 + 255) / 256), 1), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(in), n / 4, reinterpret_cast<uint2*>(out), n / 4, (int) (n / 4), 0.0f, 0.0f);
+        return;
+    }
+    nk::k_nano_f32_to_bf16_2d<<<dim3((unsigned) ((n + 255) / 256), 1), 256, 0, (cudaStream_t) stream>>>(in, n, reinterpret_cast<__nv_bfloat16*>(out), n, 1, (int) n, 0.0f, nk::nano_act_f16());
 }
 }  // namespace strata::nano

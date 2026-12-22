@@ -8,6 +8,7 @@
 //           With --head GGUF --offset BYTES --h FILE also on a model's own head and activations
 //   step3upload: the prompt's uploads and the start's slot fill (nano_upload_parity.cu; --only step3upload, alone)
 //   step3launches:  launches joined into one against the sequence they stand for (nano_step3b_launches.cu)
+//   step3kernels, step3probe (alone): the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
 #include "nano_kernels.cuh"
 #include "nano_planes.hpp"
@@ -43,6 +44,7 @@ void grouped(const unsigned long long* grp_up, const unsigned long long* grp_dow
 int nano_step3_parity();   // nano_step3_parity.cu
 int nano_upload_parity();   // nano_upload_parity.cu
 int nano_step3b_launches();   // nano_step3b_launches.cu
+int nano_step3b_kernels(), nano_step3b_probe();   // nano_step3b_kernels.cu
 using namespace strata::nano::nk;
 using bf = __nv_bfloat16;
 static cudaStream_t st;
@@ -277,6 +279,7 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
     if (only.find("step3upload") != std::string::npos) { bad = nano_upload_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     if (only.find("step3launches") != std::string::npos) { bad = nano_step3b_launches(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
+    if (part("step3kernels") || part("step3probe")) { bad = part("step3probe") ? nano_step3b_probe() : nano_step3b_kernels(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     if (only.find("step3") != std::string::npos) { bad = nano_step3_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     std::printf("part step3 not run (the kernels before the rewrite against now): --only step3\n");

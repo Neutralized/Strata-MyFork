@@ -194,6 +194,11 @@ void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* h
                          const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
                          __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
                          __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t stream);
+/// The same for a prompt, all T rows in one launch: the K/V rows into the host copy, the staging pool and the cache (a null pointer: none;
+/// page_table null: the cache holds every cell), the indexer key's LayerNorm (128 values a row) into its cache.
+void nano_dsa_prompt_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* stage_k, void* stage_v, void* slot_k,
+                         void* slot_v, const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
+                         __nv_bfloat16* idx_k_cache, int pos_start, int T, float eps, bool f16, cudaStream_t stream);
 void nano_dsa_v2_set(int bits);     ///< tests: STRATA_NANO_DSA_V2
 void nano_conv_rows_set(int on);   ///< tests: the prompt convolution in slices of T (1) or row after row (0)
 /// nano_q8x.cu: Q8_0 W [N][K] times bf16 A [T][K] in one launch (T <= 8, K a multiple of 128), activations not quantised.  The

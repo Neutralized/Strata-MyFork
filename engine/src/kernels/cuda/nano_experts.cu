@@ -40,12 +40,6 @@ __device__ __forceinline__ float nx_e8m0(uint8_t e) {
     if (e == 0) return 0.0f;
     return __uint_as_float((uint32_t) e << 23);
 }
-// 2 * |E2M1| = {0,1,2,3,4,6,8,12}, sign bit 3
-__device__ __forceinline__ float nx_e2m1_2x(uint32_t nib) {
-    const uint32_t mag = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
-    const float v = __uint2float_rn(mag);
-    return __uint_as_float(__float_as_uint(v) | ((nib & 8u) << 28));
-}
 __device__ __forceinline__ float2 nx_bf162(uint32_t p) {
     float2 r;
     r.x = __uint_as_float((p & 0xFFFFu) << 16);
@@ -55,6 +49,38 @@ __device__ __forceinline__ float2 nx_bf162(uint32_t p) {
 
 typedef const STRATA_GLOBAL_MEM uint8_t* nx_bytes;   // weights: a pointer from an integer table, known to be the card's memory
 
+#if STRATA_LANE_OPS_AMD
+// One GGUF MXFP4 block (17 bytes, any alignment): its 16 code bytes and half its scale.  Values 0 .. 15 are the low nibbles of the code
+// bytes, 16 .. 31 the high ones.
+typedef uint32_t nx_u4a1 __attribute__((ext_vector_type(4), aligned(1)));
+__device__ __forceinline__ void nx_load_block(nx_bytes b, uint32_t (&q)[4], float& sc_half) {
+    sc_half = 0.5f * nx_e8m0(b[0]);
+    const nx_u4a1 v = *(const STRATA_GLOBAL_MEM nx_u4a1*) (b + 1);
+    q[0] = v.x; q[1] = v.y; q[2] = v.z; q[3] = v.w;
+}
+// 4 nibbles (one a byte) -> 4 floats 2 x E2M1: their upper two bytes from tables, a zero keeps its sign
+__device__ __forceinline__ void nx_nib4_f32(uint32_t x, float* f) {
+    const uint32_t idx = x & 0x07070707u;
+    const uint32_t hb = __builtin_amdgcn_perm(0x41414040u, 0x40403F00u, idx) | ((x & 0x08080808u) << 4);
+    const uint32_t lb = __builtin_amdgcn_perm(0x4000C080u, 0x40008000u, idx);
+    f[0] = __uint_as_float(__builtin_amdgcn_perm(hb, lb, 0x04000C0Cu));
+    f[1] = __uint_as_float(__builtin_amdgcn_perm(hb, lb, 0x05010C0Cu));
+    f[2] = __uint_as_float(__builtin_amdgcn_perm(hb, lb, 0x06020C0Cu));
+    f[3] = __uint_as_float(__builtin_amdgcn_perm(hb, lb, 0x07030C0Cu));
+}
+// the block's values 8 u .. 8 u + 7
+__device__ __forceinline__ void nx_decode8(const uint32_t (&q)[4], int u, float (&w)[8]) {
+    const uint32_t a = q[2 * (u & 1)], b = q[2 * (u & 1) + 1];
+    nx_nib4_f32(u >= 2 ? (a >> 4) & 0x0F0F0F0Fu : a & 0x0F0F0F0Fu, w);
+    nx_nib4_f32(u >= 2 ? (b >> 4) & 0x0F0F0F0Fu : b & 0x0F0F0F0Fu, w + 4);
+}
+#else
+// 2 * |E2M1| = {0,1,2,3,4,6,8,12}, sign bit 3
+__device__ __forceinline__ float nx_e2m1_2x(uint32_t nib) {
+    const uint32_t mag = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
+    const float v = __uint2float_rn(mag);
+    return __uint_as_float(__float_as_uint(v) | ((nib & 8u) << 28));
+}
 // One GGUF MXFP4 block (17 bytes, any alignment) -> its 32 values as 4 words of 8 nibbles in VALUE order (UP's packed
 // layout: word u holds values 8u .. 8u+7, value 8u+i in bits 4i..4i+3), and the half scale.
 __device__ __forceinline__ void nx_load_block(nx_bytes b, uint32_t (&w)[4], float& sc_half) {
@@ -77,6 +103,11 @@ __device__ __forceinline__ void nx_load_block(nx_bytes b, uint32_t (&w)[4], floa
         }
     }
 }
+__device__ __forceinline__ void nx_decode8(const uint32_t (&w4)[4], int u, float (&w)[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = nx_e2m1_2x(w4[u] >> (4 * i));
+}
+#endif
 
 // the activations' 16 bits: bf16, or fp16 (h16, f32_mid.hpp g_act_f16)
 __device__ __forceinline__ float nx_half(uint32_t b) {
@@ -88,17 +119,17 @@ __device__ __forceinline__ float nx_half(uint32_t b) {
 __device__ __forceinline__ float2 nx_162(uint32_t p, bool h16) { return h16 ? make_float2(nx_half(p), nx_half(p >> 16)) : nx_bf162(p); }
 __device__ __forceinline__ uint16_t nx_16(float x, bool h16) {
     if (!h16) return nx_f32_to_bf16(x);
-    const half h = __float2half(x > 65504.0f ? 65504.0f : x);   // a clamped ReLU^2: never negative
+    const half h = __float2half(lanes::clamp_half(x));
     uint16_t r;
     __builtin_memcpy(&r, &h, 2);
     return r;
 }
 
-#define NX_DECODE8(p, sc)                                                                         \
-    const float w0 = nx_e2m1_2x(p) * sc, w1 = nx_e2m1_2x(p >> 4) * sc, w2 = nx_e2m1_2x(p >> 8) * sc,  \
-                w3 = nx_e2m1_2x(p >> 12) * sc, w4 = nx_e2m1_2x(p >> 16) * sc,                     \
-                w5 = nx_e2m1_2x(p >> 20) * sc, w6 = nx_e2m1_2x(p >> 24) * sc,                     \
-                w7 = nx_e2m1_2x(p >> 28) * sc;
+#define NX_DECODE8(q, u, sc)                                                                      \
+    float c8[8];                                                                                  \
+    nx_decode8(q, u, c8);                                                                         \
+    const float w0 = c8[0] * sc, w1 = c8[1] * sc, w2 = c8[2] * sc, w3 = c8[3] * sc, w4 = c8[4] * sc,  \
+                w5 = c8[5] * sc, w6 = c8[6] * sc, w7 = c8[7] * sc;
 #define NX_FMA8(acc, xv)                                                                                  \
     {                                                                                                     \
         const float2 x0 = nx_162(xv.x, h16), x1 = nx_162(xv.y, h16), x2 = nx_162(xv.z, h16), x3 = nx_162(xv.w, h16);  \
@@ -118,9 +149,11 @@ __device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr
         uint4 xs[R][A];
         if constexpr (A == 4) {
 #pragma unroll
-            for (int m = 0; m < R; ++m)
+            for (int m = 0; m < R; ++m) {
+                const uint4* x = xr[m] + (unsigned) (blk << 2);
 #pragma unroll
-                for (int u = 0; u < 4; ++u) xs[m][u] = xr[m][(blk << 2) + u];
+                for (int u = 0; u < 4; ++u) xs[m][u] = x[u];
+            }
         }
         uint32_t wd[4];
         float sc_half;
@@ -132,8 +165,7 @@ __device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr
 #pragma unroll
                 for (int m = 0; m < R; ++m) xs[m][0] = xr[m][(blk << 2) + u];
             }
-            const uint32_t p = wd[u];
-            NX_DECODE8(p, sc_half)
+            NX_DECODE8(wd, u, sc_half)
 #pragma unroll
             for (int m = 0; m < R; ++m) NX_FMA8(acc[m], xs[m][A == 4 ? u : 0])
         }
@@ -209,9 +241,9 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
 
 // ---- the fast paths (HIP, gfx12): WMMA (bf16 x bf16 -> f32 matrix cores) and dp4a (int8 dot products) ---------------
 // Shared structure: a block = NW warps x 16 weight rows (NR = 16 NW rows of the output), blockIdx.y = a group.  The K axis
-// runs in slices of 256 values: the slice's raw MXFP4 bytes of the NR rows (136 bytes a row: 8 blocks) are copied to LDS
-// with 8-byte loads (coalesced), the entries' activation slice next to them; each lane then reads its row's block as
-// two words qs[8h .. 8h+7] (h = lane / 16) + the e8m0 byte.  Value 8h + j of the block is the low nibble of qs[8h + j],
+// runs in slices of 256 values: of the slice's MXFP4 blocks of the NR rows (8 a row) the 16 code bytes go to LDS as they are,
+// the scale as a byte apart from them, the entries' activation slice next to both; each lane then reads its row's block as
+// one 64-bit word qs[8h .. 8h+7] (h = lane / 16) + the scale.  A block's rows lie next to each other: a wave reads every bank once.  Value 8h + j of the block is the low nibble of qs[8h + j],
 // value 16 + 8h + j its high nibble, so one lane's 8 bytes feed both 16-wide k tiles of the block.
 //
 // WMMA: the weights are decoded WITHOUT their scale to bf16 (2 x E2M1 = 0, +-1 .. +-12: exact), the activations stay
@@ -231,7 +263,7 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
 #endif
 
 constexpr int kKs = 256;                    // K values a slice
-constexpr int kRowSlice = kKs / 32 * 17;    // raw bytes of one row's slice (136)
+constexpr int kBs = kKs / 32;               // blocks of a row's slice
 constexpr int kXs = kKs + 8;                // bf16 a staged activation row (WMMA), padded against bank conflicts
 
 typedef short nx_bf8 __attribute__((ext_vector_type(8)));
@@ -252,6 +284,8 @@ __device__ __forceinline__ void nx_nib4_16(uint32_t x, uint32_t& p0, uint32_t& p
     p0 = __builtin_amdgcn_perm(hb, 0u, 0x05010400u);
     p1 = __builtin_amdgcn_perm(hb, 0u, 0x07030602u);
 }
+// half an e8m0 scale as the exponent byte of an F32: 0 for a zero or a flushed denormal, 255 stays an infinity (0.5f * nx_e8m0)
+__device__ __forceinline__ uint32_t nx_half_e8(uint32_t e) { return e == 255u ? 255u : e > 1u ? e - 1u : 0u; }
 #if defined(NX_GFX12)
 typedef _Float16 nx_h8 __attribute__((ext_vector_type(8)));
 template <bool H16>
@@ -283,10 +317,12 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
 #if defined(NX_GFX12)
     constexpr int NT = NW * 32, NR = NW * 16 * NTN;
     constexpr int MR = MODE == 0 ? 16 * MF : 8;
-    constexpr int WPT = (NR * 17 + NT - 1) / NT;         // 8-byte weight words a thread stages per slice
+    constexpr int WPT = NR * kBs / NT;            // weight blocks a thread stages per slice
     constexpr int XPT = (MR * (kKs / 8) + NT - 1) / NT;  // 16-byte activation chunks a thread stages per slice
+    static_assert(NR * kBs % NT == 0, "whole passes over the slice's blocks");
     static_assert(MODE == 0 || (MR * (kKs / 8)) % NT == 0, "dp4a staging: whole 4-thread blocks a pass");
-    __shared__ __align__(16) uint8_t s_w[NR * kRowSlice + 16];
+    __shared__ __align__(16) uint4 s_w[kBs][NR + 1];     // + 1: the staging threads' 8 blocks of a row in different banks too
+    __shared__ uint8_t s_we[kBs][NR];
     // WMMA: bf16 rows [MR][kXs]; dp4a: hi plane [MR][kKs], lo plane [MR][kKs] (int8), scales [MR][8]
     constexpr int kXBytes = MODE == 0 ? MR * kXs * 2 : 2 * MR * kKs;
     __shared__ __align__(16) uint8_t s_x[kXBytes];
@@ -320,26 +356,18 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
     const int e0 = grp_start[g], e1 = grp_start[last + 1];
     const nx_bytes wbase = (nx_bytes) wp;
     const size_t row_bytes = (size_t) (K >> 5) * 17;
-    const bool al8 = (wp & 7ull) == 0;
 
-    uint2 wreg[WPT];
+    nx_u4a1 wreg[WPT];
+    uint32_t we[WPT];
     uint4 xreg[XPT];
     int xrow[XPT];   // the activation row of each staged chunk (-1: padding), set once a pass: no index load in the K loop
     auto load_slice = [&](int ks, int row0) {
 #pragma unroll
         for (int u = 0; u < WPT; ++u) {
-            const int i = threadIdx.x + u * NT;
-            if (i < NR * 17) {
-                const int r = i / 17, c = i - r * 17;
-                const nx_bytes src = wbase + (size_t) (row0 + r) * row_bytes + (size_t) (ks >> 5) * 17 + c * 8;
-                if (al8) {
-                    const unsigned long long v = *(const STRATA_GLOBAL_MEM unsigned long long*) src;
-                    wreg[u] = make_uint2((uint32_t) v, (uint32_t) (v >> 32));
-                } else {
-                    wreg[u].x = (uint32_t) src[0] | ((uint32_t) src[1] << 8) | ((uint32_t) src[2] << 16) | ((uint32_t) src[3] << 24);
-                    wreg[u].y = (uint32_t) src[4] | ((uint32_t) src[5] << 8) | ((uint32_t) src[6] << 16) | ((uint32_t) src[7] << 24);
-                }
-            }
+            const int i = threadIdx.x + u * NT, r = i >> 3, c = i & 7;
+            const nx_bytes src = wbase + (size_t) (row0 + r) * row_bytes + (size_t) ((ks >> 5) + c) * kMxfp4BlockBytes;
+            we[u] = src[0];
+            wreg[u] = *(const STRATA_GLOBAL_MEM nx_u4a1*) (src + 1);
         }
 #pragma unroll
         for (int u = 0; u < XPT; ++u) {
@@ -352,11 +380,9 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
     auto store_slice = [&]() {
 #pragma unroll
         for (int u = 0; u < WPT; ++u) {
-            const int i = threadIdx.x + u * NT;
-            if (i < NR * 17) {
-                const int r = i / 17, c = i - r * 17;
-                *reinterpret_cast<uint2*>(s_w + r * kRowSlice + c * 8) = wreg[u];
-            }
+            const int i = threadIdx.x + u * NT, r = i >> 3, c = i & 7;
+            s_w[c][r] = make_uint4(wreg[u].x, wreg[u].y, wreg[u].z, wreg[u].w);
+            s_we[c][r] = (uint8_t) nx_half_e8(we[u]);
         }
 #pragma unroll
         for (int u = 0; u < XPT; ++u) {
@@ -430,7 +456,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                 if (MODE == 0) {
 #pragma unroll
                     for (int f = 0; f < (MODE == 0 ? MF : 1); ++f) {
-                        if (f * 16 < cnt) {
+                        if (f == 0 || f * 16 < cnt) {
                             const uint16_t* xr = reinterpret_cast<const uint16_t*>(s_x) + (f * 16 + n) * kXs + kb * 32 + 8 * h;
                             a0[f] = __builtin_bit_cast(nx_bf8, *reinterpret_cast<const uint4*>(xr));
                             a1[f] = __builtin_bit_cast(nx_bf8, *reinterpret_cast<const uint4*>(xr + 16));
@@ -440,13 +466,9 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
 #pragma unroll
                 for (int j = 0; j < NTN; ++j) {
                     const int wrow = (w * NTN + j) * 16 + n;
-                    const int boff = wrow * kRowSlice + kb * 17;
-                    const float sc = 0.5f * nx_e8m0(s_w[boff]);
-                    const int qo = boff + 1 + 8 * h;
-                    const uint32_t* d = reinterpret_cast<const uint32_t*>(s_w + (qo & ~3));
-                    const uint32_t d0 = d[0], d1 = d[1], d2 = d[2];
-                    const uint32_t sh = (uint32_t) (qo & 3);
-                    const uint32_t q0 = __builtin_amdgcn_alignbyte(d1, d0, sh), q1 = __builtin_amdgcn_alignbyte(d2, d1, sh);
+                    const float sc = __uint_as_float((uint32_t) s_we[kb][wrow] << 23);
+                    const uint2 q01 = reinterpret_cast<const uint2*>(&s_w[kb][wrow])[h];
+                    const uint32_t q0 = q01.x, q1 = q01.y;
                     if (MODE == 0) {
                         uint32_t b[8];
                         nx_nib4_16<H16>(q0 & 0x0F0F0F0Fu, b[0], b[1]);
@@ -457,7 +479,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                         const nx_bf8 b1 = __builtin_bit_cast(nx_bf8, make_uint4(b[4], b[5], b[6], b[7]));
 #pragma unroll
                         for (int f = 0; f < (MODE == 0 ? MF : 1); ++f) {
-                            if (f * 16 < cnt) {
+                            if (f == 0 || f * 16 < cnt) {
                                 nx_f8 t = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
                                 t = nx_mm<H16>(a0[f], b0, t);
                                 t = nx_mm<H16>(a1[f], b1, t);
@@ -500,7 +522,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                         for (int i = 0; i < 8; ++i) {
                             const int m = f * 16 + 8 * h + i;
                             if (UP) {
-                                if (f * 16 < cnt)
+                                if (f == 0 || f * 16 < cnt)
                                     s_o[m * kOs + (w * NTN + j) * 16 + n] = nx_16(nx_clamped_relu2(acc[f][j][i], clamp, inv_clamp), H16);
                             } else if (m < cnt) {
                                 out[(int64_t) ent_idx[m0 + m] * N + row] = acc[f][j][i];
@@ -604,6 +626,29 @@ __global__ void nano_combine_kernel(const float* __restrict__ parts, const float
         s = s + prod;
     }
     out[(int64_t) t * n_out + c] = s;
+}
+
+// the same, 4 values a thread (n_out a multiple of 4, 16-byte aligned rows)
+__global__ void __launch_bounds__(256) nano_combine4_kernel(const float4* __restrict__ parts, const float* __restrict__ weights,
+                                                            float4* __restrict__ out, int k, int n4) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int t = blockIdx.y, c = (int) (blockIdx.x * 256u + threadIdx.x);
+    if (c >= n4) return;
+    const float4* p = parts + (int64_t) t * k * n4 + c;
+    const float* w = weights + (int64_t) t * k;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int r = 0; r < k; ++r, p += n4) {
+        const float4 v = *p;
+        const float wr = w[r];
+#if defined(__HIPCC__)
+        s.x = s.x + v.x * wr; s.y = s.y + v.y * wr; s.z = s.z + v.z * wr; s.w = s.w + v.w * wr;
+#else
+        s.x += __fmul_rn(v.x, wr); s.y += __fmul_rn(v.y, wr); s.z += __fmul_rn(v.z, wr); s.w += __fmul_rn(v.w, wr);
+#endif
+    }
+    out[(int64_t) t * n4 + c] = s;
 }
 
 bool fail(const char* what) {
@@ -738,6 +783,12 @@ void nano_expert_plan(const int32_t* ids, int T, int k, int n_expert, const uint
 
 void nano_expert_combine(const float* parts, const float* weights, float* out, int T, int k, int n_out, void* stream) {
     if (T <= 0) return;
+    if ((n_out & 3) == 0 && ((reinterpret_cast<uintptr_t>(parts) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
+        nano_combine4_kernel<<<dim3((unsigned) ((n_out / 4 + 255) / 256), (unsigned) T), 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<float4*>(out), k, n_out / 4);
+        fail("combine");
+        return;
+    }
     nano_combine_kernel<<<dim3((unsigned) ((n_out + 255) / 256), (unsigned) T), 256, 0, (cudaStream_t) stream>>>(
         parts, weights, out, k, n_out);
     fail("combine");

@@ -23,7 +23,7 @@ __device__ __forceinline__ uint16_t qx_to_bf(float x) {   // nc_f32_to_bf16_dev
     return ((i & 0x7FFFFFFFu) > 0x7F800000u) ? (uint16_t) ((i >> 16) | 64u) : (uint16_t) ((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16);
 }
 __device__ __forceinline__ uint16_t qx_to_half(float x) {   // nearest even; the largest finite value instead of an infinity, a NaN stays one
-    const half h = __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x);
+    const half h = __float2half(lanes::clamp_half(x));
     uint16_t r;
     __builtin_memcpy(&r, &h, 2);
     return r;
@@ -41,9 +41,12 @@ struct QxOut {
     NanoSplit6 sp;       ///< used when both are null
     float act;           ///< > 0: the clamped ReLU^2 of the sum, (act tanh(x / act))^2 for x > 0, before it is stored
     bool half;           ///< bf16 holds fp16 (nano_act_f16)
+    float inv_act;       ///< 1 / act
 };
+// which of QxOut's outputs a kernel has as a constant; kAny reads them
+enum QxTo { kAny, kF32, kHalf, kHalfAct, kSplit };
 
-template <int M, int ROWS, int NW, int U, bool H16>   // H16: the activations are fp16
+template <int M, int ROWS, int NW, int U, bool H16, QxTo TO>   // H16: the activations are fp16
 __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, const QxOut out,
                                                       int K, int N) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -51,6 +54,12 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
     const int bundles = K >> 7;                       // K is a multiple of 128
     const size_t row_bytes = (size_t) (K >> 5) * 34;
     const int sub = lane >> 3, word = lane & 7;
+    const uint8_t* wr[ROWS];                          // the lane's first byte of row r and activation of token m
+    const uint16_t* am[M];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) wr[r] = W + (size_t) (row0 + (row0 + r < N ? r : 0)) * row_bytes;
+#pragma unroll
+    for (int m = 0; m < M; ++m) am[m] = A + (size_t) m * K;
     float acc[M][ROWS] = {};
     for (int b = w; b < bundles; b += NW * U) {
         uint2 x[U][M];
@@ -63,10 +72,10 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
                 const int blk = bb * 4 + sub;
 #pragma unroll
                 for (int m = 0; m < M; ++m)
-                    x[u][m] = *reinterpret_cast<const uint2*>(A + (size_t) m * K + (size_t) blk * 32 + word * 4);
+                    x[u][m] = *reinterpret_cast<const uint2*>(am[m] + (unsigned) (blk * 32 + word * 4));
 #pragma unroll
                 for (int r = 0; r < ROWS; ++r) {
-                    const uint8_t* p = W + (size_t) (row0 + (row0 + r < N ? r : 0)) * row_bytes + (size_t) blk * 34;
+                    const uint8_t* p = wr[r] + (unsigned) (blk * 34);
                     d[u][r] = *reinterpret_cast<const half*>(p);
                     q[u][r] = *reinterpret_cast<const uint32_t*>(p + 2 + word * 4);
                 }
@@ -108,14 +117,14 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
     float s = part[0][e];
 #pragma unroll
     for (int i = 1; i < NW; ++i) s += part[i][e];
-    if (out.act > 0.0f) {
-        const float c = s > 0.0f ? out.act * tanhf(s * (1.0f / out.act)) : 0.0f;
+    if (TO == kHalfAct || (TO == kAny && out.act > 0.0f)) {
+        const float c = s > 0.0f ? out.act * tanhf(s * out.inv_act) : 0.0f;
         s = c * c;
     }
-    if (out.f32 != nullptr) {
+    if (TO == kF32 || (TO == kAny && out.f32 != nullptr)) {
         out.f32[(size_t) m * N + col] = s;
-    } else if (out.bf16 != nullptr) {
-        out.bf16[(size_t) m * N + col] = out.half ? qx_to_half(s) : qx_to_bf(s);
+    } else if (TO == kHalf || TO == kHalfAct || (TO == kAny && out.bf16 != nullptr)) {
+        out.bf16[(size_t) m * N + col] = TO != kAny || out.half ? qx_to_half(s) : qx_to_bf(s);
     } else {
         int c = col, i = 0;
         while (i < 5 && c >= out.sp.d[i]) c -= out.sp.d[i++];
@@ -126,8 +135,13 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
 
 template <int M, int ROWS, int NW, int U>
 void qx_go(const uint8_t* W, const uint16_t* A, const QxOut& o, int K, int N, cudaStream_t st) {
-    if (o.half) k_nano_q8x<M, ROWS, NW, U, true><<<(unsigned) ((N + ROWS - 1) / ROWS), NW * 32, 0, st>>>(W, A, o, K, N);
-    else k_nano_q8x<M, ROWS, NW, U, false><<<(unsigned) ((N + ROWS - 1) / ROWS), NW * 32, 0, st>>>(W, A, o, K, N);
+    auto k = o.half ? k_nano_q8x<M, ROWS, NW, U, true, kAny> : k_nano_q8x<M, ROWS, NW, U, false, kAny>;
+    if constexpr (ROWS == 2 && NW == 4 && U == 2) {   // nano_q8x_layout's
+        if (o.half && o.f32 != nullptr && !(o.act > 0.0f)) k = k_nano_q8x<M, ROWS, NW, U, true, kF32>;
+        else if (o.half && o.f32 == nullptr && o.bf16 != nullptr) k = o.act > 0.0f ? k_nano_q8x<M, ROWS, NW, U, true, kHalfAct> : k_nano_q8x<M, ROWS, NW, U, true, kHalf>;
+        else if (o.half && o.f32 == nullptr && !(o.act > 0.0f)) k = k_nano_q8x<M, ROWS, NW, U, true, kSplit>;
+    }
+    k<<<(unsigned) ((N + ROWS - 1) / ROWS), NW * 32, 0, st>>>(W, A, o, K, N);
 }
 int g_layout = -1;   // tests: 0.. forces a layout
 template <int M>
@@ -153,6 +167,7 @@ bool nano_q8x_linear(const __nv_bfloat16* A, const void* W, int K, int N, int T,
     QxOut o{};
     o.f32 = Cf;
     o.act = act_clamp;
+    o.inv_act = act_clamp > 0.0f ? 1.0f / act_clamp : 0.0f;
     o.half = nano_act_f16();
     o.bf16 = Cf == nullptr && split == nullptr ? reinterpret_cast<uint16_t*>(C) : nullptr;
     if (split != nullptr) o.sp = *split;

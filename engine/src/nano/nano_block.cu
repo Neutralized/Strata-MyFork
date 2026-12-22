@@ -383,15 +383,21 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         nano_dsa_window_pre(p_k, p_v, streamed ? c.stream.host_k : nullptr, streamed ? c.stream.host_v : nullptr, c.k, c.v,
                             streamed ? c.stream.page_table : nullptr, p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(c.idx_k), x_in,
                             B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), pos_d, T, H, kDsaNormEps, f16, r.st);
-    else if (streamed)
+    else if (pos_d == nullptr) {   // a prompt: the three launches below in one
+        static_assert(kIdxDim == 128 && kDsaHeadDim == 256, "nano_dsa_prompt_pre's row sizes");
+        const bool host = streamed && !(staged && c.stage_host_by_dma);
+        nano_dsa_prompt_pre(p_k, p_v, host ? c.stream.host_k : nullptr, host ? c.stream.host_v : nullptr, staged ? c.stage_k : nullptr,
+                            staged ? c.stage_v : nullptr, c.k, c.v, streamed ? c.stream.page_table : nullptr, p_ik, B(d.idx_k_norm_w),
+                            B(d.idx_k_norm_b), B(c.idx_k), pos_start, T, kDsaNormEps, f16, r.st);
+        kv_range(r, "idx_k normed", B(c.idx_k) + (int64_t) pos_start * idx_k_dim, (int64_t) T * idx_k_dim, f16);
+    } else if (streamed)
         nano_kv_append_stream(p_k, p_v, staged && c.stage_host_by_dma ? nullptr : c.stream.host_k,
                               staged && c.stage_host_by_dma ? nullptr : c.stream.host_v, staged ? c.stage_k : nullptr,
                               staged ? c.stage_v : nullptr, c.k, c.v, c.stream.page_table, pos_start, T, kDsaHeadDim, r.st, pos_d);
     else nc_kv_cache_append(p_k, p_v, c.k, c.v, pos_start, T, kDsaHeadDim, r.st, NcKvType::BF16, pos_d);
-    if (!pre) {
+    if (!pre && pos_d != nullptr) {
         nc_layernorm_bf16(p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(s.idx_kn), T, idx_k_dim, kDsaNormEps, r.st, nullptr, f16);
         nc_idx_k_cache_append(B(s.idx_kn), B(c.idx_k), pos_start, T, idx_k_dim, r.st, pos_d);
-        if (pos_d == nullptr) kv_range(r, "idx_k normed", B(s.idx_kn), (int64_t) T * idx_k_dim, f16);
     }
     auto idx_query = [&] {   // the indexer's queries from idx_qin, in the format of its keys
         r.linear_as(B(s.idx_qin), d.idx_wq_b, B(s.idx_q), f16);

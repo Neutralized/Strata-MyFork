@@ -137,6 +137,23 @@ __device__ __forceinline__ void lds_barrier() {
 template <typename T>
 __device__ __forceinline__ STRATA_GLOBAL_MEM T* global_mem(T* p) { return (STRATA_GLOBAL_MEM T*) p; }
 
+/// x within what fp16 holds, a NaN stays one: `x > 65504 ? 65504 : x < -65504 ? -65504 : x`
+__device__ __forceinline__ float clamp_half(float x) {
+#if STRATA_LANE_OPS_AMD && defined(__GFX12__)
+    return __builtin_elementwise_minimum(__builtin_elementwise_maximum(x, -65504.0f), 65504.0f);   // one v_maximumminimum_f32
+#else
+    return x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x;
+#endif
+}
+/// x / H for a constant H, the same bits as the division: the quotient from 1 / H corrected once with its exact remainder.  Holds for
+/// H = 48, 96, 127, 192, 768 and 3072 (every mantissa) while neither x nor the quotient is denormal; an infinity stays one.
+template <int H>
+__device__ __forceinline__ float div_const(float x) {
+    constexpr float r = 1.0f / (float) H;
+    const float q = x * r;
+    return fabsf(x) == INFINITY ? x : fmaf(fmaf(-(float) H, q, x), r, q);
+}
+
 /// A float's place in the order as an unsigned key; -0 and +0 share one.  Not for a NaN.
 __device__ __forceinline__ uint32_t order_key(float x) {
     uint32_t u = __float_as_uint(x);

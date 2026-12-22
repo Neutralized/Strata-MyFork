@@ -38,6 +38,7 @@ __device__ __forceinline__ uint16_t nd_bf_bits(float x) {   // nearest, ties to 
 // The two 16-bit formats of the attention's K/V side (nano_kv_f16).  Both matrix instructions take 16 x 16 x 16 values and sum in F32.
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
 typedef _Float16 nd_h8 __attribute__((ext_vector_type(8)));
+typedef float nd_f4 __attribute__((ext_vector_type(4)));
 template <bool F16>
 __device__ __forceinline__ nd_f8 nd_mm(nd_s8 a, nd_s8 b, nd_f8 c) {
     if constexpr (F16) return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12((nd_h8) a, (nd_h8) b, c);
@@ -94,21 +95,27 @@ bool nano_dsa_wmma_on() {
 // queries (the per-query kernel read the whole key cache for every query).  The dot's 8 k-steps are summed as blocks of 16 products,
 // then the 8 parts pairwise.
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-struct NdQueries {   // one lane's part of 16 query rows: the four heads' A fragments, and the weights of the 8 rows whose sums it gets
+struct NdQueries {   // one lane's part of 16 query rows: the four heads' A fragments; the rows' weights are in local memory (registers)
     nd_s8 a[4][8];
-    float w[4][8];
+    const float4* w;   // the wave's [4 heads][16 rows]
 };
 template <bool F16>
-__device__ __forceinline__ void nd_load_queries(NdQueries& Q, const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, int rows, int lane, float w_scale) {
+__device__ __forceinline__ void nd_load_queries(NdQueries& Q, const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, int rows, int lane, float w_scale,
+                                               float4* w) {   // w: 256 bytes of local memory of this wave
     const int n = lane & 15, hh = lane >> 4;
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
         const __nv_bfloat16* q = q_idx + ((int64_t) min(n, rows - 1) * 4 + h) * 128 + 8 * hh;
 #pragma unroll
         for (int k = 0; k < 8; ++k) Q.a[h][k] = *reinterpret_cast<const nd_s8*>(q + k * 16);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) Q.w[h][i] = nd_kvf<F16>(w_idx[(int64_t) min(8 * hh + i, rows - 1) * 4 + h]) * w_scale;
     }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {   // lane: head lane / 8 (of heads 0 .. 3), rows lane % 8 and 8 on
+        const int r = (lane & 7) + 8 * p, h = lane >> 3;
+        reinterpret_cast<float*>(w)[h * 16 + r] = nd_kvf<F16>(w_idx[(int64_t) min(r, rows - 1) * 4 + h]) * w_scale;
+    }
+    __syncwarp();
+    Q.w = w;
 }
 /// Keys j0 .. j0 + 15 (past `last`: key `last` again, not stored) against the 16 rows: this lane's 8 rows at key j0 + lane % 16.
 /// A row's value does not depend on the other rows, so prompt rows and decode windows of any width score alike, bit for bit.
@@ -134,8 +141,10 @@ __device__ __forceinline__ void nd_score_tile(const NdQueries& Q, const __nv_bfl
             d[s] = a + b;
         }
         d[0] += d[1];
+        const float4 w0 = Q.w[h * 4 + 2 * (lane >> 4)], w1 = Q.w[h * 4 + 2 * (lane >> 4) + 1];
+        const float w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) tot[i] = fmaf(Q.w[h][i], fmaxf(0.0f, d[0][i]), tot[i]);
+        for (int i = 0; i < 8; ++i) tot[i] = fmaf(w[i], fmaxf(0.0f, d[0][i]), tot[i]);
     }
 }
 #endif
@@ -154,8 +163,9 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_wmma(const __nv_bfloat1
     const int last = pos_start + t0 + rows - 1;   // the furthest key a query of this tile sees
     const int tile0 = ((SIDE ? blockIdx.y : blockIdx.x) * 4 + (threadIdx.x >> 5)) * kScRun;
     if (tile0 * 16 > last) return;
+    __shared__ __align__(16) float4 s_w[4][16];
     NdQueries Q;
-    nd_load_queries<F16>(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale);
+    nd_load_queries<F16>(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale, s_w[threadIdx.x >> 5]);
     for (int tl = tile0; tl < tile0 + kScRun; ++tl) {
         if (tl * 16 > last) break;
         const int j = tl * 16 + n;
@@ -440,16 +450,16 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_win(const __nv_bfloat16
     const int lane = threadIdx.x & 31, pos = pos_d[0], last = pos + T - 1;
     int j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 16;
     if (j0 > last) return;
+    __shared__ __align__(16) float4 s_w[4][16];
     NdQueries Q;
-    nd_load_queries<F16>(Q, q_idx, w_idx, T, lane, w_scale);
+    nd_load_queries<F16>(Q, q_idx, w_idx, T, lane, w_scale, s_w[threadIdx.x >> 5]);
     for (; j0 <= last; j0 += kDecBlocks * 4 * 16) {
         float tot[8];
         nd_score_tile<F16>(Q, idx_k, j0, last, lane, tot);
         const int j = j0 + (lane & 15);
-        if (lane < 16)   // rows 0 .. 7
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                if (i < T && j <= pos + i) scores[(int64_t) i * stride + j] = tot[i];
+        for (int i = 0; i < 8; ++i)   // rows 0 .. 7: the lower lanes (one test outside the loop would move the tile's sums behind it: spills)
+            if (lane < 16 && i < T && j <= pos + i) scores[(int64_t) i * stride + j] = tot[i];
     }
 #endif
 }
@@ -621,12 +631,12 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
                                                        const int32_t* __restrict__ page_table, const int32_t* __restrict__ pos_d, float* __restrict__ split_o,
                                                        float* __restrict__ split_ml) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-    constexpr int HD = 256, G = 16, WCH = 32;
+    constexpr int HD = 256, G = 16, WCH = 32, VROW = F16 ? 80 : 72, NP = F16 ? 2 : 3;
     struct alignas(16) Smem {
-        float part[4][G][WCH + 1];   // q.k per dim group
-        float p[G][WCH + 1];
-        uint16_t v[4][WCH][72];      // per wave: the chunk's V slice (64 bf16 a cell, 144-byte rows)
-        int valid[WCH];
+        float part[4][G][WCH + 4];   // q.k per dim group
+        uint16_t p[NP][G][WCH + 8];  // the weights' parts, the highest first
+        uint16_t v[4][WCH][VROW];    // per wave: the chunk's V slice (64 values a cell), rows padded against bank conflicts
+        uint32_t valid;              // a bit a cell
         float alpha[G], lsum[G], mrow[G];
     };
     __shared__ Smem S;
@@ -679,7 +689,8 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
             uint4* dst = reinterpret_cast<uint4*>(&S.v[wave][lane][0]);
 #pragma unroll
             for (int j = 0; j < 4; ++j) { dst[j] = v[j]; dst[j + 4] = v2[j]; }
-            if (wave == 0) S.valid[lane] = row >= 0;
+            const uint32_t there = __builtin_amdgcn_ballot_w32(row >= 0);
+            if (t == 0) S.valid = there;
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 nd_f8 sc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -692,29 +703,47 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
         lanes::lds_barrier();
         {   // online softmax: head t / 8, 4 cells a thread
             const int r = t >> 3, sub = t & 7;
+            const uint32_t there = S.valid >> (sub * 4);
+            nd_f4 g[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) g[w] = *reinterpret_cast<const nd_f4*>(&S.part[w][r][sub * 4]);
             float x[4], mx = -INFINITY;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int c = sub * 4 + j;
-                x[j] = S.valid[c] ? ((S.part[0][r][c] + S.part[1][r][c]) + (S.part[2][r][c] + S.part[3][r][c])) * scale_log2 : -INFINITY;
+                x[j] = (there >> j) & 1u ? ((g[0][j] + g[1][j]) + (g[2][j] + g[3][j])) * scale_log2 : -INFINITY;
                 mx = fmaxf(mx, x[j]);
             }
             mx = fmaxf(mx, lanes::lane_xor<1>(mx));   // (1, 2, 4: a sum's order is part of its bits)
             mx = fmaxf(mx, lanes::lane_xor<2>(mx));
             mx = fmaxf(mx, lanes::lane_xor<4>(mx));
             const float m_old = S.mrow[r], m_new = fmaxf(m_old, mx);
+            const float base = m_new == -INFINITY ? 0.0f : m_new;   // exp2(-inf) = 0: a cell that is not there, an empty head
             float sum = 0.0f;
+            uint16_t ps[NP][4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.p[r][sub * 4 + j] = e;
+                const float e = exp2f(x[j] - base);
                 sum += e;
+                if constexpr (F16) {
+                    const float hv = e < 6.103515625e-05f ? 0.0f : e;   // under 2^-14: all of it in the scaled part, not in fp16's subnormals
+                    const __half h = __float2half(hv);
+                    ps[0][j] = nd_h_bits(hv);
+                    ps[1][j] = nd_h_bits((e - __half2float(h)) * 16384.0f);   // the difference is exact
+                } else {
+                    ps[0][j] = nd_bf_bits(e);
+                    const float r1 = e - __uint_as_float((uint32_t) ps[0][j] << 16);   // exact
+                    ps[1][j] = nd_bf_bits(r1);
+                    ps[2][j] = nd_bf_bits(r1 - __uint_as_float((uint32_t) ps[1][j] << 16));   // exact: 24 = 3 x 8 bits
+                }
             }
+#pragma unroll
+            for (int k = 0; k < NP; ++k)
+                *reinterpret_cast<uint2*>(&S.p[k][r][sub * 4]) = make_uint2(ps[k][0] | ((uint32_t) ps[k][1] << 16), ps[k][2] | ((uint32_t) ps[k][3] << 16));
             sum += lanes::lane_xor<1>(sum);
             sum += lanes::lane_xor<2>(sum);
             sum += lanes::lane_xor<4>(sum);
             if (sub == 0) {
-                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                const float a = exp2f(m_old - base);
                 S.alpha[r] = a;
                 S.lsum[r] = fmaf(S.lsum[r], a, sum);
                 S.mrow[r] = m_new;
@@ -725,58 +754,48 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
             nd_f8 tmp[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) tmp[j] = nd_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            // the B fragment of cells cb .. cb + 7 at dim j * 16 + col: a pair of lanes reads two dims of the even and of the odd cells and
+            // swaps halves
+            auto cells = [&](int cb, int j) {
+                uint4 b;
+                uint32_t* bw = reinterpret_cast<uint32_t*>(&b);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t own = *reinterpret_cast<const uint32_t*>(&S.v[wave][cb + 2 * m + (col & 1)][j * 16 + (col & ~1)]);
+                    bw[m] = __builtin_amdgcn_perm(own, lanes::lane_xor<1>(own), (col & 1) ? 0x07060302u : 0x01000504u);
+                }
+                return __builtin_bit_cast(nd_s8, b);
+            };
+            auto weights = [&](int k, int cb) { return *reinterpret_cast<const nd_s8*>(&S.p[k][col][cb]); };
             if constexpr (F16) {
-                nd_s8 ah[2], v[2][4];
+                nd_s8 v[2][4];
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
                     const int cb = ks * 16 + 8 * half;
-                    nd_s8 al;
+                    const nd_s8 al = weights(1, cb);
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float pv = S.p[col][cb + i];
-                        const float hv = pv < 6.103515625e-05f ? 0.0f : pv;   // under 2^-14: all of it in the scaled part, not in fp16's subnormals
-                        const __half h = __float2half(hv);
-                        ah[ks][i] = (short) nd_h_bits(hv);
-                        al[i] = (short) nd_h_bits((pv - __half2float(h)) * 16384.0f);   // the difference is exact
-                    }
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) v[ks][j][i] = (short) S.v[wave][cb + i][j * 16 + col];
-                        tmp[j] = nd_mm<true>(al, v[ks][j], tmp[j]);
-                    }
+                    for (int j = 0; j < 4; ++j) { v[ks][j] = cells(cb, j); tmp[j] = nd_mm<true>(al, v[ks][j], tmp[j]); }
                 }
+                const nd_s8 ah0 = weights(0, 8 * half), ah1 = weights(0, 16 + 8 * half);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     tmp[j] *= 1.0f / 16384.0f;
-                    tmp[j] = nd_mm<true>(ah[0], v[0][j], tmp[j]);
-                    tmp[j] = nd_mm<true>(ah[1], v[1][j], tmp[j]);
+                    tmp[j] = nd_mm<true>(ah0, v[0][j], tmp[j]);
+                    tmp[j] = nd_mm<true>(ah1, v[1][j], tmp[j]);
                 }
             } else {
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                const int cb = ks * 16 + 8 * half;
-                nd_s8 ah, am, al;
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int cb = ks * 16 + 8 * half;
+                    const nd_s8 ah = weights(0, cb), am = weights(1, cb), al = weights(2, cb);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float pv = S.p[col][cb + i];
-                    const uint16_t hi = nd_bf_bits(pv);
-                    const float r1 = pv - __uint_as_float((uint32_t) hi << 16);   // exact
-                    const uint16_t mid = nd_bf_bits(r1);
-                    ah[i] = (short) hi;
-                    am[i] = (short) mid;
-                    al[i] = (short) nd_bf_bits(r1 - __uint_as_float((uint32_t) mid << 16));   // exact: 24 = 3 x 8 bits
+                    for (int j = 0; j < 4; ++j) {
+                        const nd_s8 b = cells(cb, j);
+                        tmp[j] = nd_mm<F16>(al, b, tmp[j]);
+                        tmp[j] = nd_mm<F16>(am, b, tmp[j]);
+                        tmp[j] = nd_mm<F16>(ah, b, tmp[j]);
+                    }
                 }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    nd_s8 b;
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) b[i] = (short) S.v[wave][cb + i][j * 16 + col];
-                    tmp[j] = nd_mm<F16>(al, b, tmp[j]);
-                    tmp[j] = nd_mm<F16>(am, b, tmp[j]);
-                    tmp[j] = nd_mm<F16>(ah, b, tmp[j]);
-                }
-            }
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -813,8 +832,9 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
     }
 #endif
 }
-/// The 16 splits of a row's 16 heads into the row's output: one block a head.
-__global__ void __launch_bounds__(256) k_nano_mqa_merge(const float* __restrict__ split_o, const float* __restrict__ split_ml, __nv_bfloat16* __restrict__ out, bool o16) {
+/// The 16 splits of a row's 16 heads into the row's output: one block a head.  O16: the output rows are fp16.
+template <bool O16>
+__global__ void __launch_bounds__(256) k_nano_mqa_merge(const float* __restrict__ split_o, const float* __restrict__ split_ml, __nv_bfloat16* __restrict__ out) {
     const int d = threadIdx.x, qi = blockIdx.x >> 4, h = blockIdx.x & 15;
     const float *ml = split_ml + ((size_t) qi * 256 + h) * 2, *o = split_o + ((size_t) qi * 256 + h) * 256 + d;
     float m[16], l[16], v[16], mx = -INFINITY;
@@ -830,7 +850,7 @@ __global__ void __launch_bounds__(256) k_nano_mqa_merge(const float* __restrict_
         acc = fmaf(v[s], w, acc);
     }
     const float y = sum > 0.0f ? acc / sum : 0.0f;
-    const uint16_t r = o16 ? nd_h_bits(y) : nd_bf_bits(y);
+    const uint16_t r = O16 ? nd_h_bits(y) : nd_bf_bits(y);
     __builtin_memcpy(&out[(size_t) blockIdx.x * 256 + d], &r, 2);
 }
 
@@ -859,7 +879,8 @@ bool nano_mqa_window(const __nv_bfloat16* q, const void* k_cache, const void* v_
     const dim3 g((unsigned) T, 16);
     if (nano_kv_f16()) k_nano_mqa_wmma<true, true, false><<<g, 128, 0, st>>>(q, k, v, sparse, topk, nullptr, 0, sc, page_table, pos_d, split_o, split_ml);
     else k_nano_mqa_wmma<true, false, false><<<g, 128, 0, st>>>(q, k, v, sparse, topk, nullptr, 0, sc, page_table, pos_d, split_o, split_ml);
-    k_nano_mqa_merge<<<(unsigned) (T * 16), 256, 0, st>>>(split_o, split_ml, out, nano_act_f16());
+    if (nano_act_f16()) k_nano_mqa_merge<true><<<(unsigned) (T * 16), 256, 0, st>>>(split_o, split_ml, out);
+    else k_nano_mqa_merge<false><<<(unsigned) (T * 16), 256, 0, st>>>(split_o, split_ml, out);
     return true;
 }
 
