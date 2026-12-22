@@ -54,7 +54,7 @@ struct Scratch {
     float* latent_accum;                  ///< [T][768] the ExpertRunner's output (ExpertCall::latent_out)
     uint16_t* latent_normed;              ///< [T][768]
     // MTP
-    uint16_t *mtp_normed_h, *mtp_concat, *mtp_x, *mtp_res;   ///< [T][3072], [T][6144], [T][3072], [T][3072]
+    uint16_t *mtp_normed_h, *mtp_concat, *mtp_res;   ///< [T][3072], [T][6144], [T][3072]
 };
 
 /// Device bytes of a Scratch for `max_T` rows and `max_ctx` positions.

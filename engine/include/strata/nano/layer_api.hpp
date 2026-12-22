@@ -139,6 +139,15 @@ struct MoeSave {
 struct LayerWeights;   ///< WP2: one block's device weights (norms, hc read/write/mix, mixer, dense / shared / router / latent)
 struct Scratch;        ///< WP1: per-device activation scratch sized for the largest T the caller runs
 
+/// A block's last write of the streams, left to the next block's first launch (BlockCtx::carry).  The updates lie in the scratch.
+struct StreamWrite {
+    const void* update = nullptr;     ///< [T][3072]; null: nothing is left
+    const void* extra = nullptr;      ///< added to it, or null
+    const float* write = nullptr;
+    const float* mix = nullptr;
+    bool f32 = false;                 ///< the updates are F32, else bf16
+};
+
 /// Everything one block call needs besides the layer row.  The caller (eager / verify / commit / prefill / lm / split
 /// stage) owns all of it; `block` never allocates.
 struct BlockCtx {
@@ -151,6 +160,11 @@ struct BlockCtx {
     ExpertRunner experts;                   ///< used when row.ffn == MoE
     const int32_t* pos_d = nullptr;         ///< optional device [T] positions (a captured graph reads them); else pos0 + t
     int keep = 0;                           ///< commit_replay: rows to make permanent (1..T)
+    /// Optional, one for a row of block() calls on the same stream, scratch and T with nothing recorded between them: a write the block
+    /// before left is done with this block's first read of the streams, in one launch.  `carry_out`: this block may leave its own - never
+    /// when anything but the next block reads the streams (the head, a hand-off, a trace).
+    StreamWrite* carry = nullptr;
+    bool carry_out = false;
     /// Measurement only (the prompt path's STRATA_NANO_PF_KINDS=1; nullptr everywhere else, and never set while a graph is
     /// captured): called with a BlockKind before each part of the block is enqueued, on the block's stream.
     void (*mark)(void* user, int kind, void* stream) = nullptr;
@@ -181,6 +195,7 @@ struct MtpCtx {
     const uint16_t* emb = nullptr;          ///< bf16 [T][3072] token embeddings (Q8_0 token_embd dequantized)
     const uint16_t* h_in = nullptr;         ///< bf16 [T][3072] the trunk's (or previous draft step's) final normed h
     uint16_t* h_out = nullptr;              ///< bf16 [T][3072] normed h for the LM head and the next draft step
+    const int32_t* h_row = nullptr;         ///< optional device word, read when the block runs: h_out gets this row only, as its row 0
     DsaStateRef dsa;                        ///< the MTP block's own DSA cache
     ExpertRunner experts;                   ///< the MTP experts are one extra expert-table row (moe_ord = kMoeLayers)
 };
