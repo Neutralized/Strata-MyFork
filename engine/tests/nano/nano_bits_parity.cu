@@ -1,9 +1,10 @@
 // tests/nano/nano_bits_parity.cu - NemoChonk-Nano kernels that replace another one with the same bits: both run on the same random
-// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N.  Exit code 1 on a difference.
+// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only step3 (that part alone).  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 //   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
 //           over blocks against one block, and the end word: the host polls memory only and must never see the word before the data
+//   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
 #include "nano_kernels.cuh"
 #include "strata/nano/state.hpp"
 #include "strata/nano/act16.hpp"
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
@@ -30,6 +32,7 @@ void grouped(const unsigned long long* grp_up, const unsigned long long* grp_dow
              const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x,
              uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s);
 }
+int nano_step3_parity();   // nano_step3_parity.cu
 using namespace strata::nano::nk;
 using bf = __nv_bfloat16;
 static cudaStream_t st;
@@ -194,9 +197,10 @@ static int end_word() {
     CK(cudaStreamSynchronize(st)); return bad;
 }
 int main(int argc, char** argv) {
-    int dev = 1, bad = 0;
-    for (int i = 1; i + 1 < argc; i += 2) if (!std::strcmp(argv[i], "--dev")) dev = std::atoi(argv[i + 1]);
+    int dev = 1, bad = 0; std::string only;
+    for (int i = 1; i + 1 < argc; i += 2) if (!std::strcmp(argv[i], "--dev")) dev = std::atoi(argv[i + 1]); else if (!std::strcmp(argv[i], "--only")) only = argv[i + 1];
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
+    if (only.find("step3") != std::string::npos) { bad = nano_step3_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     bad += window_experts(); bad += draft_prob(); bad += end_word(); bad += end_word_graph(dev, true); (void) end_word_graph(dev, false);
     {
