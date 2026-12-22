@@ -28,6 +28,7 @@
 #include "strata/platform/memory.hpp"
 #include "strata/platform/tick.hpp"
 #include "strata/core/host_scan.hpp"
+#include "strata/core/one_worker.hpp"
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -16361,6 +16362,12 @@ int main(int argc, char** argv) {
             snap.resize(u.size());
             strata::core::scan::usage_round(u.data(), u.size(), heat.empty() ? nullptr : heat.data(), o.adapt_decay, snap.data());
         };
+        // the pipelined loop's helper thread (its tier's rounds and exchange copies), kept across the requests
+        strata::core::OneWorker pl_worker;
+        auto pl_worker_here = [] {
+            strata::platform::name_this_thread("strata-adapt");
+            strata::aux_cpus::pin_current_thread();
+        };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
@@ -23349,9 +23356,9 @@ int main(int argc, char** argv) {
                 // copies wait for the windows in flight, which this loop keeps serving meanwhile).  --adapt-async: the
                 // asynchronous tier's steps instead, its copies queued here at each card's gaps (a_pl_idle, a_gap)
                 std::vector<float> pl_usage;   // the round's snapshot of the routing counts
-                std::thread pl_adapt_thr;
-                std::atomic<bool> pl_adapt_done{true};
                 bool pl_adapt_ok = true;
+                // what pl_worker does for this loop: the tier's round (adapt), or the exchange's copies in RAM
+                enum class PlJob { None, Adapt, Copy } pl_job = PlJob::None;
                 // an error ends the engine, as the serial loop's do: every GPU wait is released first (#267), so no
                 // window in flight keeps spinning on a flag nobody raises, and the tier's thread can finish (the
                 // asynchronous tier's job does host work alone: it ends)
@@ -23359,7 +23366,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: pipelined decode: %s\n", m.c_str());
                     strata::core::diag_pipeline_fn().store(nullptr);
                     strata::core::release_gpu_waits(stderr);
-                    if (pl_adapt_thr.joinable()) pl_adapt_thr.join();
+                    pl_worker.wait();
                     if (ajob) {
                         ajob->wait();
                         a_pl_idle = nullptr;
@@ -23456,16 +23463,29 @@ int main(int argc, char** argv) {
                 // published before that point) has completed: both stages' streams are fenced there.
                 bool exch_wait = false;
                 std::vector<int32_t> pl_landed;
-                auto pl_release = [&]() {
+                auto pl_release = [&](bool copied) {   // copied: commit_copies has run
                     unpin_blobs(pin_live);
-                    src.commit_exchanges();
+                    if (copied) src.commit_flip();
+                    else src.commit_exchanges();
                     for (const int32_t i : pl_landed) srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     pl_landed.clear();
                     exch_wait = false;
                 };
                 auto pl_apply = [&]() {
                     if (exch_wait) {
-                        if (stage_passed(exch_ev)) pl_release();
+                        // The copies in RAM (~3 MB an exchange) run beside the windows: this thread serves the card's rings.  Until
+                        // they are done nothing else changes: the evicted experts are read from their exchange buffers, the places
+                        // written belong to experts that are resident, and exch_wait holds the next round (and its use of the
+                        // buffers) back.  The tables that say where an expert lies change here, on this thread, afterwards.
+                        if (pl_job == PlJob::Copy) {
+                            if (pl_worker.busy()) return;
+                            pl_job = PlJob::None;
+                            pl_release(true);
+                        } else if (stage_passed(exch_ev)) {
+                            if (!src.exchanges_staged()) { pl_release(false); return; }
+                            pl_job = PlJob::Copy;
+                            pl_worker.submit([&] { pl_worker_here(); src.commit_copies(); });
+                        }
                         return;
                     }
                     if (pending.empty() || cudaEventQuery(adapt_ev) != cudaSuccess) return;
@@ -23487,17 +23507,17 @@ int main(int argc, char** argv) {
                 if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); };
                 double a_poll_ms = 0.0;
                 auto pl_adapt = [&]() -> bool {   // the blocking tier (--adapt-async 0)
-                    if (pl_adapt_thr.joinable() && pl_adapt_done.load()) {
-                        pl_adapt_thr.join();
+                    if (pl_job == PlJob::Adapt) {
+                        if (pl_worker.busy()) return true;   // still adapting
+                        pl_job = PlJob::None;
                         if (!pl_adapt_ok) return false;
                     }
-                    if (pl_adapt_thr.joinable()) return true;   // still adapting
                     pl_apply();
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
                         snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
-                        pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(pl_usage); pl_adapt_done = true; });
+                        pl_job = PlJob::Adapt;
+                        pl_worker.submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
                     }
                     return true;
                 };
@@ -23544,6 +23564,7 @@ int main(int argc, char** argv) {
                         tre("CD", A.seq + 1, 3, (int) (1000.0f * B.p_on));
                     }
                 };
+                struct PlJoin { strata::core::OneWorker& w; ~PlJoin() { w.wait(); } } pl_join{pl_worker};   // whatever way the loop ends
                 const Clock::time_point pl_t0 = Clock::now();
                 for (int st = 0; st < 2; ++st)
                     for (int par = 0; par < 2; ++par) g_pl_diag.v[st][par] = PV[st][par];
@@ -24012,9 +24033,10 @@ int main(int argc, char** argv) {
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
                 strata::core::diag_pipeline_fn().store(nullptr);
-                if (pl_adapt_thr.joinable()) pl_adapt_thr.join();   // its copies waited only for finished work
+                pl_worker.wait();   // the round's copies waited only for finished work
                 adapt_fence = nullptr;
-                if (exch_wait) pl_release();   // every window has completed (drained)
+                if (exch_wait) pl_release(pl_job == PlJob::Copy);   // every window has completed (drained)
+                pl_job = PlJob::None;
                 // --adapt-async: both stages idle now: the copies still due are queued and the round in flight goes on
                 // unfenced (the INVARIANT at pl_drain: a checkpoint, a park, the serial loop and the next request find
                 // nothing pipelined in flight) at the next tick, the next request's drain
