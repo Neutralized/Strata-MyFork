@@ -815,7 +815,7 @@ void ExpertPool::diag(std::FILE* f) const {
     if (numa_n_ > 0) std::fprintf(f, "  expert pool NUMA slices:%s\n", numa_counters().c_str());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].load();
+        const int32_t s = wline_[(size_t) i].state.load();
         if (s == kParked) std::fprintf(f, " w%d=parked", i);
         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
@@ -971,10 +971,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
-    wack_.reset(new std::atomic<uint32_t>[(size_t) n_]);
-    for (int i = 0; i < n_; ++i) wack_[(size_t) i].store(0);
+    wline_.reset(new WorkerLine[(size_t) n_]);
+    for (int i = 0; i < n_; ++i) wline_[(size_t) i].state.store(kParked);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     strata::core::diag_pool_fn().store(&diag_active_pool);
@@ -1166,13 +1164,13 @@ void ExpertPool::worker(int id) {
             }
             if (strata::platform::elapsed_ns(parked_at) < spin_ns) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+            wline_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            wline_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
@@ -1184,15 +1182,23 @@ void ExpertPool::worker(int id) {
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
+        wline_[(size_t) id].state.store(kBetween, std::memory_order_relaxed);
         drain(id, scratch_[(size_t) id], seen);
-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
-        wack_[(size_t) id].store(seen, std::memory_order_release);   // this batch is over for this worker (before it counts as parked again)
+        wline_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
+        wline_[(size_t) id].ack.store(seen, std::memory_order_release);   // this batch is over for this worker (before it counts as parked again)
         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
 }
 
+// The line of a counter this thread is about to take a job from, owned at once instead of read first and then claimed.
+#if defined(STRATA_X86) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((target("prfchw"))) static inline void own_line(const void* p) { _m_prefetchw((void*) p); }
+#else
+static inline void own_line(const void*) {}
+#endif
+
 int ExpertPool::claim(uint32_t epoch) {
+    own_line(&head_);
     uint64_t h = head_.load(std::memory_order_acquire);
     for (;;) {
         if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
@@ -1217,7 +1223,7 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
 
 bool ExpertPool::pf_acked() const {
     for (int i = 0; i < n_; ++i)
-        if ((int32_t) (wack_[(size_t) i].load(std::memory_order_acquire) - pf_epoch_) < 0) return false;   // (epochs wrap: the difference decides)
+        if ((int32_t) (wline_[(size_t) i].ack.load(std::memory_order_acquire) - pf_epoch_) < 0) return false;   // (epochs wrap: the difference decides)
     return true;
 }
 
@@ -1390,7 +1396,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
-        wstate_[(size_t) id].store(id, std::memory_order_relaxed);
+        wline_[(size_t) id].state.store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
         else {
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
@@ -1403,6 +1409,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         return;
     }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
+    // Tasks finished and not yet in `done_`, added at once when nothing is left to claim: the host waits for all of them, so the
+    // batch cannot end (and its description not change) before that.
+    uint32_t finished = 0;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
@@ -1413,7 +1422,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         const bool dg_task = diag_pool_on() && mode_ >= 5;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+        if (id >= 0) wline_[(size_t) id].state.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
@@ -1482,10 +1491,13 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // the slice's last task stamps its drain time; read by the host once this thread has parked again
             if (ns.done.fetch_add(1, std::memory_order_release) + 1 == t)
                 ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
+        } else if (mode_ == 8) {
+            done_.fetch_add(1, std::memory_order_release);   // a range's tasks may be long: the stall watch sees each
         } else {
-            done_.fetch_add(1, std::memory_order_release);
+            ++finished;
         }
     }
+    if (finished != 0) done_.fetch_add(finished, std::memory_order_release);   // the rows above are visible to who reads the count
 }
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
@@ -1495,7 +1507,7 @@ void ExpertPool::dep_task(int i) {
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
         const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
+        const int r0 = row_cut(h, dep_k_gu_, p), r1 = row_cut(h, dep_k_gu_, p + 1);
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
@@ -1521,7 +1533,7 @@ void ExpertPool::dep_task(int i) {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
     }
     const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
+    const int r0 = row_cut(h, dep_k_dn_, p), r1 = row_cut(h, dep_k_dn_, p + 1);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = nfmt->h_f32 ? (const void*) sb.ff[t] : (const void*) sb.hq[t];   // Nano: F32 ff rows
@@ -1647,8 +1659,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;
-            dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
-            dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
+            dep_k_gu_ = row_cut_tasks((int) f.n_ff, (std::max)(1, (per_phase + nb - 1) / nb));
+            dep_k_dn_ = row_cut_tasks((int) f.n_embd, (std::max)(1, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
             for (int e = 0; e < nb; ++e) {
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);

@@ -1171,15 +1171,17 @@ struct Stager {
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
     std::vector<cudaEvent_t> dma_done;
     std::vector<Job> jobs;
-    std::unique_ptr<std::atomic<int>[]> ready;
-    // layer-major prefill: a job the routing turned out not to need (`skip`) is not read once nobody has claimed it
-    std::unique_ptr<std::atomic<char>[]> skipped;
+    // A line per job: one thread sets `ready` while the launching thread polls its neighbour.  Layer-major prefill: a job the
+    // routing turned out not to need (`skip`) is not read once nobody has claimed it
+    struct alignas(64) JobState { std::atomic<int> ready{0}; std::atomic<char> skipped{0}; };
+    std::unique_ptr<JobState[]> state;
     size_t ready_cap = 0;
     // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
     // previous layer can never take a job of this one - the expert pool's issue #29 lesson)
-    std::atomic<uint64_t> head{0};
-    std::atomic<int> issued{0}, active{0};
-    uint32_t gen = 0;
+    alignas(64) std::atomic<uint64_t> head{0};
+    alignas(64) std::atomic<int> issued{0};
+    alignas(64) std::atomic<int> active{0};   ///< threads between a wake and their last claim's end
+    alignas(64) uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -1235,13 +1237,13 @@ struct Stager {
                 if (quit) return;
                 seen = gen;
             }
+            active.fetch_add(1, std::memory_order_acq_rel);
             for (;;) {
-                active.fetch_add(1, std::memory_order_acq_rel);
                 // pp-opt: a run of up to `batch` consecutive jobs (batch <= kRing, so the earliest unfinished run
                 // never waits for a buffer of its own)
                 int k = 1;
                 const int j = claim(seen, batch, k);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
+                if (j < 0) break;
                 for (int i = j; i < j + k; ++i) {
                     // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here: sleep
                     // (atomic wait, and a blocking-sync event below), not a yield spin - 32 spinners took every core
@@ -1256,7 +1258,7 @@ struct Stager {
                         // ...and its own copy into the buffer is done: `issued` is a watermark, so a job nobody waits for
                         // (the layer-major prefetch reads experts the routing may skip) can be passed while its thread still
                         // writes the buffer this job is about to fill
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+                        while (!state[(size_t) (i - kRing)].ready.load(std::memory_order_acquire)) std::this_thread::yield();
                     }
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
@@ -1268,7 +1270,7 @@ struct Stager {
                 size_t nr = 0;
                 core::ExpertSource* from = nullptr;
                 for (int i = j; i < j + k; ++i) {
-                    if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
+                    if (state[(size_t) i].skipped.load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
                     const Job& jb = jobs[(size_t) i];
                     if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
                     from = jb.from;
@@ -1278,9 +1280,9 @@ struct Stager {
                     std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
                     std::abort();
                 }
-                for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
-                active.fetch_sub(1, std::memory_order_acq_rel);
+                for (int i = j; i < j + k; ++i) state[(size_t) i].ready.store(1, std::memory_order_release);
             }
+            active.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
     int claim(uint32_t g, int want, int& k) {
@@ -1301,12 +1303,11 @@ struct Stager {
         jobs = std::move(js);
         if (ready_cap < jobs.size()) {
             ready_cap = jobs.size() * 2;
-            ready.reset(new std::atomic<int>[ready_cap]);
-            skipped.reset(new std::atomic<char>[ready_cap]);
+            state.reset(new JobState[ready_cap]);
         }
         for (size_t i = 0; i < jobs.size(); ++i) {
-            ready[i].store(0, std::memory_order_relaxed);
-            skipped[i].store(0, std::memory_order_relaxed);
+            state[i].ready.store(0, std::memory_order_relaxed);
+            state[i].skipped.store(0, std::memory_order_relaxed);
         }
         issued.store(0);
         ++gen;
@@ -1315,7 +1316,7 @@ struct Stager {
     }
     /// Layer-major prefill: job j's bytes are not needed after all (the routing skipped the expert) - a thread that has not
     /// started it yet marks it ready without reading.  Never waited for, so its buffer's content does not matter.
-    void skip(int j) { skipped[(size_t) j].store(1, std::memory_order_release); }
+    void skip(int j) { state[(size_t) j].skipped.store(1, std::memory_order_release); }
     /// Layer-major prefill, before wait(j): the launching thread stages its jobs in increasing order, so a job below j
     /// it has not issued was skipped and never gets a DMA - the watermark moves to j.  A skipped job is never issued,
     /// so without this a routed job after about a ring's depth of skipped ones waits for `issued` forever.
@@ -1329,7 +1330,7 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        while (!state[(size_t) j].ready.load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
