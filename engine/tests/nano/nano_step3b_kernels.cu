@@ -425,11 +425,12 @@ void ssm() {
     }
     // the live form where the products left out as zeros show: strong decays (sums that underflow: a zero's sign may differ), then a NaN in the
     // key (head 3), the value (head 11) and the beta (head 7) of a token.  Rows before that token in its block of 32 were NaN by 0 x NaN and may
-    // be the finite values now; from the token on, and in the state, nothing changes.
+    // be the finite values now: those of the same input without the NaN; from the token on, and in the state, nothing changes.
     g_act_f16 = true; g_f32_mid = 1;
     for (int nan = 0; nan < 2; ++nan) for (int tok : nan ? std::vector<int>{0, 9, 20, 47} : std::vector<int>{0, 1, 2, 3}) {
         const int T = 96;
         auto kf = gen((size_t) T * 3 * HD * 128, 1.0f), vf = gen((size_t) T * 3 * HD * 64, 1.0f), bf_ = gen((size_t) T * 3 * HD, 1.0f), df = gen((size_t) T * HD, 1.0f);
+        const auto k0 = kf, v0 = vf, b0 = bf_;
         if (nan) { const float q = std::nanf(""); kf[(((size_t) tok * 3 + 1) * HD + 3) * 128 + 5] = q; vf[(((size_t) tok * 3 + 2) * HD + 11) * 64 + 17] = q; bf_[((size_t) tok * 3) * HD + 7] = q; }
         else for (auto& x : df) x = (float) (rng() % 3001) * 0.01f;   // gates e^-0 .. e^-30
         bf *q = up16(gen((size_t) T * HD * 128, 1.0f), true), *k = up16(kf, true), *v = up16(vf, true), *dec = (bf*) up(df), *bet = (bf*) up(bf_);
@@ -441,14 +442,18 @@ void ssm() {
         if (!nan) check("prompt's SSM, underflow", os, [&] { wy(true); }, [&] { wy(false); });
         else {
             prepare(os); wy(true); const auto a = result(os); prepare(os); wy(false); const auto b = result(os);
-            const size_t ms = m0.size(); size_t d = 0, freed = 0, nans = 0;
+            k = up16(k0, true); v = up16(v0, true); bet = (bf*) up(b0); prepare(os); wy(true); const auto c = result(os);   // without the NaN
+            const size_t ms = m0.size(); size_t d = 0, freed = 0, nans = 0, off = 0;
             for (size_t i = 0; i * 4 < a.size(); ++i) {
                 uint32_t x, z; std::memcpy(&x, &a[i * 4], 4); std::memcpy(&z, &b[i * 4], 4);
                 const bool xn = (x & 0x7f800000u) == 0x7f800000u, zn = (z & 0x7f800000u) == 0x7f800000u; nans += xn;
+                const bool earlier = i >= ms && (int) ((i - ms) / (HD * 64)) < tok;
+                if (earlier && !zn) off += std::memcmp(&b[i * 4], &c[i * 4], 4) != 0;
                 if (x == z) continue;
-                if (i >= ms && (int) ((i - ms) / (HD * 64)) < tok && xn && !zn) ++freed; else ++d;
+                if (earlier && xn && !zn) ++freed; else ++d;
             }
             if (d) std::printf("step3b the prompt's SSM with a NaN at token %d: %zu values differ\n", tok, d);
+            if (off) { std::printf("step3b the prompt's SSM with a NaN at token %d: %zu finite values of earlier rows are not those without the NaN\n", tok, off); d += off; }
             if (nans == 0) { std::printf("step3b the prompt's SSM: the NaN did not arrive\n"); ++d; }
             add("prompt's SSM, a NaN", d, a.size()); std::printf("step3b the prompt's SSM with a NaN at token %d: %zu values not finite before, %zu of them, all in earlier rows, finite now\n", tok, nans, freed);
         }
