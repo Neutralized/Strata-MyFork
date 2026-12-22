@@ -10708,6 +10708,7 @@ uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool o
 }
 
 void Prefill::set_nano_request_rows(int64_t tokens) { g_nano_req_tokens.store(std::max<int64_t>(tokens, 0), std::memory_order_relaxed); }
+bool Prefill::nano_loan_rows_ok() const { return !nano_ || nano_->rows_cap >= nano_rows_for(nano_->chunk); }
 
 /// FIX B: nano_init's device part again, in its order, from a new loan (Prefill::relayout); the rest of the path stays.
 bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
@@ -10871,6 +10872,7 @@ void Prefill::nano_free() {
     {
         const core::OnDevice on(p.device);
         if (p.issue_fut.valid()) (void) p.issue_fut.get();
+        if (p.pre_fut.valid()) (void) p.pre_fut.get();   // a look-ahead still uses the Stager and the staging slots
         if (p.cpu_fut.valid()) (void) p.cpu_fut.get();
         if (p.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); p.pool_taken = false; }
         if (p.cs) (void) cudaStreamSynchronize(p.cs);
@@ -11905,6 +11907,23 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
         if (halves && !draft_fence(st, false)) { err = "prefill (nano): ordering on the drafter's pass failed"; return false; }
         for (int half = halves ? 0 : 2; half != (halves ? 2 : 3); ++half)
         for (int64_t a = 0; a < n; a += sub) {
+            // a stop is seen between two sub-chunks of a layer, as on the Qwen path (a super-chunk lasts seconds).  The engine goes on
+            // after it, so nothing of this call may still run when the lent slots go back: the look-ahead, the copies, the kernels.
+            if (should_stop && should_stop()) {
+                if (p.issue_fut.valid()) (void) p.issue_fut.get();
+                if (p.pre_fut.valid()) (void) p.pre_fut.get();
+                if (p.cpu_fut.valid()) (void) p.cpu_fut.get();
+                if (p.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); p.pool_taken = false; }
+                p.pre_layer = -1;
+                std::fill(p.slot_e.begin(), p.slot_e.end(), -1);
+                std::fill(p.e_slot.begin(), p.e_slot.end(), -1);
+                (void) cudaStreamSynchronize(p.copy);
+                (void) cudaStreamSynchronize(st);
+                err = "cancelled";
+                return false;
+            }
+            core::progress_beat();   // the serve watchdog: a super-chunk is still moving, and a stall names its layer
+            core::progress_at("reading the prompt (nano): layer", l, pos0 + a);
             const int64_t T = std::min(sub, n - a);
             const MoeSave sv{p.sv_lat + (size_t) a * kNIo, p.sv_ids + (size_t) a * kNK, p.sv_wts + (size_t) a * kNK, p.h_d + (size_t) a * kHidden};
             BlockCtx c;
@@ -12143,13 +12162,16 @@ bool Prefill::nano_run(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     force_chunk_ = 0;
     bool lm = hand_in_ == nullptr && nano_lm_on(stage_count()) && (n >= 2 * p.chunk || lm_force_env());
     if (lm) {
-        int64_t S = std::min(nano_rows_planned(p.chunk, stage_count()), p.rows_cap > 0 ? std::max(p.rows_cap, p.chunk) : (int64_t) 1 << 40);
+        int64_t cap = nano_rows_planned(p.chunk, stage_count());
+        for (const Prefill* q = this; q != nullptr; q = q->next_)   // every stage's own loan holds the rows
+            if (q->nano_->rows_cap > 0) cap = std::min(cap, std::max(q->nano_->rows_cap, p.chunk));
+        int64_t S = cap;
         if (lm_even_env() && n > S) {   // even super-chunks in 256-token steps, their count rounded to the nearest (a tail
             // of a few hundred rows streams every expert again: 16.6K as 8192 + 8192 + 215 cost +2.7 s, as 3 x 5.6K +1.4 s)
             const int64_t target = lm_tokens_env() > 0 ? lm_tokens_env() : kNanoLmDefaultTokens;
-            const int64_t k = std::max<int64_t>(1, (n + target / 2) / target);
-            S = std::min(S, ((n + k - 1) / k + 255) / 256 * 256);
-            if (S * k < n) S = ((n + k) / (k + 1) + 255) / 256 * 256;   // the rows' cap was reached: one more, even super-chunk
+            // (as many as the rows' cap needs, so a super-chunk never outgrows the loan's rows)
+            const int64_t k = std::max<int64_t>({1, (n + target / 2) / target, (n + cap - 1) / cap});
+            S = std::min(cap, ((n + k - 1) / k + 255) / 256 * 256);
         }
         S = std::min(S, n);
         // the rows of every stage must fit (the walk declines to chunk-major otherwise, as on the Qwen path)

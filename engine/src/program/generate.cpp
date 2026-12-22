@@ -21698,8 +21698,8 @@ int main(int argc, char** argv) {
                 bool any_sealed = false;
                 for (PfPart& p : pf_parts) any_sealed = any_sealed || (p.cache != nullptr && p.cache->sealed());
                 if (refill_fast && n_parts > 0 && !refill_serial && !any_sealed) {
+                    std::vector<std::string> errs(pf_parts.size());   // (declared before the futures that write it: they are joined first)
                     std::vector<std::future<bool>> fs;
-                    std::vector<std::string> errs(pf_parts.size());
                     for (size_t k = 0; k < pf_parts.size(); ++k) {
                         PfPart& p = pf_parts[k];
                         if (p.lent.empty()) {   // as refill_one: a loan that lent no expert still had its boundary slot written
@@ -21763,6 +21763,9 @@ int main(int argc, char** argv) {
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
+#if defined(STRATA_NANO)
+            int64_t seg_ahead = 0;  // NANO: the longest part of this request still to read after the one being lent for
+#endif
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
 #if defined(STRATA_NANO)
@@ -21822,6 +21825,12 @@ int main(int argc, char** argv) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
                 }
+#if defined(STRATA_NANO)
+                // a longer part of this request follows, and this loan already has the largest chunk: that part reuses the loan, so
+                // the loan's wide rows are priced for it now instead of being lent a second time
+                if (seg_ahead > tokens && want >= o.prefill_chunk)
+                    strata::prefill::Prefill::set_nano_request_rows(seg_ahead);
+#endif
                 bool any = false;
                 namespace lr = strata::prefill::loan_rules;
                 using strata::prefill::Prefill;
@@ -21833,8 +21842,12 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        bool reuse = tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                                  : want <= p.lent_chunk;
+#if defined(STRATA_NANO)
+                        reuse = reuse && p.sp->nano_loan_rows_ok();   // the chunk fits, but a super-chunk's rows may not (LOAN_FIT)
+#endif
+                        if (reuse) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -22790,6 +22803,11 @@ int main(int argc, char** argv) {
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
+#if defined(STRATA_NANO)
+                seg_ahead = 0;
+                for (int64_t a0 = to; const int64_t c : cuts)
+                    if (c > a0) { seg_ahead = std::max(seg_ahead, c - a0); a0 = c; }
+#endif
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
@@ -23406,6 +23424,18 @@ int main(int argc, char** argv) {
                                     if (valid) { ++fol_rows; fol_same += outp[(size_t) i] == (*fol)[(size_t) fi] ? 1 : 0; }
                                     outp[(size_t) i] = (*fol)[(size_t) fi];
                                     valid = valid && i + 1 < A.T && A.tok[i + 1] == outp[(size_t) i];
+                                }
+                                if (fol_lp != nullptr) {   // STRATA_FOLLOW_LOGPOS (measurement only): rows 0..a of A as the serial loop writes them
+                                    int a = 0;
+                                    while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                                    std::vector<int32_t> fol_tg((size_t) a + 1, -1);
+                                    for (int i = 0; i <= a; ++i) {
+                                        const int64_t fi = produced_n + i;
+                                        fol_tg[(size_t) i] = fi < (int64_t) fol->size() ? (*fol)[(size_t) fi] : -1;
+                                    }
+                                    std::string fe;
+                                    if (!v.window_logprobs(fol_tg.data(), a + 1, A.p, 2, fol_lp, fe))   // NemoChonk-Nano: </s>
+                                        std::fprintf(stderr, "strata serve: STRATA_FOLLOW_LOGPOS (pipelined): %s\n", fe.c_str());
                                 }
                             }
                             A.s1_done = true;

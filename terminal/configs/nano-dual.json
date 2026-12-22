@@ -84,7 +84,7 @@
     "--mtp",
     "C:\\Strata-data\\models\\NemoChonk-Nano-95B-A7B\\mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
     "--spec",
-    "3",
+    "2",
     "--spec-min-p",
     "0.5",
     "--pipeline-windows",
@@ -94,7 +94,7 @@
     "_note": "Mirror of E:\\Strata-Engine\\strata-qwen4-35B-LeanQwen-Q8_0-bf16spine-Dual-GPU-splitpin.json (env identical to the base Q8_0 one) minus Qwen-only items: --pack, --native-dense-gguf, --ple-gguf, --mtp-draft-vocab, --kv-resident (QSA KV streaming), --kv fp16 (Nano DSA KV bf16), STRATA_DENSE_BF16, STRATA_HC_Q8, Qwen sampling.",
     "expert_profile": "Learns continuously via Qwen4 #477: --expert-profile P + --expert-profile-save P (saved on QUIT and every 10 min between requests). P starts as the neutral 40x512 order (strata-nano --write-profile). Test runs must use a COPY of P (never write the user's learned profile).",
     "conversation_cache": "3072 MiB (user 2026-12-21): 11,520 bytes per token + 27.1 MiB per saved GDP state; full budget puts the PC near 59 GiB (estimate)",
-    "tuning": "2026-12-21, ~/pi-eval/nano/tune: spec 3 (+3-4% vs 4, two pairs), spec-min-p 0.5, split 14 (16: decode +5%, prompts -10%), short-read 128; staging slots are automatic (128 below a 4096 chunk, else 512); prefill 4096 (8192 was cut to 4096 anyway, but sized the RAM copy for 8192: 5310 expert reads from disk in 3 requests -> 0, prompts 8.75 -> 7.78 s, decode 59.1 -> 61.8 tok/s)"
+    "tuning": "2026-12-22 with the Q4_0 draft head: spec 2 (+3-8% vs 3; 0.65 and 0.35 for spec-min-p are slower); 2026-12-21, ~/pi-eval/nano/tune: spec-min-p 0.5, split 14 (16: decode +5%, prompts -10%), short-read 128; staging slots are automatic (128 below a 4096 chunk, else 512); prefill 4096 (8192 was cut to 4096 anyway, but sized the RAM copy for 8192: 5310 expert reads from disk in 3 requests -> 0, prompts 8.75 -> 7.78 s, decode 59.1 -> 61.8 tok/s)"
   },
   "vision": {
     "exe": "E:\\Strata-Latest\\engine\\strata-vision-nano-hip.exe",

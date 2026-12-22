@@ -7,6 +7,7 @@
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -31,5 +32,14 @@ bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::stri
 /// head_read's out_act_q8 for T <= 6); else h is quantized into s.act_q8.  Enqueue-only, no allocation, graph-capturable.
 bool head_logits(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t* h, const uint8_t* h_act_q8, int T,
                  float* logits, std::string& err);
+
+/// HQ (STRATA_NANO_DRAFT_HEAD): the drafter's own lower-bit copy of output.weight, made on the device from the Q8_0
+/// rows (ggml's Q4_0 / Q5_0 reference rounding of the dequantized values).  type: GGML 2 (Q4_0) or 6 (Q5_0).
+/// draft_head_bytes: 0 when the type is not supported.  Only the drafts read the copy; the trunk's head is unchanged.
+size_t draft_head_bytes(const HeadWeights& hw, int type);
+bool draft_head_make(void* stream, const HeadWeights& hw, int type, void* dst, std::string& err);
+/// head_logits on the copy: h's q8_1 blocks into s.lin_xq, native_mmvq(type).  Enqueue-only, graph-capturable.
+bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const void* w, int type, const uint16_t* h, int T,
+                       float* logits, std::string& err);
 
 }  // namespace strata::nano

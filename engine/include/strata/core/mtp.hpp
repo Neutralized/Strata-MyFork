@@ -463,6 +463,7 @@ private:
     const float* const* embd_rows_ = nullptr;   ///< set_embd_rows
     int64_t embd_rows_n_ = 0;
     bool nano_embed(const int32_t* tok_d, int T, std::string& err);       ///< tokens (device) -> nano_->emb (bf16)
+    bool nano_head(std::string& err);                                   ///< HQ: the drafts' head (copy or Q8_0) on hout row 0
     bool nano_enqueue_round(int T, std::string& err);                    ///< catch-up over T rows + draft 0
     bool nano_enqueue_step(int j, std::string& err);                     ///< draft step j (1..max_t-2)
     bool nano_launch_round(int T, std::string& err);                     ///< the graph if captured, else eager

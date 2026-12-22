@@ -97,6 +97,8 @@ public:
     /// NANO (STRATA_NANO_LOAN_FIT, default on): the tokens the request's next lend reads (0: none known).  A read shorter than two
     /// chunks never takes the layer-major walk, so its loan prices one chunk of wide rows instead of a super-chunk's.
     static void set_nano_request_rows(int64_t tokens);
+    /// NANO: the layout's wide rows cover the read set_nano_request_rows() announced (a loan can fit its chunk but not its super-chunk).
+    bool nano_loan_rows_ok() const;
     /// NANO (STRATA_NANO_REFILL_FAST, default on): gives the lent slots their experts back through this path's own copy machinery
     /// (pinned blobs by DMA, the others through the Stager's threads and pinned ring) on its copy stream; returns once they landed.
     /// `lent`: (layer * n_expert + expert, slot) of `cache`, this stage's own cache.

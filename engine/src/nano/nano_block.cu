@@ -11,12 +11,15 @@
 #include "strata/nano/weights.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include "nano_kernels.cuh"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <string>
 #include <vector>
 
 #pragma clang fp contract(fast) reciprocal(on)
@@ -642,6 +645,113 @@ bool head_logits(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t
         const int mc = std::min(6, T - m);
         nc_linear_f32(static_cast<cublasHandle_t>(s.blas), B(h) + (size_t) m * H, lin(hw.output), logits + (size_t) m * hw.output.rows, mc,
                       B(s.deq), st, h_act_q8 ? h_act_q8 + (size_t) m * cb : nullptr, s.act_q8, s.deq_elems);
+    }
+    return true;
+}
+
+// ---- HQ: the drafter's own lower-bit copy of the output head (STRATA_NANO_DRAFT_HEAD), made on the device from the
+// trunk's Q8_0 rows.  One thread per 32-value block: dequantize the Q8_0 block (d * q) and requantize it with ggml's
+// quantize_row_q4_0_ref / quantize_row_q5_0_ref arithmetic.  Only the drafts read it; the trunk's head is untouched.
+namespace {
+__device__ inline void hq_q8_block(const uint8_t* src, float* x) {
+    const uint16_t dbits = (uint16_t) src[0] | ((uint16_t) src[1] << 8);
+    const float d = __half2float(__ushort_as_half(dbits));
+    const int8_t* q = reinterpret_cast<const int8_t*>(src + 2);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) x[j] = d * (float) q[j];
+}
+__device__ inline void hq_put_half(uint8_t* p, float v) {
+    const uint16_t b = __half_as_ushort(__float2half_rn(v));
+    p[0] = (uint8_t) (b & 0xFF);
+    p[1] = (uint8_t) (b >> 8);
+}
+__global__ void k_hq_q8_0_to_q4_0(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int64_t nblocks) {
+#pragma clang fp contract(off) reciprocal(off)
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nblocks) return;
+    float x[32];
+    hq_q8_block(src + i * 34, x);
+    float amax = 0.0f, mx = 0.0f;
+    for (int j = 0; j < 32; ++j)
+        if (amax < fabsf(x[j])) { amax = fabsf(x[j]); mx = x[j]; }
+    const float d = mx / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    uint8_t* y = dst + i * 18;
+    hq_put_half(y, d);
+    for (int j = 0; j < 16; ++j) {
+        const int xi0 = min(15, (int) (int8_t) (x[j] * id + 8.5f));
+        const int xi1 = min(15, (int) (int8_t) (x[16 + j] * id + 8.5f));
+        y[2 + j] = (uint8_t) (xi0 | (xi1 << 4));
+    }
+}
+__global__ void k_hq_q8_0_to_q5_0(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int64_t nblocks) {
+#pragma clang fp contract(off) reciprocal(off)
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nblocks) return;
+    float x[32];
+    hq_q8_block(src + i * 34, x);
+    float amax = 0.0f, mx = 0.0f;
+    for (int j = 0; j < 32; ++j)
+        if (amax < fabsf(x[j])) { amax = fabsf(x[j]); mx = x[j]; }
+    const float d = mx / -16.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    uint8_t* y = dst + i * 22;
+    hq_put_half(y, d);
+    uint32_t qh = 0;
+    for (int j = 0; j < 16; ++j) {
+        const int xi0 = min(31, (int) (int8_t) (x[j] * id + 16.5f));
+        const int xi1 = min(31, (int) (int8_t) (x[16 + j] * id + 16.5f));
+        y[6 + j] = (uint8_t) ((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
+        qh |= (uint32_t) ((xi0 & 0x10) >> 4) << j;
+        qh |= (uint32_t) ((xi1 & 0x10) >> 4) << (j + 16);
+    }
+    y[2] = (uint8_t) (qh & 0xFF);
+    y[3] = (uint8_t) ((qh >> 8) & 0xFF);
+    y[4] = (uint8_t) ((qh >> 16) & 0xFF);
+    y[5] = (uint8_t) (qh >> 24);
+}
+int hq_block_bytes(int type) { return type == 2 ? 18 : type == 6 ? 22 : 0; }
+}  // namespace
+
+size_t draft_head_bytes(const HeadWeights& hw, int type) {
+    const int bb = hq_block_bytes(type);
+    if (bb == 0 || hw.output.cols % 32 != 0) return 0;
+    return (size_t) hw.output.rows * (size_t) (hw.output.cols / 32) * (size_t) bb;
+}
+
+bool draft_head_make(void* stream, const HeadWeights& hw, int type, void* dst, std::string& err) {
+    if (!hw.output || hw.output.type != kGgufQ8_0 || hw.output.row_bytes != (size_t) (hw.output.cols / 32) * 34) {
+        err = "nano::draft_head_make: the output head is not Q8_0";
+        return false;
+    }
+    const int64_t nb = (int64_t) hw.output.rows * (hw.output.cols / 32);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const unsigned grid = (unsigned) ((nb + 255) / 256);
+    if (type == 2) k_hq_q8_0_to_q4_0<<<grid, 256, 0, st>>>(hw.output.d, static_cast<uint8_t*>(dst), nb);
+    else if (type == 6) k_hq_q8_0_to_q5_0<<<grid, 256, 0, st>>>(hw.output.d, static_cast<uint8_t*>(dst), nb);
+    else { err = "nano::draft_head_make: type " + std::to_string(type) + " not supported (Q4_0 = 2, Q5_0 = 6)"; return false; }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("nano::draft_head_make: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
+bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const void* w, int type, const uint16_t* h, int T,
+                       float* logits, std::string& err) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int K = hw.output.cols, N = hw.output.rows;
+    for (int m = 0; m < T; m += kNanoNarrowT) {
+        const int mc = std::min(kNanoNarrowT, T - m);
+        if (s.lin_xq == nullptr || (size_t) mc * (size_t) (K / 32) * 36 > s.lin_xq_bytes) {
+            err = "nano::draft_head_logits: no q8_1 scratch";
+            return false;
+        }
+        nano_quant_q8_1(B(h) + (size_t) m * K, s.lin_xq, mc, K, st);
+        try {
+            strata::kernels::native_mmvq(type, w, s.lin_xq, logits + (size_t) m * N, K, N, mc, st);
+        } catch (const std::exception& e) {
+            err = std::string("nano::draft_head_logits: ") + e.what();
+            return false;
+        }
     }
     return true;
 }
