@@ -396,7 +396,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         n->dsa.capacity = cells;
         st_ = nano_dsa_kv_view(n->dsa);   // kv_state(): what a parked conversation saves of the drafter
     }
-    if (!scratch_create(n->scratch, n->max_rows, cells, err)) return fail("mtp (nano): " + err);
+    // (its large buffer sized for this block's own weights, not for the trunk's)
+    if (!scratch_create(n->scratch, n->max_rows, cells, err, nullptr, widest_q8_weight(*n->lw))) return fail("mtp (nano): " + err);
     n->scratch_ok = true;
     vram_ += n->scratch.bytes;
     const size_t R = (size_t) n->max_rows, MT = (size_t) max_t_;

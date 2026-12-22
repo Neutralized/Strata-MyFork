@@ -7367,6 +7367,38 @@ void Verifier::nano_free() {
     delete n;
 }
 
+namespace {
+// The device buffers of one Nano verifier, in bytes: nano_init allocates these, Verifier::nano_device_bytes sums them.
+struct NanoWinSizes {
+    size_t streams, emb, h, parts, hits, pos, inter, staging, plan, logits, amax;
+    int64_t ptr_off, start2_off, plan_i32;   // the plan block's layout, in ints
+    NanoWinSizes(int max_t, bool head, size_t staging_blobs) {
+        const size_t T = (size_t) max_t, ne = T * kNanoK;
+        const int64_t cap = (int64_t) ne;
+        streams = T * kNanoHand * 4;
+        emb = T * strata::nano::kHidden * 2;
+        h = T * strata::nano::kHidden * 2;
+        parts = ne * kNanoIo * 4;
+        hits = ne * kNanoIo * 4;
+        pos = T * 4 + 16;
+        inter = ne * strata::nano::kExpertFF * 2;
+        staging = staging_blobs * (size_t) strata::kernels::cpu::expert_layout().max_blob;
+        const int64_t i32 = 4 + (cap + 1) + cap + cap;
+        ptr_off = (i32 + 1) & ~1ll;
+        start2_off = ptr_off + 4 * cap;
+        plan_i32 = (start2_off + cap + 1 + 3) & ~3ll;
+        plan = (size_t) plan_i32 * 4;
+        logits = head ? T * (size_t) strata::nano::kVocab * 4 : 0;
+        amax = head ? (size_t) strata::kernels::argmax_rows_scratch_bytes(max_t) : 0;
+    }
+    uint64_t total() const { return (uint64_t) streams + emb + h + parts + hits + pos + inter + staging + plan + logits + amax; }
+};
+}  // namespace
+
+uint64_t Verifier::nano_device_bytes(int max_t, int64_t cells, bool head) {
+    return NanoWinSizes(max_t, head, (size_t) kStagingBlobs).total() + strata::nano::scratch_bytes(max_t, cells);
+}
+
 bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
     using namespace strata::nano;
     nano_free();
@@ -7458,13 +7490,13 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         if (d != nullptr) *d = dd;
         return true;
     };
-    const size_t T = (size_t) max_t, ne = T * kNanoK, cap1 = (size_t) n->cap + 1;
-    const uint64_t blob = strata::kernels::cpu::expert_layout().max_blob;
-    bool ok = dev(T * kNanoHand * 4, (void**) &n->streams) && dev(T * kHidden * 2, (void**) &n->emb_d) &&
-              dev(T * kHidden * 2, (void**) &n->h_d) && dev(ne * kNanoIo * 4, (void**) &n->parts) &&
-              dev(ne * kNanoIo * 4, (void**) &n->hits) && dev(T * 4 + 16, (void**) &n->pos_d) &&
-              dev(ne * kExpertFF * 2, (void**) &n->inter) &&
-              (blob == 0 || dev((size_t) kStagingBlobs * blob, (void**) &n->staging)) &&
+    const size_t T = (size_t) max_t, ne = T * kNanoK;
+    const NanoWinSizes sz(max_t, head_here, (size_t) kStagingBlobs);
+    bool ok = dev(sz.streams, (void**) &n->streams) && dev(sz.emb, (void**) &n->emb_d) &&
+              dev(sz.h, (void**) &n->h_d) && dev(sz.parts, (void**) &n->parts) &&
+              dev(sz.hits, (void**) &n->hits) && dev(sz.pos, (void**) &n->pos_d) &&
+              dev(sz.inter, (void**) &n->inter) &&
+              (sz.staging == 0 || dev(sz.staging, (void**) &n->staging)) &&
               host(T * kHidden * 2, (void**) &n->emb_h, (void**) &n->emb_m) && host(T * 4 + 16, (void**) &n->pos_h, (void**) &n->pos_m) &&
               host(ne * 4, (void**) &n->ids_h, (void**) &n->ids_m) && host(ne * 4, (void**) &n->wt_h, (void**) &n->wt_m) &&
               host(T * kNanoIo * 2, (void**) &n->lat_h, (void**) &n->lat_m) && host(ne * kNanoIo * 4, (void**) &n->y_h, (void**) &n->y_m) &&
@@ -7472,13 +7504,10 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
               host(128 * 16 * 4, (void**) &n->nf_h, (void**) &n->nf_m);
     {   // the plan: one mapped block and its device copy, the Qwen window's layout
         const int64_t cap = n->cap;
-        const int64_t i32 = 4 + (cap + 1) + cap + cap;
-        const int64_t ptr_off = (i32 + 1) & ~1ll;
-        const int64_t start2_off = ptr_off + 4 * cap;
-        n->plan_i32 = (start2_off + cap + 1 + 3) & ~3ll;
-        (void) cap1;
+        const int64_t ptr_off = sz.ptr_off, start2_off = sz.start2_off;
+        n->plan_i32 = sz.plan_i32;
         ok = ok && host((size_t) n->plan_i32 * 4, (void**) &n->plan_h, (void**) &n->plan_m) &&
-             dev((size_t) n->plan_i32 * 4, (void**) &n->plan_d) && cudaMemset(n->plan_d, 0, (size_t) n->plan_i32 * 4) == cudaSuccess;
+             dev(sz.plan, (void**) &n->plan_d) && cudaMemset(n->plan_d, 0, sz.plan) == cudaSuccess;
         if (ok) {
             n->counts_h = n->plan_h;                 n->counts_d = n->plan_d;
             n->start_h = n->plan_h + 4;              n->start_d = n->plan_d + 4;
@@ -7490,8 +7519,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         }
     }
     if (ok && head_here) {
-        const uint64_t ab = strata::kernels::argmax_rows_scratch_bytes(max_t);
-        ok = dev(T * (size_t) kVocab * 4, (void**) &n->logits) && dev(ab, &n->amax) && cudaMemset(n->amax, 0, ab) == cudaSuccess;
+        ok = dev(sz.logits, (void**) &n->logits) && dev(sz.amax, &n->amax) && cudaMemset(n->amax, 0, sz.amax) == cudaSuccess;
         if (ok && h_out_ == nullptr) ok = mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_);
     }
     if (!ok) { err = "verify (nano): out of memory for the window's buffers"; nano_free(); return false; }

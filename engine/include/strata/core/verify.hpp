@@ -665,6 +665,11 @@ private:
     NanoWin* nano_ = nullptr;
     const strata::nano::GpuExpertTable* nano_res_ = nullptr;
     bool nano_init(SessionState& ss, int max_t, std::string& err);
+public:
+    /// The device bytes nano_init allocates for windows of `max_t` rows over `cells` DSA cells, with the head's logits on the
+    /// stage that holds it: what the plan keeps free for one verifier, beside its graphs.
+    static uint64_t nano_device_bytes(int max_t, int64_t cells, bool head);
+private:
     bool nano_run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     bool nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* out, std::string& err);
     bool nano_commit(int n_keep, std::string& err);

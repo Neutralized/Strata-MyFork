@@ -769,15 +769,18 @@ struct Carve {
     }
 };
 
-void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx) {
+void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     Carve c{base};
     const size_t T = (size_t) Tm;
     auto bf_ = [&](size_t n) { return c.take<uint16_t>(n); };
     s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H); s.mixer_out = bf_(T * H);
     s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
     s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
-    // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace
-    const size_t max_q = (size_t) kGdpFusedRows * H;
+    // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace.  Windows of up to 8 rows
+    // dequantize nothing, and a scratch for given blocks only needs their largest weight (scratch.hpp)
+    const size_t max_q = !tight_buffers() ? (size_t) kGdpFusedRows * H
+                         : Tm <= kNanoNarrowT ? 0
+                         : widest > 0 ? std::min(widest, (size_t) kGdpFusedRows * H) : (size_t) kGdpFusedRows * H;
     const size_t f32_io = 2 * T * (size_t) (kDenseFF + H);
     s.deq_elems = std::max(max_q, f32_io);
     s.deq = bf_(s.deq_elems);
@@ -811,17 +814,33 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx) {
 }
 }  // namespace
 
-size_t scratch_bytes(int max_T, int64_t max_ctx) {
+bool tight_buffers() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_TIGHT_BUFFERS"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+
+size_t widest_q8_weight(const LayerWeights& w) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!nc_device_has_bf16_tc(dev)) return 0;
+    size_t m = 0;
+    for (const QMat* q : {&w.eh_proj, &w.dsa.in_fused, &w.dsa.wq, &w.dsa.wk, &w.dsa.wv, &w.dsa.idx_wk, &w.dsa.idx_proj, &w.dsa.wo,
+                          &w.dsa.idx_wq_b, &w.moe.latent_down, &w.moe.latent_up, &w.moe.shared_up, &w.moe.shared_down})
+        if (*q && q->type == kGgufQ8_0) m = std::max(m, (size_t) q->rows * (size_t) q->cols);
+    return m;
+}
+
+size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight) {
     Scratch s{};
-    carve(s, nullptr, max_T, max_ctx);
+    carve(s, nullptr, max_T, max_ctx, widest_weight);
     return s.bytes;
 }
 
-bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas) {
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas, size_t widest_weight) {
     s = Scratch{};
     s.max_T = max_T;
     s.max_ctx = max_ctx;
-    const size_t bytes = scratch_bytes(max_T, max_ctx);
+    const size_t bytes = scratch_bytes(max_T, max_ctx, widest_weight);
     void* base = nullptr;
     if (cudaMalloc(&base, bytes) != cudaSuccess) {
         err = "nano scratch: cudaMalloc of " + std::to_string(bytes >> 20) + " MiB failed";
@@ -833,7 +852,7 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
         return false;
     }
     s.base = base;
-    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx);
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, widest_weight);
     if (blas != nullptr) {
         s.blas = blas;
     } else {
@@ -856,7 +875,7 @@ bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t 
         err = "nano scratch: zeroing the given region failed";
         return false;
     }
-    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx);
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0);
     s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
     if (blas != nullptr) {
         s.blas = blas;

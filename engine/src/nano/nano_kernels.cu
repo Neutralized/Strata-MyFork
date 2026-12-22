@@ -1937,6 +1937,12 @@ void nc_kquant_linear(cublasHandle_t handle,
         : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
                    : ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N)));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        if (act_scratch != nullptr) {   // a decode window's scratch holds no dequantized weight (scratch.hpp): 6 rows at a time as above
+            for (int m = 0; m < M; m += 6)
+                nc_kquant_linear(handle, A + (int64_t) m * K, nullptr, W, C + (int64_t) m * N, std::min(6, M - m), deq_scratch,
+                                 act_scratch, stream, scratch_elems);
+            return;
+        }
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
         return;
@@ -2032,6 +2038,12 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
                    : ((size_t)N * (size_t)K + (size_t)M * (size_t)K));
     if (deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need)) {
+        if (act_scratch != nullptr) {   // a decode window's scratch holds no dequantized weight (scratch.hpp): 6 rows at a time as above
+            for (int m = 0; m < M; m += 6)
+                nc_kquant_linear_f32(handle, A + (int64_t) m * K, nullptr, W, C + (int64_t) m * N, std::min(6, M - m), deq_scratch,
+                                 act_scratch, stream, scratch_elems);
+            return;
+        }
         std::fprintf(stderr, "[nc] ERROR: nc_kquant_linear_f32 scratch undersized (have=%zu need=%zu ptr=%p)\n",
                      scratch_elems, need, (const void*)deq_scratch);
         return;

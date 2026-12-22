@@ -13,6 +13,8 @@
 
 namespace strata::nano {
 
+struct LayerWeights;
+
 struct Scratch {
     int max_T = 0;
     int64_t max_ctx = 0;
@@ -24,7 +26,7 @@ struct Scratch {
     // block-level rows (bf16 [T][3072] unless noted)
     uint16_t *normed, *shortcut, *ffn_in, *mixer_out, *ffn_out, *routed_out, *shared_out;
     uint8_t* act_q8;                      ///< Q8_1 activation image, 6 rows of the widest K (12288)
-    uint16_t* deq;                        ///< bf16 dequant scratch for T > 8 GEMMs (also the GDP WY workspace)
+    uint16_t* deq;                        ///< bf16 dequant scratch for T > 8 GEMMs (also the GDP WY workspace); its size: scratch_bytes
     size_t deq_elems;
     // the dense linears on the Qwen4 kernels (nano_q8_linear): FP32 product rows before the bf16 rounding
     // (min(max_T, 1024) rows of the widest N, 18528) and the q8_1 blocks of up to 8 activation rows of the widest K (12288)
@@ -53,9 +55,21 @@ struct Scratch {
 };
 
 /// Device bytes of a Scratch for `max_T` rows and `max_ctx` positions.
-size_t scratch_bytes(int max_T, int64_t max_ctx);
+/// `deq`, the largest buffer, holds a whole weight dequantized to bf16 for the GEMMs of calls with more than 8 rows.  Its size:
+///   * max_T <= 8 (a decode window): no Q8_0 weight is dequantized (native_mmvq reads the GGUF rows), so it holds only the
+///     activation rows of the F32 weights' products;
+///   * widest_weight > 0: the elements of the largest weight the blocks run in this scratch multiply (widest_q8_weight);
+///   * else the largest of the trunk's blocks, 18528 x 3072 elements (109 MiB).
+/// A weight that does not fit `deq` is still multiplied, in slices or 6 rows at a time: slower, and the 6-row way quantizes the
+/// activations to Q8_1 as a window of up to 6 rows does, so its low bits differ from the wide product.
+/// STRATA_NANO_TIGHT_BUFFERS=0: always the largest.
+size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0);
+/// The elements of the largest Q8_0 weight the MTP block `w` multiplies, for scratch_bytes / scratch_create on the current
+/// device; 0 (the trunk's largest) on a GPU whose GEMM needs converted activations beside the weight.
+size_t widest_q8_weight(const LayerWeights& w);
+bool tight_buffers();   ///< STRATA_NANO_TIGHT_BUFFERS (default on)
 /// Allocates the scratch on the current device (and a BLAS handle unless `blas` is given).  False with `err`.
-bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0);
 /// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
 /// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.
 bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);

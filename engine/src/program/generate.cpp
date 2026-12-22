@@ -7419,19 +7419,24 @@ int main(int argc, char** argv) {
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
-    // WP11: what one NemoChonk-Nano verifier allocates after the cache (Verifier::nano_init): its block scratch for a
-    // kWindowMaxT window at the context's DSA cells, the window's rows / experts buffers, the 16 PCIe staging blobs, the
-    // head's logits on the last stage, plus 64 MiB for its graphs and plan.  A card holds one per pipelined parity.  Priced
-    // into the plan (CUDA0's auto cache, a later stage's reserve) so each card ends with the reserve it was asked to keep.
-    auto nano_verifier_mib = [&](bool head) -> int64_t {
-        const uint64_t T = (uint64_t) strata::kernels::kWindowMaxT, ne = T * 10, cells = (uint64_t) std::max<int64_t>(o.max_context, 1);
-        uint64_t b = strata::nano::scratch_bytes((int) T, (int64_t) cells);
-        b += 16ull * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;   // kStagingBlobs
-        b += T * (9216ull * 4 + 3072ull * 2 * 2) + ne * (768ull * 4 * 2 + 4096ull * 2);
-        if (head) b += T * 262144ull * 4;
-        return (int64_t) (b >> 20) + 64;
+    // What the NemoChonk-Nano verifiers of one card allocate after its cache: the buffers of each window size as
+    // Verifier::nano_init makes them (Verifier::nano_device_bytes), plus kNanoGraphMib a verifier for its captured graphs and
+    // the kernels they load.  Priced into the plan (CUDA0's auto cache, a later stage's reserve), so each card ends with the
+    // reserve it was asked to keep.  A card holds one verifier, and with --pipeline-windows a second one for the odd windows.
+    // The first holds the batch windows too (batch_max_t, known later: at most this); the second only the --spec rows.
+    // STRATA_NANO_TIGHT_BUFFERS=0: priced for the widest window the build allows, whatever --spec is.
+    constexpr int64_t kNanoGraphMib = 64;
+    auto nano_verifiers_mib = [&](bool head) -> int64_t {
+        const int64_t cells = std::max<int64_t>(o.max_context, 1);
+        const bool tight = strata::nano::tight_buffers();
+        const int most = strata::kernels::kWindowMaxT, spec = std::clamp(o.spec, 1, most);
+        const int rows_a = !tight ? most
+                           : o.batch != 0 ? std::clamp(std::max(spec, std::max((int) strata::kernels::kVerifyNarrowT, o.batch)), 1, most) : spec;
+        auto mib = [&](int rows) {
+            return (int64_t) ((strata::core::Verifier::nano_device_bytes(rows, cells, head) + (1u << 20) - 1) >> 20) + kNanoGraphMib;
+        };
+        return mib(rows_a) + (o.pipeline_windows > 0 ? mib(tight ? spec : most) : 0);
     };
-    const int nano_parities = o.pipeline_windows > 0 ? 2 : 1;
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
 #if defined(STRATA_NANO)
@@ -7501,7 +7506,7 @@ int main(int argc, char** argv) {
         const int64_t late_alloc = later && !strata::qwen_defaults_026() ? strata::program::split_walk::kStageLateAllocMib : 0;
         const int64_t base_reserve =
             (later && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib) + late_alloc +
-            (search ? 0 : nano_parities * nano_verifier_mib(later));   // (a later stage of two is the last: the head is there)
+            (search ? 0 : nano_verifiers_mib(later));   // (a later stage of two is the last: the head is there)
         strata::program::stage_reserve::Inputs rin;
         rin.base_reserve_mib = base_reserve;
         rin.prompt_buffers_mib = pf;
@@ -9788,12 +9793,15 @@ int main(int argc, char** argv) {
     const bool auto_cache = o.expert_cache < 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
+    // NemoChonk-Nano: the second verifier is in nano_verifiers_mib, so only the snapshots are left here.  (The later stages keep
+    // kPipeWindowMib and stage_reserve's kWindowMib beside it: Windows lowers a desktop card's budget while its cache fills,
+    // ~800 MiB on a 16 GB card, which their plan does not see, so they already end below the reserve they were asked to keep.)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
-        : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
+        : (strata::nano::tight_buffers() ? 0 : kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
     if (pipe_first > 0)
         std::fprintf(stderr, "strata generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
-                             "(the second verifier%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
-                     o.pipeline_windows >= 2 ? ", the GDN snapshots" : "");
+                             "(%s%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
+                     strata::nano::tight_buffers() ? "" : "a second verifier, ", o.pipeline_windows >= 2 ? "the recurrent state's snapshots" : "");
     // The MiB the prompt path's OWN buffers (no loan) take, which the cache sizing leaves out.  0.1.39's rule is
     // 160 + chunk * 680 / 1024 (~16 GiB at 24576 against ~2.4 GiB really allocated); STRATA_OWNED_PRICE=exact prices the
     // real allocation instead (Prefill::bytes_needed_owned: 2 MiB pages, the ring in one piece, as PR #796 measured)
@@ -9937,7 +9945,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        mtp_bind += (int64_t) nano_parities * nano_verifier_mib(stages.empty()) << 20;   // WP11: CUDA0's verifiers (+ the head on one card)
+        const int64_t draft_bind = mtp_bind;
+        mtp_bind += nano_verifiers_mib(stages.empty()) << 20;   // CUDA0's verifiers (+ the head's logits on one card)
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous Unsloth packs (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix ~5 MiB Q8_0 outlier layers with
@@ -9983,9 +9992,9 @@ int main(int argc, char** argv) {
         std::string late_note = auto_slots.late_priced
             ? (", +" + std::to_string(late_mib) + " MiB for what is allocated after the cache") : std::string();
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
-                             "draft head%s) -> %d slots\n",
-                     (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
-                     late_note.c_str(), o.expert_cache);
+                             "decode windows' buffers, +%lld MiB for the draft head, +%lld MiB for the pipeline's state%s) -> %d slots\n",
+                     (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) ((mtp_bind - draft_bind) >> 20),
+                     (long long) (draft_bind >> 20), (long long) (pipe_first >> 20), late_note.c_str(), o.expert_cache);
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
         // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
         // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
@@ -17062,8 +17071,8 @@ int main(int argc, char** argv) {
             if (free_mib >= 256) {
                 std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
                 if (g_cache_free_after_write_mib.load() >= 0)   // QPERF: what the load took after the expert cache, against what the cache sizing priced
-                    std::fprintf(stderr, "strata serve: after the expert cache was written %lld MiB were free; %lld MiB were taken since (priced: %lld MiB of draft "
-                                         "head and buffers + %lld MiB for the rest), %lld MiB of it for the rest\n",
+                    std::fprintf(stderr, "strata serve: after the expert cache was written %lld MiB were free; %lld MiB were taken since (priced: %lld MiB of decode "
+                                         "windows, draft head and pipeline state + %lld MiB for the rest), %lld MiB of it for the rest\n",
                                  (long long) g_cache_free_after_write_mib.load(),
                                  (long long) (g_cache_free_after_write_mib.load() - free_mib), (long long) g_cache_priced_bound_mib.load(),
                                  (long long) g_cache_priced_late_mib.load(),
