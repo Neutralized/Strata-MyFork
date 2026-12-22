@@ -26,6 +26,8 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "strata/platform/memory.hpp"
+#include "strata/platform/tick.hpp"
+#include "strata/core/host_scan.hpp"
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -1730,9 +1732,9 @@ struct Drive {
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
     Drive* t = (Drive*) user;
-    const Clock::time_point a = Clock::now();
+    const int64_t a = strata::platform::tick_ns();
     strata::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+    t->cpu_ms += strata::platform::tick_ms(a, strata::platform::tick_ns());
     ++t->calls;
     // THE ROUTING TRACE.  Written AFTER the dispatch so the layer index is still this layer's: `d.layers` is
     // advanced by the adapter as it consumes the blob, and reading it after the call is the same value the
@@ -1765,9 +1767,10 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     // value would depend on the window it rides in (greedy spec != no-spec).  Every verify window takes the
     // window-invariant arithmetic (Qwen4's formats are bit-exact across group sizes under Default; MXFP4 is not).
     arithmetic = strata::kernels::cpu::NativeArithmetic::WindowInvariant;
-    const Clock::time_point a = Clock::now();
+    t->d.x_first = !t->l3_routers.empty();   // the prefetch below reads x_f
+    const int64_t a = strata::platform::tick_ns();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+    t->cpu_ms += strata::platform::tick_ms(a, strata::platform::tick_ns());
     ++t->calls;
     // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
     // pick from the RAM copy into their caches (a prediction moves no data the plan depends on)
@@ -1785,7 +1788,7 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         const strata::core::ArenaExpertSource* asrc = t->l3_arena;
         if (fsrc != nullptr) q.blob = [fsrc, nl](int e) { return fsrc->resident_blob(nl, e); };
         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
-        t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
+        t->d.pool->prefetch_next(q, x_f != nullptr ? x_f : t->d.plan->lat32, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
     }
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
@@ -2042,6 +2045,7 @@ struct PlDiag {
     strata::core::Verifier* v[2][2] = {};
     std::atomic<int> a_seq{0}, a_bits{0}, b_bits{0}, d_bits{0}, chain_kind{0}, doomed{0}, ending{0}, chain_live{0};
     std::atomic<long long> iters{0};
+    static void put(std::atomic<int>& a, int v) { if (a.load(std::memory_order_relaxed) != v) a.store(v, std::memory_order_relaxed); }
 };
 PlDiag g_pl_diag;
 void pl_diag_print(std::FILE* f) {
@@ -2231,7 +2235,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     strata::core::Progress& p = strata::core::progress();
     std::fprintf(f, "strata serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
                     "last finished step (0 = stopped, more = slow)\n", STRATA_VERSION, stage_text().c_str(),
-                 (long long) ((strata::core::progress_now_ms() - p.since_ms.load()) / 1000),
+                 (long long) ((strata::core::progress_tick_ms() - p.since_ms.load()) / 1000),
                  (unsigned long long) layers_during);
     if (const int64_t vf = g_req_vram_free_mib.load(); vf >= 0) {
         std::fprintf(f, "  VRAM free when this request began: %lld MiB%s\n", (long long) vf,
@@ -16351,11 +16355,11 @@ int main(int argc, char** argv) {
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
-        auto snapshot_usage = [&]() -> std::vector<float> {
-            std::vector<float> snap = drive.d.usage;
-            for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
-            for (float& v : drive.d.usage) v *= o.adapt_decay;
-            return snap;
+        // (`snap` keeps its room when the caller keeps it: heat is empty or as long as usage)
+        auto snapshot_usage = [&](std::vector<float>& snap) {
+            std::vector<float>& u = drive.d.usage;
+            snap.resize(u.size());
+            strata::core::scan::usage_round(u.data(), u.size(), heat.empty() ? nullptr : heat.data(), o.adapt_decay, snap.data());
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
@@ -16373,11 +16377,23 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                namespace scan = strata::core::scan;
+                const int ne = (int) g.n_expert;
+                for (int b = 0; b < ne; b += 64) {   // the missing experts routed often enough
+                    const int nb = std::min(64, ne - b);
+                    scan::each_bit(scan::negative_bits(r + b, nb) & scan::at_least_bits(u + b, nb, 2.0f), b, [&](int32_t e) {
+                        if (!(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e);
+                    });
                 }
-                if (cand.empty() || vict.empty()) continue;
+                if (cand.empty()) continue;
+                for (int b = 0; b < ne; b += 64) {   // the resident ones
+                    const int nb = std::min(64, ne - b);
+                    const uint64_t all = nb == 64 ? ~0ull : (1ull << nb) - 1;
+                    scan::each_bit(all & ~scan::negative_bits(r + b, nb), b, [&](int32_t e) {
+                        if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    });
+                }
+                if (vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
@@ -18313,7 +18329,8 @@ int main(int argc, char** argv) {
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
-                auto usnap = snapshot_usage();
+                std::vector<float> usnap;
+                snapshot_usage(usnap);
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
@@ -19391,7 +19408,8 @@ int main(int argc, char** argv) {
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
                 if (pending.empty()) {
-                    const auto usnap = snapshot_usage();
+                    std::vector<float> usnap;
+                    snapshot_usage(usnap);
                     if (!adapt(usnap)) {
                         std::printf("ERR an adaptive refill failed\n");
                         return false;
@@ -23330,6 +23348,7 @@ int main(int argc, char** argv) {
                 // the adaptive tier beside the pipeline: the serial loop's rule and adapt() on a thread of its own (its
                 // copies wait for the windows in flight, which this loop keeps serving meanwhile).  --adapt-async: the
                 // asynchronous tier's steps instead, its copies queued here at each card's gaps (a_pl_idle, a_gap)
+                std::vector<float> pl_usage;   // the round's snapshot of the routing counts
                 std::thread pl_adapt_thr;
                 std::atomic<bool> pl_adapt_done{true};
                 bool pl_adapt_ok = true;
@@ -23476,9 +23495,9 @@ int main(int argc, char** argv) {
                     pl_apply();
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
                         !exch_wait) {
-                        auto usnap = snapshot_usage();
+                        snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
                         pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
+                        pl_adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(pl_usage); pl_adapt_done = true; });
                     }
                     return true;
                 };
@@ -23549,15 +23568,18 @@ int main(int argc, char** argv) {
                 }();
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
                 while (true) {
-                    g_pl_diag.iters.fetch_add(1, std::memory_order_relaxed);
-                    g_pl_diag.a_seq.store(A.seq, std::memory_order_relaxed);
-                    g_pl_diag.a_bits.store(pw_bits(A), std::memory_order_relaxed);
-                    g_pl_diag.b_bits.store(pw_bits(B), std::memory_order_relaxed);
-                    g_pl_diag.d_bits.store(pw_bits(D), std::memory_order_relaxed);
-                    g_pl_diag.chain_kind.store(chain_kind, std::memory_order_relaxed);
-                    g_pl_diag.chain_live.store(mtp.chain_live() ? 1 : 0, std::memory_order_relaxed);
-                    g_pl_diag.doomed.store(doomed ? 1 : 0, std::memory_order_relaxed);
-                    g_pl_diag.ending.store(ending ? 1 : 0, std::memory_order_relaxed);
+                    {   // this thread is the only writer
+                        PlDiag& pd = g_pl_diag;
+                        pd.iters.store(pd.iters.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                        PlDiag::put(pd.a_seq, A.seq);
+                        PlDiag::put(pd.a_bits, pw_bits(A));
+                        PlDiag::put(pd.b_bits, pw_bits(B));
+                        PlDiag::put(pd.d_bits, pw_bits(D));
+                        PlDiag::put(pd.chain_kind, chain_kind);
+                        PlDiag::put(pd.chain_live, mtp.chain_live() ? 1 : 0);
+                        PlDiag::put(pd.doomed, doomed ? 1 : 0);
+                        PlDiag::put(pd.ending, ending ? 1 : 0);
+                    }
                     // ---- --adapt-async: the round in flight moves on between verdicts too (at most every 0.5 ms)
                     if (ajob && astate != AState::Idle) {
                         const double t = ms_now();
@@ -24509,7 +24531,8 @@ int main(int argc, char** argv) {
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-                    auto usnap = snapshot_usage();
+                    std::vector<float> usnap;
+                    snapshot_usage(usnap);
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
                 if (!ver.commit(a + 1, err)) {

@@ -1,4 +1,5 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
+#include "strata/platform/tick.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -1858,7 +1859,6 @@ struct Prefill::NanoPf {
     uint16_t* inter = nullptr;           ///< device bf16 [ent_cap][4096]
     int32_t* ids_h = nullptr;            ///< pinned [ent_cap]
     uint16_t* lat_h = nullptr;           ///< pinned bf16 [chunk][768]
-    float* x_h = nullptr;                ///< pinned F32 [chunk][768]: the CPU share's activation (the latent widened)
     float* y_h = nullptr;                ///< pinned F32 [ent_cap][768]: the CPU share's rows (at their entry rows)
     unsigned long long *gptr_h = nullptr, *gptr_d = nullptr;   ///< [grp_cap]
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
@@ -11031,7 +11031,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     bool ok = dev_alloc(T * kHidden * 2, (void**) &p.emb_d) && (!carve_loan || (p.h_d = (decltype(p.h_d)) loan_take((size_t) rows_planned * kHidden * 2)) != nullptr) && host_alloc(T * kHidden * 2, (void**) &p.emb_h) &&
               dev_alloc(ent * kNIo * 4, (void**) &p.parts) && dev_alloc(ent * kExpertFF * 2, (void**) &p.inter) &&
               host_alloc(ent * 4, (void**) &p.ids_h) && host_alloc(T * kNIo * 2, (void**) &p.lat_h) &&
-              host_alloc(T * kNIo * 4, (void**) &p.x_h) && host_alloc(ent * kNIo * 4, (void**) &p.y_h) &&
+              host_alloc(ent * kNIo * 4, (void**) &p.y_h) &&
               host_alloc(grp * 8, (void**) &p.gptr_h) && dev_alloc(grp * 8, (void**) &p.gptr_d) &&
               host_alloc((grp + 1) * 4, (void**) &p.gstart_h) && dev_alloc((grp + 1) * 4, (void**) &p.gstart_d) &&
               host_alloc(ent * 4, (void**) &p.etok_h) && dev_alloc(ent * 4, (void**) &p.etok_d) &&
@@ -11208,21 +11208,21 @@ bool Prefill::NanoPf::issue(int64_t layer, const std::vector<int32_t>& es, const
         uint8_t* dst = dsts[i];
         if (job_of[i] < 0) {
             const uint8_t* b = src->blob(layer, es[i]);
-            const auto tc = NanoClock::now();
+            const int64_t tc = strata::platform::tick_ns();
             ok = b != nullptr && cudaMemcpyAsync(dst, b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
-            t_call += std::chrono::duration<double, std::milli>(NanoClock::now() - tc).count();
+            t_call += strata::platform::tick_ms(tc, strata::platform::tick_ns());
             b_dma += (double) kNBlob;
             ++dma;
             continue;
         }
         const int j = job_of[i];
-        const auto tw = NanoClock::now();
+        const int64_t tw = strata::platform::tick_ns();
         const uint8_t* b = stager->wait(j);
-        const auto tc = NanoClock::now();
+        const int64_t tc = strata::platform::tick_ns();
         ok = cudaMemcpyAsync(dst, b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
         stager->issued_one(j, copy);
-        t_wait += std::chrono::duration<double, std::milli>(tc - tw).count();
-        t_call += std::chrono::duration<double, std::milli>(NanoClock::now() - tc).count();
+        t_wait += strata::platform::tick_ms(tw, tc);
+        t_call += strata::platform::tick_ms(tc, strata::platform::tick_ns());
         b_ring += (double) kNBlob;
     }
     if (staged) stager->finish();
@@ -11537,13 +11537,12 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
                     for (int32_t q = n.off[(size_t) e]; q < n.off[(size_t) e + 1]; ++q) need[(size_t) (n.order[(size_t) q] / kNK)] = 1;
             for (int64_t t = 0; t < T; ++t) {
                 if (!need[(size_t) t]) continue;
-                float* x = n.x_h + (size_t) t * kNIo;
+                float* x = reinterpret_cast<float*>(n.nact.data() + (size_t) t * AB);   // MXFP4's activation is the F32 latent itself
                 if (strata::nano::g_act_f16) strata::nano::act16_widen(n.lat_h + (size_t) t * kNIo, (size_t) kNIo, x);
                 else for (int64_t i = 0; i < kNIo; ++i) {
                     const uint32_t b = (uint32_t) n.lat_h[(size_t) t * kNIo + (size_t) i] << 16;
                     std::memcpy(&x[i], &b, 4);
                 }
-                native_quant_act(n.fmt, x, n.nact.data() + (size_t) t * AB);
             }
             n.jobs.clear();
             n.zfmt.clear();

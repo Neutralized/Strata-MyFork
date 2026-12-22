@@ -1,4 +1,5 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
+#include "strata/platform/tick.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -774,10 +775,7 @@ std::atomic<const ExpertPool*> g_diag_pool{nullptr};
 void diag_active_pool(std::FILE* f) {
     if (const ExpertPool* p = g_diag_pool.load()) p->diag(f);
 }
-int64_t now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
+int64_t now_ms() { return strata::platform::tick_ns() / 1000000; }   // the host's state for `diag`: written per task
 int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
@@ -1130,6 +1128,7 @@ void ExpertPool::worker(int id) {
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
     // first call, which is the good case; a version that deadlocked on the second would be far worse.
     parked_of(id).fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t spin_ns = (uint64_t) std::chrono::nanoseconds(spin_before_sleep_).count();
     for (;;) {
         // Park: wait for work.  `_mm_pause` rather than a bare spin because it yields the pipeline to the
         // sibling hyperthread; `epoch_` is bumped once per LAYER, not once per expert, so most of these
@@ -1142,7 +1141,7 @@ void ExpertPool::worker(int id) {
         //
         // After `kSpinBeforeSleep` with no work the worker sleeps instead (issue #4).  The clock is read once
         // every 1024 pauses, so the spin itself is unchanged.
-        const auto parked_at = std::chrono::steady_clock::now();
+        const int64_t parked_at = strata::platform::tick_ns();
         uint32_t spins = 0;
         const uint64_t um = umwait_cycles();
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
@@ -1165,7 +1164,7 @@ void ExpertPool::worker(int id) {
                 strata_cpu_pause();
                 if ((++spins & 1023u) != 0) continue;
             }
-            if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+            if (strata::platform::elapsed_ns(parked_at) < spin_ns) continue;
             std::unique_lock<std::mutex> lk(sleep_mu_);
             wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
@@ -1637,7 +1636,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
-    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t t0 = strata::platform::tick_ns();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
@@ -1654,10 +1653,9 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
             }
-            const auto a = std::chrono::steady_clock::now();
+            const int64_t a = strata::platform::tick_ns();
             run_phase(7, nb * (dep_k_gu_ + dep_k_dn_));
-            const auto b = std::chrono::steady_clock::now();
-            ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
+            ms_multi_gu += strata::platform::tick_ms(a, strata::platform::tick_ns());
             if (diag_pool_on()) ++dg_batches_;
             continue;
         }
@@ -1685,13 +1683,13 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
-    const auto t_end = std::chrono::steady_clock::now();
-    ms_drain_ += std::chrono::duration<double, std::milli>(t_end - t0).count();
+    const int64_t t_end = strata::platform::tick_ns();
+    ms_drain_ += strata::platform::tick_ms(t0, t_end);
     if (diag_pool_on()) {
         ++dg_calls_;
         dg_experts_ += n;
         for (int e = 0; e < n; ++e) dg_entries_ += jobs[e].nt;
-        dg_run_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t0).count();
+        dg_run_ns_ += t_end - t0;
         if (dg_calls_ % 2000 == 0) diag_pool_print("running");
     }
 }
