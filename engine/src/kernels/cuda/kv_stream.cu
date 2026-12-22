@@ -122,7 +122,8 @@ __device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const in
     const int need = *s_nmiss, n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        int j = hand + (int) threadIdx.x;   // hand < n, and RT <= n (checked by the callers)
+        if (j >= n) j -= n;
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
@@ -139,7 +140,8 @@ __device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const in
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        hand += cut;
+        if (hand >= n) hand -= n;
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
@@ -269,7 +271,8 @@ __global__ void __launch_bounds__(RT) resolve_nano_kernel(KvStreamMap m, const i
 // launches so no cell's new entry is cleared by (1).  The control words stay (epoch, counters); the hand goes to slot w: the
 // free slots past the warmed ones are taken first, then (wrapping) slot 0, the oldest warmed cell.
 __global__ void warm_evict_kernel(KvStreamMap m) {
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < m.n_slots; i += (long long) gridDim.x * blockDim.x) {
+    const unsigned n = (unsigned) m.n_slots, st = gridDim.x * blockDim.x;   // (a slot is an int32)
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += st) {
         const int b = m.slot_block[i];
         if (b >= 0) m.page_table[b] = -1;
         m.slot_block[i] = -1;
@@ -278,7 +281,8 @@ __global__ void warm_evict_kernel(KvStreamMap m) {
     }
 }
 __global__ void warm_place_kernel(KvStreamMap m, long long c0, long long w) {
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < w; i += (long long) gridDim.x * blockDim.x) {
+    const unsigned n = (unsigned) w, st = gridDim.x * blockDim.x;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += st) {
         m.page_table[c0 + i] = (int32_t) i;
         m.slot_block[i] = (int32_t) (c0 + i);
     }

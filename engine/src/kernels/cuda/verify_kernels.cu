@@ -752,8 +752,10 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     }
 }
 
-__global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
-                                  const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
+// T: the unit of the copy (float4: `stride` of whole 16 bytes, both rows aligned)
+template <typename T>
+__global__ void mtp_select_kernel(const T* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
+                                  const int32_t* __restrict__ row_dev, T* __restrict__ R_dst,
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
     const int row = *row_dev;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
@@ -829,8 +831,9 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
 }
 
 namespace {
-__global__ void copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
-                                         int64_t b_n, float* c, int64_t c_n) {
+template <typename T>   // the unit of the copy (float4: rows of whole 16 bytes)
+__global__ void copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, T* a, int64_t a_n, T* b,
+                                         int64_t b_n, T* c, int64_t c_n) {
     const int64_t row = *row_dev;
     if (row == 0) return;
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
@@ -842,14 +845,24 @@ __global__ void copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, fl
 
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
                        void* stream) {
-    copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(row_dev, a, a_n, b, b_n, c, c_n);
+    const uintptr_t p = reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(c);
+    if (((a_n | b_n | c_n) & 3) == 0 && (p & 15u) == 0)
+        copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(row_dev, reinterpret_cast<float4*>(a), a_n / 4,
+                                                                        reinterpret_cast<float4*>(b), b_n / 4,
+                                                                        reinterpret_cast<float4*>(c), c_n / 4);
+    else
+        copy_row_to_first_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(row_dev, a, a_n, b, b_n, c, c_n);
     check("copy_row_to_first");
 }
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
-    mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
-                                                            probs, out_p);
+    if ((R_stride & 3) == 0 && ((reinterpret_cast<uintptr_t>(R_src) | reinterpret_cast<uintptr_t>(R_dst)) & 15u) == 0)
+        mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(R_src), R_stride / 4, ids, row_dev,
+                                                                reinterpret_cast<float4*>(R_dst), tok_dst, out, j, probs, out_p);
+    else
+        mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
+                                                                probs, out_p);
     check("mtp_select");
 }
 
@@ -926,7 +939,8 @@ struct ArgRow {
     int i[kArgMaxBlocks];
 };
 
-// grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
+// grid (blocks, rows): block b scans [b * per_block, +per_block) of its row.  V: values a load (4: rows and blocks of whole 16 bytes)
+template <int V>
 __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
                                    ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
@@ -937,9 +951,17 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     const int lo = b * per_block, hi = min(n, lo + per_block);
     float bv = __int_as_float(0xff800000);   // -inf
     int bi = n;
-    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
-        const float s = l[v];
-        if (s > bv) { bv = s; bi = v; }
+    for (int v = lo + V * (int) threadIdx.x; v < hi; v += V * (int) blockDim.x) {
+        if constexpr (V == 4) {
+            const float4 s = *reinterpret_cast<const float4*>(l + v);
+            if (s.x > bv) { bv = s.x; bi = v; }
+            if (s.y > bv) { bv = s.y; bi = v + 1; }
+            if (s.z > bv) { bv = s.z; bi = v + 2; }
+            if (s.w > bv) { bv = s.w; bi = v + 3; }
+        } else {
+            const float s = l[v];
+            if (s > bv) { bv = s; bi = v; }
+        }
     }
     arg_block(bv, bi, n);
     __shared__ bool last;
@@ -1019,11 +1041,17 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 
 uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
 
+static auto argmax_rows_kernel_for(const float* logits, int n, int per_block) {
+    const bool wide = ((n | per_block) & 3) == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0;
+    return wide ? argmax_rows_kernel<4> : argmax_rows_kernel<1>;
+}
+
 void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream) {
     if (n_rows <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
-    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+    const auto k = argmax_rows_kernel_for(logits, n, per_block);
+    k<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, 0, (ArgRow*) scratch, nullptr, out);
     check("argmax_rows");
 }
@@ -1033,7 +1061,8 @@ void argmax_rows_val_idx(const float* logits, int n_rows, int n, int idx_offset,
     if (n_rows <= 0 || n <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
-    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+    const auto k = argmax_rows_kernel_for(logits, n, per_block);
+    k<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, idx_offset, (ArgRow*) scratch, out_val, out_idx);
     check("argmax_rows_val_idx");
 }
@@ -1080,13 +1109,22 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
 // test is on the bits (exponent all ones), so --use_fast_math cannot fold it away.
+// V: values a load (4: rows and blocks of whole 16 bytes)
+template <int V>
 __global__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x;
     const float* l = logits + (size_t) row * n;
     const int lo = b * per_block, hi = min(n, lo + per_block);
     int bad = 0;
-    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x)
-        bad |= (__float_as_uint(l[v]) & 0x7f800000u) == 0x7f800000u;
+    constexpr uint32_t E = 0x7f800000u;
+    for (int v = lo + V * (int) threadIdx.x; v < hi; v += V * (int) blockDim.x) {
+        if constexpr (V == 4) {
+            const uint4 s = *reinterpret_cast<const uint4*>(l + v);
+            bad |= max(max(s.x & E, s.y & E), max(s.z & E, s.w & E)) == E;
+        } else {
+            bad |= (__float_as_uint(l[v]) & E) == E;
+        }
+    }
 #if STRATA_LANE_OPS_AMD
     __shared__ uint32_t s_bad[8];   // 256 threads
     const uint32_t any = __builtin_amdgcn_ballot_w32(bad != 0);
@@ -1105,7 +1143,9 @@ __global__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n,
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream) {
     if (n_rows <= 0 || n <= 0) return;
     const int per_block = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks;
-    logits_nonfinite_kernel<<<dim3((unsigned) kNonfiniteBlocks, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
+    const bool wide = ((n | per_block) & 3) == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0;
+    const auto k = wide ? logits_nonfinite_kernel<4> : logits_nonfinite_kernel<1>;
+    k<<<dim3((unsigned) kNonfiniteBlocks, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, flags);
     check("logits_nonfinite_rows");
 }

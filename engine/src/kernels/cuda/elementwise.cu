@@ -520,10 +520,19 @@ static int doorbell_fence_after() {
 #endif
 }
 
+// n values of a doorbell's x by the block's threads, four a load and store where both sides and n are whole 16 bytes
+__device__ __forceinline__ void publish_x(const float* __restrict__ x, float* __restrict__ x_out, int n) {
+    if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15) == 0) {
+        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((float4*) x_out)[i] = ((const float4*) x)[i];
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    }
+}
+
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq, int fence_after) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    publish_x(x, x_out, n);
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
@@ -546,7 +555,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        publish_x(x, x_out, n);
         __threadfence_system();
     } else if ((int) threadIdx.x < k) {
         __threadfence_system();
@@ -563,7 +572,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                               float* w_out, uint32_t* seq, uint32_t value) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    publish_x(x, x_out, n);
     if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
     __threadfence_system();
     __syncthreads();
@@ -598,6 +607,15 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     check_launch("doorbell_publish_res");
 }
 
+#if STRATA_LANE_OPS_AMD
+// the same copy, 16 bytes a (volatile) load: n of whole 16 bytes, both sides aligned
+typedef int32_t MappedI32x4 __attribute__((ext_vector_type(4)));
+__global__ void copy_i32x4_from_mapped_kernel(MappedI32x4* __restrict__ dst, const volatile MappedI32x4* src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = lanes::global_mem(src)[i];
+}
+#endif
+
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (int64_t) gridDim.x * blockDim.x)
@@ -622,6 +640,15 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
+#if STRATA_LANE_OPS_AMD
+    if ((n & 3) == 0 && (((uintptr_t) dst | (uintptr_t) src) & 15) == 0) {
+        const int64_t n4 = n / 4;
+        copy_i32x4_from_mapped_kernel<<<(unsigned) ((n4 + 127) / 128 < 64 ? (n4 + 127) / 128 : 64), 128, 0, (cudaStream_t) stream>>>(
+            (MappedI32x4*) dst, (const volatile MappedI32x4*) src, n4);
+        check_launch("copy_i32_from_mapped");
+        return;
+    }
+#endif
     const unsigned bx = (unsigned) ((n + 127) / 128 < 64 ? (n + 127) / 128 : 64);
     copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
         dst, (const volatile int32_t*) src, n);
