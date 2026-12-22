@@ -632,6 +632,14 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < c.words / 4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
+#if STRATA_LANE_OPS_AMD
+    } else if ((((uintptr_t) c.dst | (uintptr_t) c.src) & 15) == 0) {   // whole 16 bytes, then the last words
+        const int64_t w4 = c.words / 4, end = w4 * 4 + i0;
+        const auto d4 = lanes::global_mem((MappedI32x4*) c.dst);
+        const auto s4 = lanes::global_mem((const volatile MappedI32x4*) c.src);
+        for (int64_t i = i0; i < w4; i += st) d4[i] = s4[i];
+        if (end < c.words) lanes::global_mem((int32_t*) c.dst)[end] = lanes::global_mem((const volatile int32_t*) c.src)[end];
+#endif
     } else {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
         for (int64_t i = i0; i < c.words; i += st) lanes::global_mem((int32_t*) c.dst)[i] = lanes::global_mem(s)[i];

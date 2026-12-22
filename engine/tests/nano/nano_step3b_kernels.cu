@@ -138,6 +138,7 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out, int32_t* ids_out, float*
     weights_out, uint32_t* d_seq, uint32_t value, void* stream);
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
+void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
 }
 namespace deq {
 using namespace strata::kernels;
@@ -689,6 +690,10 @@ void shared() {
         }
         add("through host memory", wrong, (size_t) n * 160);
         if (tm) timed("through host memory", tm, [&] { before::el::copy_i32_from_mapped((int32_t*) dst, (const int32_t*) mx, n, st); }, [&] { sk::copy_i32_from_mapped((int32_t*) dst, (const int32_t*) mx, n, st); });
+        for (int i = 0; i <= n; ++i) ((uint32_t*) hx)[i] = rng();
+        int32_t* d2 = (int32_t*) alloc(64);
+        const sk::MappedCopy cp[3] = {{dst + off, (const float*) mx + off, n}, {d2, mx, std::min(n, 7)}, {d2 + 9, (const int32_t*) mx + (n > 4 ? 1 : 0), std::min(n, 3)}};
+        check("several mapped copies", {out(dst, (size_t) (n + 1) * 4), out(d2, 64)}, [&] { before::el::copy_from_mapped_multi(cp, 3, st); }, [&] { sk::copy_from_mapped_multi(cp, 3, st); }, tm);
         CK(cudaStreamSynchronize(st)); CK(cudaFreeHost(hx));
         release();
     }

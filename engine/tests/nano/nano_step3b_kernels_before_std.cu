@@ -1408,6 +1408,23 @@ bool check_launch(const char* what) {
     }
     return true;
 }
+__global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = const_cast<const float4*>(src)[i];
+        dst[i] = v;
+    }
+}
+void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    const int64_t n4 = n / 4;
+    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
+    check_launch("copy_from_mapped");
+}
 // The fence after the doorbell's ring: 0.2.x HIP only (#697: on RDNA4 the volatile store alone can sit in L2 until the stream syncs).
 // STRATA_PEER_AUTONOMOUS (the second card polls this word over PCIe) wants it on CUDA too; every other CUDA run keeps the kernel it had.
 static int doorbell_fence_after() {
@@ -1495,12 +1512,52 @@ __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const vol
          i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = lanes::global_mem(src)[i];
 }
+struct MappedCopies {
+    MappedCopy c[8];
+};
+__global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
+    const MappedCopy c = a.c[blockIdx.y];
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
+    if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
+        const volatile float4* s = (const volatile float4*) c.src;
+        for (int64_t i = i0; i < c.words / 4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
+    } else {
+        const volatile int32_t* s = (const volatile int32_t*) c.src;
+        for (int64_t i = i0; i < c.words; i += st) lanes::global_mem((int32_t*) c.dst)[i] = lanes::global_mem(s)[i];
+    }
+}
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
     const unsigned bx = (unsigned) ((n + 127) / 128 < 64 ? (n + 127) / 128 : 64);
     copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
         dst, (const volatile int32_t*) src, n);
     check_launch("copy_i32_from_mapped");
+}
+void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
+    if (n <= 0) return;
+    if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
+    const char* e = std::getenv("STRATA_MTP_MULTI_COPY");
+    const bool multi_on = e == nullptr || e[0] != '0';
+    if (!multi_on) {
+        for (int i = 0; i < n; ++i) {
+            const MappedCopy& c = copies[i];
+            if (c.words > 1024 && (c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0)
+                copy_from_mapped((float*) c.dst, (const float*) c.src, c.words, stream);
+            else
+                copy_i32_from_mapped((int32_t*) c.dst, (const int32_t*) c.src, c.words, stream);
+        }
+        return;
+    }
+    MappedCopies a{};
+    int64_t most = 0;
+    for (int i = 0; i < n; ++i) {
+        a.c[i] = copies[i];
+        most = copies[i].words > most ? copies[i].words : most;
+    }
+    const int64_t units = (most + 3) / 4;
+    const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
+    copy_from_mapped_multi_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(a);
+    check_launch("copy_from_mapped_multi");
 }
 }  // namespace el
 
