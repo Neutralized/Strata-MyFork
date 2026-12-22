@@ -23441,23 +23441,26 @@ int main(int argc, char** argv) {
                     pl_landed.clear();
                     exch_wait = false;
                 };
-                auto pl_apply = [&]() {
-                    if (exch_wait) {
-                        // The copies in RAM (~3 MB an exchange) run beside the windows: this thread serves the card's rings.  Until
-                        // they are done nothing else changes: the evicted experts are read from their exchange buffers, the places
-                        // written belong to experts that are resident, and exch_wait holds the next round (and its use of the
-                        // buffers) back.  The tables that say where an expert lies change here, on this thread, afterwards.
-                        if (pl_job == PlJob::Copy) {
-                            if (pl_worker.busy()) return;
-                            pl_job = PlJob::None;
-                            pl_release(true);
-                        } else if (stage_passed(exch_ev)) {
-                            if (!src.exchanges_staged()) { pl_release(false); return; }
-                            pl_job = PlJob::Copy;
-                            pl_worker.submit([&] { pl_worker_here(); src.commit_copies(); });
-                        }
-                        return;
+                // a round is due since a verdict that found the copies still running: it starts as soon as they are done
+                bool pl_round_due = false;
+                int64_t pl_exch_at = 0;   // when the loop last asked for exch_ev
+                auto pl_exchange = [&]() {   // exch_wait's next step: at a verdict, and between them (the loop's poll)
+                    // The copies in RAM (~3 MB an exchange) run beside the windows: this thread serves the card's rings.  Until
+                    // they are done nothing else changes: the evicted experts are read from their exchange buffers, the places
+                    // written belong to experts that are resident, and exch_wait holds the next round (and its use of the
+                    // buffers) back.  The tables that say where an expert lies change here, on this thread, afterwards.
+                    if (pl_job == PlJob::Copy) {
+                        if (pl_worker.busy()) return;
+                        pl_job = PlJob::None;
+                        pl_release(true);
+                    } else if (stage_passed(exch_ev)) {
+                        if (!src.exchanges_staged()) { pl_release(false); return; }
+                        pl_job = PlJob::Copy;
+                        pl_worker.submit([&] { pl_worker_here(); src.commit_copies(); });
                     }
+                };
+                auto pl_apply = [&]() {
+                    if (exch_wait) { pl_exchange(); return; }
                     if (pending.empty() || cudaEventQuery(adapt_ev) != cudaSuccess) return;
                     for (auto& st : stages)
                         if (st->adapt_live && cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
@@ -23471,11 +23474,18 @@ int main(int argc, char** argv) {
                     res_upload();
                     stage_record(exch_ev);
                     exch_wait = true;
+                    pl_exch_at = strata::platform::tick_ns();
                 };
                 // --adapt-async: the asynchronous tier beside the windows (see adapt_tick).  A stage is idle when neither
                 // of its verifiers has a window in flight (a commit or a snapshot copy waits on nothing of the host's)
                 if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); };
                 double a_poll_ms = 0.0;
+                auto pl_round = [&]() {
+                    pl_round_due = false;
+                    snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
+                    pl_job = PlJob::Adapt;
+                    pl_worker.submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
+                };
                 auto pl_adapt = [&]() -> bool {   // the blocking tier (--adapt-async 0)
                     if (pl_job == PlJob::Adapt) {
                         if (pl_worker.busy()) return true;   // still adapting
@@ -23483,12 +23493,9 @@ int main(int argc, char** argv) {
                         if (!pl_adapt_ok) return false;
                     }
                     pl_apply();
-                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
-                        !exch_wait) {
-                        snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
-                        pl_job = PlJob::Adapt;
-                        pl_worker.submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
-                    }
+                    const bool due = !drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0;
+                    if (exch_wait) pl_round_due = pl_round_due || (due && pl_job == PlJob::Copy);
+                    else if ((due || pl_round_due) && pending.empty()) pl_round();
                     return true;
                 };
                 // the serial loop's prompt lookup for a fresh window: where the text repeats an earlier stretch and the
@@ -23578,6 +23585,13 @@ int main(int argc, char** argv) {
                             a_poll_ms = t;
                             if (!adapt_tick(false, false)) return die("an adaptive refill failed");
                         }
+                    }
+                    // ---- the exchange in flight moves on between verdicts too (its events asked for at most every 0.5 ms), so that
+                    // the next verdict, or this one's round that waited for the copies, finds the tables changed
+                    if (exch_wait && (pl_job == PlJob::Copy || strata::platform::elapsed_ns(pl_exch_at) >= 500'000)) {
+                        if (pl_job != PlJob::Copy) pl_exch_at = strata::platform::tick_ns();
+                        pl_exchange();
+                        if (!exch_wait && pl_round_due && !ending) pl_round();
                     }
                     // ---- every window in flight served
                     if ((doomed && !pump0(D)) || !pump0(A) || !pump0(B)) return die(err);
