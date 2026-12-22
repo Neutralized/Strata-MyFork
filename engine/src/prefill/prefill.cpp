@@ -94,6 +94,7 @@
 #include "strata/nano/act16.hpp"
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/layer_api.hpp"
+#include "strata/nano/place_rows.hpp"
 #include "strata/nano/program_hooks.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/state.hpp"
@@ -1861,7 +1862,7 @@ struct Prefill::NanoPf {
     uint16_t* inter = nullptr;           ///< device bf16 [ent_cap][4096]
     int32_t* ids_h = nullptr;            ///< pinned [ent_cap]
     uint16_t* lat_h = nullptr;           ///< pinned bf16 [chunk][768]
-    float* y_h = nullptr;                ///< pinned F32 [ent_cap][768]: the CPU share's rows (at their entry rows)
+    float* y_h = nullptr;                ///< pinned F32 [ent_cap][768]: the CPU share's rows, packed (their places: edst_h behind the groups' entries)
     unsigned long long *gptr_h = nullptr, *gptr_d = nullptr;   ///< [grp_cap]
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
     int32_t *etok_h = nullptr, *etok_d = nullptr, *edst_h = nullptr, *edst_d = nullptr;   ///< [ent_cap]
@@ -1893,6 +1894,7 @@ struct Prefill::NanoPf {
     std::vector<int32_t> round_g0;          ///< per round: its first group (round_g0[n_rounds] = the groups)
     int n_rounds = 0;
     int64_t n_cpu_e = 0, n_cpu_ent = 0;
+    int64_t cpu_at = 0;                     ///< the CPU share's first entry in edst (the groups' entries come before it)
     bool pool_taken = false;
     std::future<bool> issue_fut;
     std::string issue_err;
@@ -1904,6 +1906,7 @@ struct Prefill::NanoPf {
     std::vector<strata::kernels::cpu::NativeFmt> zfmt;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
     std::vector<uint8_t> nact;
+    std::vector<char> need;                 ///< per token: an expert of the CPU share reads its activation
     // the measured CPU share (STRATA_PREFILL_CPU_SHARE=auto, or the armed default): ms per expert, CPU and stream
     double cpu_ms_e = 0, dma_ms_e = 0, share = 0.5;
     std::vector<void*> dev_allocs, host_allocs;
@@ -11524,16 +11527,26 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     }
     n.round_g0[(size_t) n.n_rounds] = (int32_t) g;
     n.gstart_h[g] = (int32_t) ei;
-    if (g > n.grp_cap || ei > n.ent_cap) { err = "prefill (nano): group tables overflow"; return false; }
+    if (g > n.grp_cap || ei + n.n_cpu_ent > n.ent_cap) { err = "prefill (nano): group tables overflow"; return false; }
+    // the CPU share's entries behind them, in the order of its packed rows (the job list below)
+    n.cpu_at = ei;
+    int64_t ec = ei;
+    if (n.n_cpu_e > 0)
+        for (const int32_t e : n.used)
+            if (n.kind[(size_t) e] == 4)
+                for (int32_t q = n.off[(size_t) e]; q < n.off[(size_t) e + 1]; ++q) n.edst_h[ec++] = n.order[(size_t) q];
     if (NanoWaitClock::of(n.device).on) NanoWaitClock::of(n.device).gap_close(0, st);
     NanoStamp::of(n.device).stamp(NanoStamp::kBRouted, st);
     if (g > 0 &&
         (cudaMemcpyAsync(n.gptr_d, n.gptr_h, (size_t) g * 8, cudaMemcpyHostToDevice, st) != cudaSuccess ||
          cudaMemcpyAsync(n.gstart_d, n.gstart_h, (size_t) (g + 1) * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
          cudaMemcpyAsync(n.etok_d, n.etok_h, (size_t) ei * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-         cudaMemcpyAsync(n.edst_d, n.edst_h, (size_t) ei * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
          cudaMemcpyAsync(n.gcount_d, n.gcount_h, (size_t) n.n_rounds * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)) {
         err = std::string("prefill (nano): group tables: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (ec > 0 && cudaMemcpyAsync(n.edst_d, n.edst_h, (size_t) ec * 4, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        err = std::string("prefill (nano): entry places: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     // the CPU's experts on the pool, on a thread, while this one stages and the GPU runs the mixer
@@ -11544,7 +11557,8 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
             using namespace strata::kernels::cpu;
             constexpr size_t AB = kNativeActBytes;
             if (n.nact.size() < (size_t) T * AB) n.nact.resize((size_t) T * AB);
-            std::vector<char> need((size_t) T, 0);
+            std::vector<char>& need = n.need;
+            need.assign((size_t) T, 0);
             for (const int32_t e : n.used)
                 if (n.kind[(size_t) e] == 4)
                     for (int32_t q = n.off[(size_t) e]; q < n.off[(size_t) e + 1]; ++q) need[(size_t) (n.order[(size_t) q] / kNK)] = 1;
@@ -11560,6 +11574,7 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
             n.jobs.clear();
             n.zfmt.clear();
             n.zfmt.reserve((size_t) n.n_cpu_e + 8);   // (the jobs keep pointers into it: no reallocation)
+            float* row = n.y_h;   // the next packed row (the order of edst_h from cpu_at on)
             for (const int32_t e : n.used) {
                 if (n.kind[(size_t) e] != 4) continue;
                 const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
@@ -11581,7 +11596,8 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
                     for (int r = 0; r < j.nt; ++r) {
                         const int32_t ent = n.order[(size_t) (a + r)];
                         j.nact[r] = n.nact.data() + (size_t) (ent / kNK) * AB;
-                        j.out[r] = n.y_h + (size_t) ent * kNIo;
+                        j.out[r] = row;
+                        row += kNIo;
                     }
                     n.jobs.push_back(j);
                 }
@@ -11625,8 +11641,10 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
         cpu_ms = n.cpu_fut.get();
         if (n.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); n.pool_taken = false; }
         if (cpu_ms < 0) { err = "prefill (nano): the expert source could not produce a blob for the CPU"; ok = false; }
-        // the CPU rows first (the GPU rounds write their own rows after them)
-        if (ok && cudaMemcpyAsync(n.parts, n.y_h, (size_t) T * kNK * kNIo * 4, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        // the CPU rows: only the computed ones cross the link, packed, by way of `inter` (scratch that the GPU rounds write later on
+        // this stream).  The GPU rounds write every other row of parts
+        if (ok && (cudaMemcpyAsync(n.inter, n.y_h, (size_t) n.n_cpu_ent * kNIo * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                   !strata::nano::place_rows(n.inter, n.edst_d + n.cpu_at, n.parts, n.n_cpu_ent, (int) kNIo, st))) {
             err = std::string("prefill (nano): CPU expert rows: ") + cudaGetErrorString(cudaGetLastError());
             ok = false;
         }
@@ -11823,22 +11841,29 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
         if (core::scan::first_outside(tokens, (size_t) n, kVocab) != (size_t) n) { err = "prefill (nano): token id out of range"; return false; }
         for (int64_t a = 0; a < n; a += sub) {
             const int64_t T = std::min(sub, n - a);
-            for (int64_t t = 0; t < T; ++t) {
-                const int64_t id = tokens[a + t];
-                if (const float* pic = embd_rows != nullptr ? embd_rows[pos0 + a + t] : nullptr; pic != nullptr) {
-                    // a picture's row (the picture reader's output, bf16 values held as float32) in place of the token's own
-                    uint16_t* e = p.emb_h + (size_t) t * kHidden;
-                    if (strata::nano::g_act_f16) strata::nano::act16_narrow(pic, (size_t) kHidden, e);
-                    else for (int64_t j = 0; j < kHidden; ++j) e[j] = nano_float_to_bf16(pic[j]);
-                    continue;
+            constexpr int64_t kPiece = 512;   // the card takes a piece while the host converts the next one
+            for (int64_t t0p = 0; t0p < T; t0p += kPiece) {
+                const int64_t m = std::min(kPiece, T - t0p);
+                uint16_t* const rows_h = p.emb_h + (size_t) t0p * kHidden;
+                uint16_t* const rows_d = p.emb_d + (size_t) t0p * kHidden;
+                for (int64_t t = 0; t < m; ++t) {
+                    const int64_t at = a + t0p + t, id = tokens[at];
+                    uint16_t* e = rows_h + (size_t) t * kHidden;
+                    if (const float* pic = embd_rows != nullptr ? embd_rows[pos0 + at] : nullptr; pic != nullptr) {
+                        // a picture's row (the picture reader's output, bf16 values held as float32) in place of the token's own
+                        if (strata::nano::g_act_f16) strata::nano::act16_narrow(pic, (size_t) kHidden, e);
+                        else for (int64_t j = 0; j < kHidden; ++j) e[j] = nano_float_to_bf16(pic[j]);
+                        continue;
+                    }
+                    nano_q8_0_row_to_bf16(p.w->embd.host + (size_t) id * p.w->embd.row_bytes, kHidden, e);
                 }
-                nano_q8_0_row_to_bf16(p.w->embd.host + (size_t) id * p.w->embd.row_bytes, kHidden, p.emb_h + (size_t) t * kHidden);
+                if (cudaMemcpyAsync(rows_d, rows_h, (size_t) m * kHidden * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    err = "prefill (nano): embedding upload failed";
+                    return false;
+                }
+                embed_to_streams(st, rows_d, p.streams + (size_t) (a + t0p) * kNRow, (int) m);
+                if (t0p + m < T && cudaStreamQuery(st) == cudaErrorNotReady) (void) cudaGetLastError();   // WDDM: submit now
             }
-            if (cudaMemcpyAsync(p.emb_d, p.emb_h, (size_t) T * kHidden * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                err = "prefill (nano): embedding upload failed";
-                return false;
-            }
-            embed_to_streams(st, p.emb_d, p.streams + (size_t) a * kNRow, (int) T);
             nst.stamp(NanoStamp::kEmb0, st);
             if (cudaStreamSynchronize(st) != cudaSuccess) { err = std::string("prefill (nano): ") + cudaGetErrorString(cudaGetLastError()); return false; }
         }
