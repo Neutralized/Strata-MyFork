@@ -6,6 +6,7 @@
 #include "strata/nano/weights.hpp"
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/act16.hpp"
+#include "strata/nano/load_convert.hpp"
 #include "strata/nano/retention.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -27,39 +28,6 @@
 
 namespace strata::nano {
 namespace {
-
-/// UP nc_dq::f32_to_bf16_rn, bit for bit.
-uint16_t f32_to_bf16_rn(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return (uint16_t) (u >> 16);
-}
-
-/// UP nc_dq::fp16_to_f32.
-float fp16_to_f32(uint16_t h) {
-    const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu;
-    uint32_t u = 0;
-    if (e == 0) {
-        if (m != 0) {
-            uint32_t mm = m;
-            int shift = -14;
-            while ((mm & 0x0400u) == 0) { mm <<= 1; --shift; }
-            u = s | ((uint32_t) (shift + 127) << 23) | ((mm & 0x03FFu) << 13);
-        } else {
-            u = s;
-        }
-    } else if (e == 31) {
-        u = s | 0x7F800000u | (m << 13);
-    } else {
-        u = s | ((e + 112u) << 23) | (m << 13);
-    }
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 size_t row_bytes_of(uint32_t type, int cols) {
     int be = 0, bb = 0;
@@ -113,12 +81,7 @@ struct Up {
         }
         out.resize(n);
         if (t->type == kGgufF32) std::memcpy(out.data(), p, n * 4);
-        else
-            for (size_t i = 0; i < n; ++i) {
-                uint16_t h;
-                std::memcpy(&h, p + 2 * i, 2);
-                out[i] = fp16_to_f32(h);
-            }
+        else load::fp16_rows(p, n, out.data());
         return true;
     }
 
@@ -152,12 +115,7 @@ struct Up {
         const size_t n = (size_t) rows * (size_t) cols;
         if (!on || t->type != kGgufF32 || strata::tensor_payload_bytes(*t) != n * 4) return raw(name, rows, cols, q);
         std::vector<uint16_t> b(n);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t u;
-            std::memcpy(&u, p + 4 * i, 4);
-            if (u & 0xFFFFu) return raw(name, rows, cols, q);
-            b[i] = (uint16_t) (u >> 16);
-        }
+        if (!load::bf16_exact_rows(p, n, b.data())) return raw(name, rows, cols, q);
         q = QMat{};
         q.type = kGgufBF16;
         q.rows = rows;
@@ -209,7 +167,7 @@ struct Up {
         std::vector<float> v;
         if (!f32_values(name, n, v)) return false;
         std::vector<uint16_t> b(n);
-        for (size_t i = 0; i < n; ++i) b[i] = f32_to_bf16_rn(v[i]);
+        load::bf16_rows(v.data(), n, b.data());
         void* d = alloc(n * 2);
         if (d == nullptr || !h2d(d, b.data(), n * 2)) return false;
         out = (const uint16_t*) d;
@@ -232,7 +190,7 @@ struct Up {
         float diag[kStreams];
         for (int r = 0; r < kStreams; ++r) {
             diag[r] = v[(size_t) (r * kStreams + r)];
-            const bool same = fp16_to_f32(float_to_half(exact[r])) == diag[r];
+            const bool same = load::fp16_to_f32(float_to_half(exact[r])) == diag[r];
             if (same) diag[r] = exact[r];
             ++(same ? w.ret_exact : w.ret_file);
         }
@@ -260,7 +218,7 @@ struct Up {
         std::vector<float> conv;
         if (!f32_values(bp + ".ssm_conv1d.weight", (size_t) kGdpConvCh * kGdpConvK, conv)) return false;
         std::vector<uint16_t> cb(conv.size());
-        for (size_t i = 0; i < conv.size(); ++i) cb[i] = f32_to_bf16_rn(conv[i]);
+        load::bf16_rows(conv.data(), conv.size(), cb.data());
         const size_t nq = (size_t) kGdpQ * kGdpConvK, nk = (size_t) kGdpK * kGdpConvK, nv = (size_t) kGdpV * kGdpConvK;
         uint16_t* d = (uint16_t*) alloc(cb.size() * 2);
         if (d == nullptr || !h2d(d, cb.data(), cb.size() * 2)) return false;
