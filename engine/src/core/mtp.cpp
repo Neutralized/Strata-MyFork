@@ -615,6 +615,25 @@ bool MtpDrafter::nano_stage_rows(const float* src, int T, std::string& err) {
     return true;
 }
 
+uint64_t MtpDrafter::nano_kv_hash(int64_t cells) {
+    NanoMtp* n = nano_;
+    if (n == nullptr || cells <= 0 || cells > n->dsa.capacity) return 0;
+    const OnDevice on_device(device_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) return 0;
+    uint64_t h = 1469598103934665603ull;
+    std::vector<uint8_t> b;
+    const struct { const uint16_t* p; int64_t w; } parts[3] = {{n->dsa.k, strata::nano::kDsaState.k_bf16_per_token},
+                                                                {n->dsa.v, strata::nano::kDsaState.v_bf16_per_token},
+                                                                {n->dsa.idx_k, strata::nano::kDsaState.idx_bf16_per_token}};
+    for (const auto& q : parts) {
+        if (q.p == nullptr) return 0;
+        b.resize((size_t) (cells * q.w * 2));
+        if (cudaMemcpy(b.data(), q.p, b.size(), cudaMemcpyDeviceToHost) != cudaSuccess) return 0;
+        for (uint8_t c : b) { h ^= c; h *= 1099511628211ull; }
+    }
+    return h;
+}
+
 bool MtpDrafter::prepare_prefill(std::string& err) {
     // the drafter's prompt pass runs eagerly with host positions: nothing to capture; the token records' buffer is sized
     return reserve_prefill(nano_pf_t(), err);
@@ -655,7 +674,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     }
     const uint16_t* h = reinterpret_cast<const uint16_t*>(R_rows);
     const int pf_t = nano_pf_t();
-    static const bool tm = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); return e != nullptr && e[0] != '0'; }();
+    static const bool tm_env = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); return e != nullptr && e[0] != '0'; }();
+    const bool tm = tm_env && sync;   // FIX D2: the timing syncs would wait for a pass left running (sync false)
     double ms_emb = 0, ms_blk = 0;
     for (int64_t c = 0; c < n_rows; c += pf_t) {
         const int T = (int) std::min<int64_t>(pf_t, n_rows - c);

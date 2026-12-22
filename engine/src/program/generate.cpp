@@ -15722,7 +15722,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            // FIX D2 (Nano, STRATA_NANO_DRAFT_ASYNC): the reporting stage lets the pass run on the drafter's stream (it orders on it)
+            const bool draft_sync = !(multi_gpu ? stages.back()->sp : sp).on_chunk_async();
+            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e, draft_sync))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
@@ -15786,6 +15788,10 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+#if defined(STRATA_NANO)
+        // FIX D2: on a layer split the drafter's prompt pass may run on its own stream (the last stage shares its card)
+        if (multi_gpu) stages.back()->sp.nano_draft_stream = use_mtp && mtp.device() == stages.back()->dev ? (void*) mtp.stream() : nullptr;
+#endif
         if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
             stages.back()->sp.on_chunk = std::move(sp.on_chunk);
             sp.on_chunk = nullptr;
@@ -21682,6 +21688,59 @@ int main(int argc, char** argv) {
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+#if defined(STRATA_NANO)
+                strata::prefill::Prefill::set_nano_request_rows(0);   // (FIX A: the next lend says its own)
+                // FIX A (b) (STRATA_NANO_REFILL_FAST=0: the queued copies below): every stage at once, each through its prompt
+                // path's own copy machinery (Stager threads + pinned ring, pinned blobs by DMA) instead of one thread's
+                // pageable copies stage after stage
+                static const bool refill_fast = [] { const char* v = std::getenv("STRATA_NANO_REFILL_FAST"); return v == nullptr || v[0] != '0'; }();
+                // (the fast path ignores STRATA_REFILL_PARTS and STRATA_REFILL_BLOCKING; a sealed cache takes the queued copies)
+                bool any_sealed = false;
+                for (PfPart& p : pf_parts) any_sealed = any_sealed || (p.cache != nullptr && p.cache->sealed());
+                if (refill_fast && n_parts > 0 && !refill_serial && !any_sealed) {
+                    std::vector<std::future<bool>> fs;
+                    std::vector<std::string> errs(pf_parts.size());
+                    for (size_t k = 0; k < pf_parts.size(); ++k) {
+                        PfPart& p = pf_parts[k];
+                        if (p.lent.empty()) {   // as refill_one: a loan that lent no expert still had its boundary slot written
+                            if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
+                                const strata::core::OnDevice on(p.dev);
+                                if (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
+                                p.lent_chunk = 0;
+                            }
+                            continue;
+                        }
+                        {
+                            const strata::core::OnDevice on(p.dev);
+                            if (p.cache != nullptr && p.first_now >= 0 &&
+                                (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e))) return false;
+                        }
+                        fs.push_back(std::async(std::launch::async, [&p, &errs, k, ne = (int64_t) g.n_expert]() -> bool {
+                            return p.sp->nano_refill(*p.cache, p.lent, ne, errs[k]);
+                        }));
+                    }
+                    bool ok = true;
+                    for (auto& f : fs) ok = f.get() && ok;
+                    if (!ok) {
+                        for (const std::string& x : errs) if (!x.empty()) { e = x; break; }
+                        return false;
+                    }
+                    for (PfPart& p : pf_parts) {
+                        if (p.lent.empty()) continue;
+                        for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
+#if defined(_WIN32)
+                        for (const auto& [i, slot] : p.lent) srcp->release(i / g.n_expert, i % g.n_expert);
+#endif
+                        p.lent.clear();
+                        p.lent_chunk = 0;
+                    }
+                    res_upload();
+                    if (trace)
+                        std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms (at once, the prompt paths' copies)\n",
+                                     (long long) n_lent, (long long) n_parts, std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
+                    return true;
+                }
+#endif
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -21706,6 +21765,9 @@ int main(int argc, char** argv) {
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+#if defined(STRATA_NANO)
+                strata::prefill::Prefill::set_nano_request_rows(tokens);   // FIX A (a): the loan prices this read's own rows
+#endif
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -22805,6 +22867,14 @@ int main(int argc, char** argv) {
             }
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
+#if defined(STRATA_NANO)
+            {   // test only (FIX D2): the draft layer's prompt cells, hashed once the prompt is read
+                static const bool kv_hash = std::getenv("STRATA_NANO_MTP_KV_HASH") != nullptr;
+                if (kv_hash && use_mtp && cur.size() > 1)
+                    std::fprintf(stderr, "strata serve: MTP KV HASH cells %lld: %016llx\n", (long long) cur.size() - 1,
+                                 (unsigned long long) mtp.nano_kv_hash((int64_t) cur.size() - 1));
+            }
+#endif
             tr("prompt done (slots refilled)");
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "

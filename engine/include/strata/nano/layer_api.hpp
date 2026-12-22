@@ -151,7 +151,14 @@ struct BlockCtx {
     ExpertRunner experts;                   ///< used when row.ffn == MoE
     const int32_t* pos_d = nullptr;         ///< optional device [T] positions (a captured graph reads them); else pos0 + t
     int keep = 0;                           ///< commit_replay: rows to make permanent (1..T)
+    /// Measurement only (the prompt path's STRATA_NANO_PF_KINDS=1; nullptr everywhere else, and never set while a graph is
+    /// captured): called with a BlockKind before each part of the block is enqueued, on the block's stream.
+    void (*mark)(void* user, int kind, void* stream) = nullptr;
+    void* mark_user = nullptr;
 };
+/// The parts a BlockCtx::mark names (a part lasts until the next mark)
+enum BlockKind : int { kKindHc = 0, kKindRouter, kKindGdp, kKindDsa, kKindDense, kKindShared, kKindExpBegin, kKindExpFinish,
+                       kKindRoutedUp, kKindOut, kKindCount };
 
 /// Runs one trunk block for T tokens at positions pos0 .. pos0+T-1 (T >= 1; window modes T <= kWindowMaxT).
 /// Enqueue-only (no host sync inside, except what the ExpertRunner does), so it can be captured into a graph.

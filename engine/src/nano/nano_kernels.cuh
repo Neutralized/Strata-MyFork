@@ -71,6 +71,26 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param, const
 void nc_wide_write(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
                    const float* d_ret_param, float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
+// FIX D1 (STRATA_NANO_HC_FUSE): the same bits as two nc_wide_read_rmsnorm calls on the same streams (read2), or as
+// nc_wide_write followed by nc_wide_read_rmsnorm of the streams it wrote (write_read), with one pass over the streams.
+// Only where nc_wide_fuse_ok(H, R) (the v4 kernels' shape) and without the q8_1 image.
+bool nc_wide_fuse_ok(int H, int R);
+void nc_wide_read2_rmsnorm(const float* streams, const float* read_a, const __nv_bfloat16* norm_a, __nv_bfloat16* out_a,
+                           const float* read_b, const __nv_bfloat16* norm_b, __nv_bfloat16* out_b,
+                           int T, int H, float eps, cudaStream_t stream, bool prebaked);
+void nc_wide_write_read(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
+                        const float* d_ret_param, float max_forget, const float* d_read_param, const __nv_bfloat16* norm_w,
+                        __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked);
+
+// Measurement only (STRATA_NANO_PF_STAMPS / STRATA_NANO_WIN_STAMPS): a hook that stamps the GPU clock on `st` before a step
+// (tags 60.. GDP mixer, 70.. its WY steps); null: nothing happens.
+using NcStampFn = void (*)(int tag, cudaStream_t st);
+extern NcStampFn g_nc_stamp;                 ///< the prompt path's (checks its own per-card switch)
+extern thread_local NcStampFn g_nc_stamp_tl;  ///< a decode window's recording on this thread (set around nano_record)
+inline void nc_stamp(int tag, cudaStream_t st) {
+    if (g_nc_stamp_tl != nullptr) g_nc_stamp_tl(tag, st);
+    else if (g_nc_stamp != nullptr) g_nc_stamp(tag, st);
+}
 
 // ---- Norms, activations, elementwise, splitters
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
@@ -142,12 +162,17 @@ struct NanoLinBufs {
 };
 /// `C` (bf16 [T][N]) or, when `Cf` is given, FP32 [T][N] straight from the kernels.  `xq_ready`: b.xq already holds A's
 /// q8_1 blocks (T <= 8, the same input as the previous call).
+/// FIX E1 (STRATA_NANO_SPLIT_EPI): the bf16 output's columns scattered into up to 6 row-major buffers (column ranges of
+/// widths d[i] in order, sum = N), the bits nc_split_6_bf16 would copy out of C.
+struct NanoSplit6 { __nv_bfloat16* o[6]; int d[6]; };
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
-                    cudaStream_t stream, bool xq_ready = false);
+                    cudaStream_t stream, bool xq_ready = false, const NanoSplit6* split = nullptr);
 void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream);
 /// -1 (default): T <= 8 native_mmvq, larger T the WMMA GEMM when STRATA_WMMA_GEMM is on; 0: UP's path everywhere (tests);
 /// 1: the Qwen4 kernels everywhere (tests).
 void nano_linear_set_mode(int mode);
+/// FIX E1: -1 (default) STRATA_NANO_WY_RT decides, 0 / 1 the WY steps' products on the 16x16 / the register-tiled kernel (tests)
+void nano_wy_rt_set(int mode);
 int nano_linear_mode();
 
 // ---- GDP.  NANO: `ro` (StateMode::window_ro_save) reads the conv / ssm state and never writes it.

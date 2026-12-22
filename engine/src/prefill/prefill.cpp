@@ -95,7 +95,8 @@
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/state.hpp"
 #include "strata/nano/weights.hpp"
-namespace strata::nano::nk { bool nano_dsa_wmma_on(); }   // nano_dsa.cu (nano_kernels.cuh is a device header)
+namespace strata::nano::nk { bool nano_dsa_wmma_on(); }
+namespace strata::nano::nk { using NcStampFn = void (*)(int, cudaStream_t); extern NcStampFn g_nc_stamp; }   // nano_kernels.cu (measurement only)   // nano_dsa.cu (nano_kernels.cuh is a device header)
 #endif
 
 namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
@@ -1849,6 +1850,7 @@ struct Prefill::NanoPf {
     float* hand[2] = {};                 ///< pinned F32 [hand_cap][9216]: the hand-off to the next stage, used in turn
     int64_t hand_cap = 0;
     int hand_next = 0;
+    std::future<void> hand_free;         ///< FIX C: the single hand-off buffer is free again (the next stage copied it to its card)
     // ---- experts (one MoE block call of up to `chunk` tokens)
     int64_t ent_cap = 0, grp_cap = 0;
     float* parts = nullptr;              ///< device F32 [ent_cap][768]: one unweighted row per routed entry
@@ -1872,6 +1874,8 @@ struct Prefill::NanoPf {
     std::vector<uint64_t> slot_tick;
     std::vector<int32_t> e_slot;         ///< expert -> slot (-1)
     int64_t map_layer = -1;
+    int64_t t_max = 0;                   ///< the chunk the host buffers were allocated for (nano_recarve keeps them up to it)
+    bool carved = false;                 ///< every device buffer is carved from the loan (nano_recarve can re-carve them)
     uint64_t tick = 0;
     std::unique_ptr<Stager> stager;
     cudaEvent_t ev_staged = nullptr, ev_round = nullptr;
@@ -1933,8 +1937,27 @@ struct Prefill::NanoPf {
 
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
+    (void) draft_fence(nullptr, true);
+    if (draft_ev_ != nullptr) (void) cudaEventDestroy((cudaEvent_t) draft_ev_);
     clear_taps();
     release();
+}
+
+// FIX D2 (STRATA_NANO_DRAFT_ASYNC): the drafter's prompt pass may still read this stage's final rows (NanoPf::h_d).  `host` false: the
+// stage's stream `st` waits for the pass on the card (the stage is about to write the rows); true: the host waits (the end of a prompt,
+// a relayout, the destructor).
+bool Prefill::draft_fence(void* st, bool host) {
+    if (!draft_pending_) return true;
+    draft_pending_ = false;
+    cudaStream_t ds = (cudaStream_t) nano_draft_stream;
+    if (ds == nullptr) return true;
+    if (host || st == nullptr) return cudaStreamSynchronize(ds) == cudaSuccess;
+    if (draft_ev_ == nullptr) {
+        cudaEvent_t e = nullptr;
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) return cudaStreamSynchronize(ds) == cudaSuccess;
+        draft_ev_ = e;
+    }
+    return cudaEventRecord((cudaEvent_t) draft_ev_, ds) == cudaSuccess && cudaStreamWaitEvent((cudaStream_t) st, (cudaEvent_t) draft_ev_, 0) == cudaSuccess;
 }
 
 bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
@@ -3121,6 +3144,12 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         const core::ExpertCache* cache = p.cache;
         const int32_t* hr = p.host_res;
         void* st = p.own_cs ? nullptr : (void*) p.cs;
+        // FIX B (STRATA_NANO_RECARVE=0 turns it off): as the Qwen path's relayout below, the device buffers are carved again from
+        // the new loan; the pinned host buffers, the Stager's ring and threads, the streams and the BLAS handle stay.  Only for a
+        // layout that was carved whole from a loan and a chunk its host buffers hold; anything else is set up anew.
+        static const bool recarve_on = [] { const char* e = std::getenv("STRATA_NANO_RECARVE"); return e == nullptr || e[0] != '0'; }();
+        if (recarve_on && p.carved && chunk > 0 && chunk <= p.t_max && borrow != nullptr && borrow_bytes >= nano_bytes(*ss, chunk, false))
+            return nano_recarve(chunk, borrow, borrow_bytes, err);
         return nano_init(*ss, src, cache, hr, chunk, st, err, borrow, borrow_bytes);
     }
 #endif
@@ -10344,6 +10373,11 @@ bool Prefill::drain_pipeline(std::string& err) {
             ok = false;
         }
     }
+    // FIX D2: the prompt ends with the drafter's last pass done (the rows it reads go back to the cache's loan next)
+    if (!draft_fence(nullptr, true) && ok) {
+        err = std::string("prefill: the drafter's prompt pass: ") + cudaGetErrorString(cudaGetLastError());
+        ok = false;
+    }
 
     return ok;
 }
@@ -10562,10 +10596,17 @@ int nano_slots_wanted(int64_t chunk) {
     }();
     return v > 0 ? v : chunk < 4096 ? 128 : kNExp;
 }
+bool nano_hand_single() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_HAND_SINGLE"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 int64_t nano_ctx_of(const core::SessionState& ss) { return ss.nano.cells > 0 ? ss.nano.cells : (int64_t) 262144; }
 /// NemoChonk-Nano's super-chunk: 8192 tokens, so the two stages overlap (stage 1 on super-chunk k while stage 0 reads k + 1;
 /// 16.6K: one 18K super-chunk 15.8 s, 8192-token ones 14.1 s) and the loan the cache refills after a prompt stays small
-constexpr int64_t kNanoLmDefaultTokens = 8192;
+// FIX C (2026-12-22): 12,288 (super-chunks of ~11-13K at 32.8K / 66K): each super-chunk streams every expert once, so the cards
+// idled waiting for the stager at 8,192 (3.6-4.2 s a card at 66K); 12,288 measured 66K 23.4 -> 20.7 s, 16,384 21.3 s (fewer
+// super-chunks, less stage overlap).  STRATA_PREFILL_LM_TOKENS still sets it.
+constexpr int64_t kNanoLmDefaultTokens = 12288;
 /// NemoChonk-Nano: the layer-major walk is ON unless STRATA_PREFILL_LAYER_MAJOR says otherwise (a latent-MoE row of 512
 /// experts streams its experts once per super-chunk instead of once per chunk: the tuned nc build's LM_TOKENS 32768).
 bool nano_lm_on(int stages) {
@@ -10579,6 +10620,20 @@ int64_t nano_rows_planned(int64_t chunk, int stages) {
     if (!nano_lm_on(stages)) return chunk;
     const int64_t S = lm_tokens_env() > 0 ? lm_tokens_env() : kNanoLmDefaultTokens;
     return std::max<int64_t>(S + S / 4, chunk);   // + a quarter: nano_run rounds the count of super-chunks to the nearest
+}
+/// FIX A (STRATA_NANO_LOAN_FIT=0 turns it off): the request's tokens (Prefill::set_nano_request_rows, from the lend).  A read of
+/// fewer than two chunks runs chunk by chunk (nano_run's layer-major test: n >= 2 * chunk), so its wide rows are one chunk's and
+/// the loan the cache gives up - and refills afterwards - shrinks by a super-chunk's rows (~0.44 GB a stage at chunk 512).
+std::atomic<int64_t> g_nano_req_tokens{0};
+bool nano_loan_fit_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_LOAN_FIT"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+int64_t nano_rows_for(int64_t chunk) {
+    const int64_t planned = nano_rows_planned(chunk, 2);
+    const int64_t t = g_nano_req_tokens.load(std::memory_order_relaxed);
+    if (!nano_loan_fit_on() || t <= 0 || lm_force_env() || t >= 2 * std::max<int64_t>(chunk, 1)) return planned;
+    return std::min(planned, std::max<int64_t>(chunk, 1));
 }
 /// STRATA_NANO_PF_DUMP=<prefix>: after each layer in STRATA_NANO_PF_DUMP_LAYERS (default 0,3,13,14,39) the streams row of
 /// the run's last position goes to <prefix>.L<layer>.f32 (9216 floats, F32 [3][3072]) - the per-layer check against
@@ -10640,7 +10695,7 @@ uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool o
     const uint64_t gran = owned_pages ? (2ull << 20) : 256;
     auto r = [gran](uint64_t b) { return (b + gran - 1) / gran * gran; };
     uint64_t b = r(strata::nano::scratch_bytes((int) T, nano_ctx_of(ss)));
-    const uint64_t R = (uint64_t) nano_rows_planned((int64_t) T, 2);
+    const uint64_t R = (uint64_t) nano_rows_for((int64_t) T);
     b += r(R * (uint64_t) kNRow * 4);                    // streams: a layer-major super-chunk's rows (or a chunk's)
     b += r(T * strata::nano::kHidden * 2) + r(R * strata::nano::kHidden * 2);   // embeddings (a chunk), final h (the rows)
     b += r(ent * kNIo * 4) + r(ent * strata::nano::kExpertFF * 2);   // parts, inter
@@ -10652,8 +10707,166 @@ uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool o
     return b;
 }
 
+void Prefill::set_nano_request_rows(int64_t tokens) { g_nano_req_tokens.store(std::max<int64_t>(tokens, 0), std::memory_order_relaxed); }
+
+/// FIX B: nano_init's device part again, in its order, from a new loan (Prefill::relayout); the rest of the path stays.
+bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
+    using namespace strata::nano;
+    (void) draft_fence(nullptr, true);   // FIX D2: no drafter pass reads the rows this gives back
+    const NanoClock::time_point t0 = NanoClock::now();
+    NanoPf& p = *nano_;
+    core::SessionState& ss = *p.ss;
+    const core::OnDevice on(p.device);
+    // nothing of the last layout may still run or be read
+    if (p.issue_fut.valid()) (void) p.issue_fut.get();
+    if (p.pre_fut.valid()) (void) p.pre_fut.get();
+    if (p.cpu_fut.valid()) (void) p.cpu_fut.get();
+    if (p.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); p.pool_taken = false; }
+    if (cudaStreamSynchronize(p.cs) != cudaSuccess || cudaStreamSynchronize(p.copy) != cudaSuccess ||
+        (p.kv_copy != nullptr && cudaStreamSynchronize(p.kv_copy) != cudaSuccess)) {
+        err = std::string("prefill (nano): relayout: the stream failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    // what nano_rows grew past the loan (and any other own allocation of the last layout): the new layout is the loan's alone
+    // (p.carved: never STRATA_KV_STAGE_OWN's pool)
+    for (void* d : p.dev_allocs) (void) cudaFree(d);
+    p.dev_allocs.clear();
+    void* blas = p.scratch.blas;
+    const bool owns = p.scratch.owns_blas;
+    if (p.scratch_ok) { p.scratch.owns_blas = false; scratch_destroy(p.scratch); p.scratch_ok = false; }   // (the region is the loan's)
+    uint64_t loan_at = 0;
+    auto take = [&](size_t bytes) -> void* {
+        loan_at = (loan_at + 255) & ~uint64_t(255);
+        void* r = static_cast<uint8_t*>(borrow) + loan_at;
+        loan_at += bytes;
+        return r;
+    };
+    const int64_t rows = nano_rows_for(chunk);
+    const size_t T = (size_t) chunk;
+    const size_t sb = strata::nano::scratch_bytes((int) chunk, nano_ctx_of(ss));
+    void* loan_scratch = take(sb);
+    p.streams = (float*) take((size_t) rows * kNRow * 4);
+    p.ent_cap = (int64_t) T * kNK;
+    p.grp_cap = p.ent_cap + kNExp + 1;
+    const size_t ent = (size_t) p.ent_cap, grp = (size_t) p.grp_cap;
+    p.emb_d = (decltype(p.emb_d)) take(T * kHidden * 2);
+    p.h_d = (decltype(p.h_d)) take((size_t) rows * kHidden * 2);
+    p.parts = (decltype(p.parts)) take(ent * kNIo * 4);
+    p.inter = (decltype(p.inter)) take(ent * kExpertFF * 2);
+    p.gptr_d = (decltype(p.gptr_d)) take(grp * 8);
+    p.gstart_d = (decltype(p.gstart_d)) take((grp + 1) * 4);
+    p.etok_d = (decltype(p.etok_d)) take(ent * 4);
+    p.edst_d = (decltype(p.edst_d)) take(ent * 4);
+    p.gcount_d = (decltype(p.gcount_d)) take(NanoPf::kMaxRounds * 4);
+    p.sv_lat = (decltype(p.sv_lat)) take((size_t) rows * kNIo * 2);
+    p.sv_ids = (decltype(p.sv_ids)) take((size_t) rows * kNK * 4);
+    p.sv_wts = (decltype(p.sv_wts)) take((size_t) rows * kNK * 4);
+    p.sv_cap = rows;
+    p.kv_stage_k = p.kv_stage_v = nullptr;
+    if (nano_kv_stage_wanted(ss, chunk)) {   // (p.carved: never STRATA_KV_STAGE_OWN)
+        const size_t half = (size_t) ss.nano.cells * kDsaState.k_bf16_per_token * 2;
+        void* kvs = take(2 * half);
+        p.kv_stage_k = (uint16_t*) kvs;
+        p.kv_stage_v = (uint16_t*) ((uint8_t*) kvs + half);
+    }
+    if (!scratch_create_in(p.scratch, loan_scratch, sb, (int) chunk, ss.nano.cells, err, blas)) {
+        err = "prefill (nano): relayout: block scratch: " + err;
+        return false;
+    }
+    p.scratch.owns_blas = owns;
+    p.scratch_ok = true;
+    p.rows_cap = rows;
+    const int want = nano_slots_wanted(chunk);
+    const uint64_t loan_used = (loan_at + 255) & ~uint64_t(255);
+    if (borrow_bytes < loan_used + 16 * p.slot_stride) { err = "prefill (nano): relayout: the loan holds no staging slots"; return false; }
+    p.slots = (uint8_t*) borrow + loan_used;
+    p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_used) / p.slot_stride);
+    p.slots_borrowed = true;
+    p.slot_e.assign((size_t) p.n_slots, -1);
+    p.slot_tick.assign((size_t) p.n_slots, 0);
+    p.e_slot.assign((size_t) kNExp, -1);
+    p.order.assign(ent, 0);
+    p.map_layer = -1;
+    p.pre_layer = -1;
+    p.chunk = chunk;
+    impl_->T = chunk;
+    std::fprintf(stderr, "strata prefill (nano): prompt path on CUDA%d re-carved: chunk %lld, %d staging slots (%.2f GiB, lent by the cache)\n",
+                 p.device, (long long) chunk, p.n_slots, (double) p.n_slots * (double) p.slot_stride / 1073741824.0);
+    if (const char* e = std::getenv("STRATA_NANO_PF_TIMING"); e != nullptr && e[0] == '3')
+        std::fprintf(stderr, "strata prefill (nano) set-up: CUDA%d chunk %lld in %.1f ms (re-carved)\n", p.device, (long long) chunk,
+                     std::chrono::duration<double, std::milli>(NanoClock::now() - t0).count());
+    return true;
+}
+
+/// FIX A (b): the lent slots' experts back, the way issue() streams them (pinned blobs by DMA, the rest through the Stager's
+/// threads and pinned ring), on this path's copy stream; returns once every copy has landed.
+bool Prefill::nano_refill(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent, int64_t n_expert, std::string& err) {
+    if (!nano_ || lent.empty()) return true;
+    NanoPf& p = *nano_;
+    const core::OnDevice on(p.device);
+    if (p.src == nullptr || p.stager == nullptr) { err = "prefill (nano): refill without an expert source"; return false; }
+    if (p.issue_fut.valid() && !p.issue_fut.get()) { err = p.issue_err; return false; }
+    if (p.pre_fut.valid() && !p.pre_fut.get()) { err = p.pre_err; return false; }
+    if (p.cpu_fut.valid()) (void) p.cpu_fut.get();
+    if (p.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); p.pool_taken = false; }
+    // the prompt's kernels and copies read the lent region: they are done before it is written
+    if (cudaStreamSynchronize(p.cs) != cudaSuccess || cudaStreamSynchronize(p.copy) != cudaSuccess) {
+        err = std::string("prefill (nano): refill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    std::vector<Stager::Job> js;
+    std::vector<uint8_t*> jdst;
+    std::vector<size_t> jcap;
+    bool ok = true;
+    for (const auto& [i, slot] : lent) {
+        const int32_t l = (int32_t) (i / n_expert), e = (int32_t) (i % n_expert);
+        uint8_t* dst = cache.device_slot(slot);
+        const size_t cap = cache.slot_capacity(slot);
+        if (dst == nullptr || cap < (size_t) kNBlob) { err = "prefill (nano): refill: a slot outside the arena or too small"; return false; }
+        if (strata::kernels::cpu::expert_layout().blob_bytes(l) != (uint64_t) kNBlob) { err = "prefill (nano): refill: a blob of another size"; return false; }
+        if (p.src->pinned(l, e)) {
+            const uint8_t* b = p.src->blob(l, e);
+            ok = b != nullptr && cudaMemcpyAsync(dst, b, (size_t) kNBlob, cudaMemcpyHostToDevice, p.copy) == cudaSuccess &&
+                 (cap == (size_t) kNBlob || cudaMemsetAsync(dst + kNBlob, 0, std::min<size_t>(512, cap - (size_t) kNBlob), p.copy) == cudaSuccess);
+            if (!ok) break;
+            continue;
+        }
+        Stager::Job j;
+        j.src = nullptr;
+        j.bytes = (size_t) kNBlob;
+        j.from = p.src;
+        j.l = l;
+        j.e = e;
+        js.push_back(j);
+        jdst.push_back(dst);
+        jcap.push_back(cap);
+    }
+    if (ok && !js.empty()) {
+        const size_t nj = js.size();
+        p.stager->start(std::move(js));
+        for (size_t k = 0; k < nj && ok; ++k) {
+            const uint8_t* b = p.stager->wait((int) k);
+            ok = b != nullptr && cudaMemcpyAsync(jdst[k], b, (size_t) kNBlob, cudaMemcpyHostToDevice, p.copy) == cudaSuccess &&
+                 (jcap[k] == (size_t) kNBlob ||
+                  cudaMemsetAsync(jdst[k] + kNBlob, 0, std::min<size_t>(512, jcap[k] - (size_t) kNBlob), p.copy) == cudaSuccess);
+            p.stager->issued_one((int) k, p.copy);
+        }
+        p.stager->finish();
+    }
+    if (!ok || cudaStreamSynchronize(p.copy) != cudaSuccess) {
+        err = std::string("prefill (nano): refill copies: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    p.map_layer = -1;   // the staging slots were part of the loan: no expert is staged any more
+    p.pre_layer = -1;
+    std::fill(p.slot_e.begin(), p.slot_e.end(), -1);
+    std::fill(p.e_slot.begin(), p.e_slot.end(), -1);
+    return true;
+}
+
 void Prefill::nano_free() {
     if (!nano_) return;
+    (void) draft_fence(nullptr, true);   // FIX D2
     NanoPf& p = *nano_;
     {
         const core::OnDevice on(p.device);
@@ -10683,7 +10896,9 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
                         const int32_t* host_res, int64_t chunk, void* stream, std::string& err, void* borrow,
                         uint64_t borrow_bytes) {
     using namespace strata::nano;
+    const NanoClock::time_point t_init0 = NanoClock::now();   // (STRATA_NANO_PF_TIMING=3: the set-up's time, below)
     nano_free();
+    const double ms_free = std::chrono::duration<double, std::milli>(NanoClock::now() - t_init0).count();
     const ModelWeights* w = program_weights();
     if (w == nullptr) { err = "prefill (nano): the model's weights are not loaded (program_weights)"; return false; }
     if (chunk <= 0) chunk = 1024;
@@ -10761,7 +10976,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
         return true;
     };
     void* loan_scratch = nullptr;
-    const int64_t rows_planned = nano_rows_planned(chunk, 2);
+    const int64_t rows_planned = nano_rows_for(chunk);
     if (carve_loan) {   // the same order as nano_bytes: scratch, streams (the planned rows)
         loan_scratch = loan_take(strata::nano::scratch_bytes((int) chunk, nano_ctx_of(ss)));
         p.streams = (float*) loan_take((size_t) rows_planned * kNRow * 4);
@@ -10821,6 +11036,8 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     }
     p.scratch_ok = true;
     if (carve_loan) p.rows_cap = rows_planned;   // the walk's rows are in the loan (nano_rows grows past them only by cudaMalloc)
+    p.t_max = chunk;
+    p.carved = carve_loan && !stage_own();
     // the staging slots: the loan when there is one (the prompt path's VRAM the cache gave up), else our own, as many as
     // fit (at least 16: a call with more streamed experts than slots runs them in rounds)
     p.slot_stride = nano_slot_stride();
@@ -10861,6 +11078,9 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
                          "CPU share %s\n", dev, (long long) stage_lb_, (long long) stage_le_ - 1, (long long) chunk, p.n_slots,
                  (double) p.n_slots * (double) p.slot_stride / 1073741824.0, p.slots_borrowed ? ", lent by the cache" : "",
                  cpu_pool_ != nullptr && cpu_share_on() ? "on" : "off");
+    if (const char* e = std::getenv("STRATA_NANO_PF_TIMING"); e != nullptr && e[0] == '3')
+        std::fprintf(stderr, "strata prefill (nano) set-up: CUDA%d chunk %lld in %.1f ms (freeing the last layout %.1f ms)\n", dev, (long long) chunk,
+                     std::chrono::duration<double, std::milli>(NanoClock::now() - t_init0).count(), ms_free);
     if (p.kv_stage_k != nullptr)
         std::fprintf(stderr, "strata prefill (nano): KV streaming on CUDA%d: a %.0f MiB staging pool for one DSA layer (%s), prefetch %s\n",
                      dev, (double) ss.nano.cells * 1024.0 / 1048576.0, stage_own() ? "own allocation" : carve_loan ? "lent by the cache" : "own allocation",
@@ -10870,6 +11090,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
 
 bool Prefill::nano_rows(int64_t rows, std::string& err) {
     NanoPf& p = *nano_;
+    (void) draft_fence(nullptr, true);   // FIX D2 (a prompt's start: its pass ended with the last prompt's drain_pipeline)
     const bool last = stage_le_ == strata::nano::kLayers;
     if (rows > p.rows_cap || p.streams == nullptr) {
         (void) cudaDeviceSynchronize();   // (the drafter may still read the old h rows on its own stream)
@@ -10892,6 +11113,7 @@ bool Prefill::nano_rows(int64_t rows, std::string& err) {
         p.rows_cap = rows;
     }
     if (next_ != nullptr && rows > p.hand_cap) {
+        if (p.hand_free.valid()) p.hand_free.wait();   // (nothing may still read the old buffer)
         for (float*& h : p.hand) {
             if (h == nullptr) continue;
             auto it = std::find(p.host_allocs.begin(), p.host_allocs.end(), (void*) h);
@@ -10900,7 +11122,9 @@ bool Prefill::nano_rows(int64_t rows, std::string& err) {
             h = nullptr;
         }
         p.hand_cap = 0;
-        for (float*& h : p.hand) {
+        const int nb = nano_hand_single() ? 1 : 2;
+        for (int k = 0; k < nb; ++k) {
+            float*& h = p.hand[k];
             if (cudaHostAlloc((void**) &h, (size_t) rows * kNRow * 4, cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 h = nullptr;
@@ -10910,6 +11134,10 @@ bool Prefill::nano_rows(int64_t rows, std::string& err) {
             p.host_allocs.push_back(h);
         }
         p.hand_cap = rows;
+        std::fprintf(stderr, "strata prefill (nano): CUDA%d hand-off: %d pinned buffer%s of %lld rows, %.0f MiB pinned now (grows with the largest "
+                             "super-chunk read so far, at most %lld rows = %.0f MiB)\n", p.device, nb, nb == 1 ? "" : "s",
+                     (long long) rows, (double) nb * (double) rows * kNRow * 4 / 1048576.0, (long long) std::max(rows, p.rows_cap),
+                     (double) nb * (double) std::max(rows, p.rows_cap) * kNRow * 4 / 1048576.0);
     }
     return true;
 }
@@ -10973,13 +11201,69 @@ bool Prefill::NanoPf::issue(int64_t layer, const std::vector<int32_t>& es, const
 
 // STRATA_NANO_PF_TIMING=3 (measurement only): what the card does in the expert part of a stage call, from events on its own stream:
 // idle while it waits for streamed experts, then the expert kernels.  Read once per stage call, after its last sync.
+// STRATA_NANO_PF_STAMPS=<pos0> (measurement only): a GPU timeline of the stage calls that start at that position.  Every stamp is
+// a one-thread kernel writing the GPU's clock (gpu_stamp, ns) on the stage's stream, with the host's clock when it was queued; the
+// host waits (begin_cb's routing read-back, finish_cb's stager futures, the hand-off) are bracketed by stamps.  The GPU clock is
+// mapped to the host's by a few synchronized stamps at the call's start.  One line per stamp to stderr at the call's end.
+struct NanoStamp {
+    enum Tag { kCall = 20, kKvDone, kLook0, kLook1, kBSync0, kBSync1, kBRouted, kBRet, kFHost0, kFHost1, kFWait, kFKern, kFRet,
+               kBlocksDone, kHand0, kHand1, kNext0, kNext1, kHead0, kHead1, kOnChunk1, kHandIn0, kHandIn1, kEmb0, kEmb1, kSync0, kSync1 };
+    bool on = false;
+    int device = 0;
+    unsigned long long* d = nullptr;
+    static constexpr int kCap = 32768;
+    std::vector<int> tag;
+    std::vector<int64_t> hns;
+    int64_t base = 0, off = 0, cal_err = 0;
+    static int64_t now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    static int64_t target() { static const int64_t v = [] { const char* e = std::getenv("STRATA_NANO_PF_STAMPS"); return e ? std::atoll(e) : (int64_t) -1; }(); return v; }
+    static NanoStamp& of(int dev) { static NanoStamp c[8]; return c[dev & 7]; }
+    void begin(int dev, cudaStream_t st, int64_t pos0) {
+        on = false;
+        if (target() < 0 || pos0 != target()) return;
+        device = dev;
+        if (d == nullptr && cudaMalloc((void**) &d, (size_t) (kCap + 16) * 8) != cudaSuccess) { (void) cudaGetLastError(); d = nullptr; return; }
+        tag.clear(); hns.clear();
+        if (cudaStreamSynchronize(st) != cudaSuccess) return;
+        int64_t best = INT64_MAX;
+        for (int k = 0; k < 8; ++k) {   // the clock map: the stamp ran between t0 and t1 on an idle stream
+            const int64_t t0 = now();
+            strata::kernels::gpu_stamp(d, kCap + k, st);
+            (void) cudaStreamSynchronize(st);
+            const int64_t t1 = now();
+            unsigned long long g = 0;
+            (void) cudaMemcpy(&g, d + kCap + k, 8, cudaMemcpyDeviceToHost);
+            if (t1 - t0 < best) { best = t1 - t0; off = (int64_t) g - (t0 + t1) / 2; }
+        }
+        cal_err = best / 2;
+        base = now();
+        on = true;
+    }
+    void stamp(int t, cudaStream_t st) {
+        if (!on || (int) tag.size() >= kCap) return;
+        tag.push_back(t);
+        hns.push_back(now());
+        strata::kernels::gpu_stamp(d, (int) tag.size() - 1, st);
+    }
+    void end(cudaStream_t st, int64_t pos0, int64_t n) {
+        if (!on) return;
+        on = false;
+        std::vector<unsigned long long> g(tag.size());
+        if (cudaStreamSynchronize(st) != cudaSuccess || cudaMemcpy(g.data(), d, g.size() * 8, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        std::fprintf(stderr, "strata stamps: CUDA%d rows %lld at %lld: %zu stamps, clock map +-%.1f us (host us, gpu us after the call's start)\n",
+                     device, (long long) n, (long long) pos0, g.size(), cal_err / 1e3);
+        for (size_t i = 0; i < g.size(); ++i)
+            std::fprintf(stderr, "stamp %d %zu %d %.1f %.1f\n", device, i, tag[i], (hns[i] - base) / 1e3, ((int64_t) g[i] - off - base) / 1e3);
+    }
+};
+
 struct NanoWaitClock {
     bool on = false;
     std::vector<std::array<cudaEvent_t, 3>> ev;
     size_t used = 0;
     static NanoWaitClock& of(int device) {
         static NanoWaitClock c[8];
-        static const bool v = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); const bool y = e != nullptr && e[0] == '3'; for (auto& x : c) x.on = y; return y; }();
+        static const bool v = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); const bool y = e != nullptr && e[0] == '3'; for (auto& x : c) { x.on = y; x.kon = y && kinds_env(); } return y; }();
         (void) v;
         return c[device & 7];
     }
@@ -11001,6 +11285,27 @@ struct NanoWaitClock {
         for (size_t i = 0; i < gused[k]; ++i) { float a = 0; cudaEventElapsedTime(&a, gap[k][i][0], gap[k][i][1]); t += a; }
         gused[k] = 0;
         return t;
+    }
+    // STRATA_NANO_PF_KINDS=1 (measurement only): an event before each part of every block (BlockCtx::mark), summed per part kind
+    // after the stage call's last sync.  Off: BlockCtx::mark stays nullptr, nothing is recorded.
+    bool kon = false;
+    std::vector<cudaEvent_t> kev;
+    std::vector<int> kkind;
+    size_t kused = 0;
+    double ksum[strata::nano::kKindCount] = {};
+    double khost[8] = {};   // host ms of the stage call's non-block parts (see nano_stage)
+    cudaEvent_t hand_ev[2] = {nullptr, nullptr};   // the hand-off copy on the card (PF_TIMING=3)
+    bool hand_rec = false;
+    static bool kinds_env() { static const bool y = [] { const char* e = std::getenv("STRATA_NANO_PF_KINDS"); return e != nullptr && e[0] == '1'; }(); return y; }
+    static void mark_cb(void* user, int kind, void* stream) { static_cast<NanoWaitClock*>(user)->mark(kind, (cudaStream_t) stream); }
+    void mark(int kind, cudaStream_t st) {
+        if (kused == kev.size()) { cudaEvent_t e = nullptr; if (cudaEventCreate(&e) != cudaSuccess) return; kev.push_back(e); kkind.push_back(0); }
+        kkind[kused] = kind;
+        (void) cudaEventRecord(kev[kused++], st);
+    }
+    void kinds_sum() {   // the span from one mark to the next belongs to the first one's kind (the last mark closes the call)
+        for (size_t i = 0; i + 1 < kused; ++i) { float a = 0; if (cudaEventElapsedTime(&a, kev[i], kev[i + 1]) == cudaSuccess) ksum[kkind[i]] += a; }
+        kused = 0;
     }
     // kernels of the block's other parts by kind: [0] GDP mixer blocks without FFN .. (see nano_stage)
     void sum(double& wait, double& run) {
@@ -11032,10 +11337,12 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     if (cudaMemcpyAsync(n.ids_h, c.ids, (size_t) ne * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         (share && cudaMemcpyAsync(n.lat_h, c.latent_in, (size_t) T * kNIo * 2, cudaMemcpyDeviceToHost, st) != cudaSuccess) ||
         (NanoWaitClock::of(n.device).on && (NanoWaitClock::of(n.device).gap_open(0, st), false)) ||
+        (NanoStamp::of(n.device).stamp(NanoStamp::kBSync0, st), false) ||
         cudaStreamSynchronize(st) != cudaSuccess) {
         err = std::string("prefill (nano): router read-back: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    NanoStamp::of(n.device).stamp(NanoStamp::kBSync1, st);
     if (self.on_routes) self.on_routes(l, n.ids_h, ne);
     // entries grouped by expert, in entry order within an expert
     std::fill(n.cnt.begin(), n.cnt.end(), 0);
@@ -11166,6 +11473,7 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     n.gstart_h[g] = (int32_t) ei;
     if (g > n.grp_cap || ei > n.ent_cap) { err = "prefill (nano): group tables overflow"; return false; }
     if (NanoWaitClock::of(n.device).on) NanoWaitClock::of(n.device).gap_close(0, st);
+    NanoStamp::of(n.device).stamp(NanoStamp::kBRouted, st);
     if (g > 0 &&
         (cudaMemcpyAsync(n.gptr_d, n.gptr_h, (size_t) g * 8, cudaMemcpyHostToDevice, st) != cudaSuccess ||
          cudaMemcpyAsync(n.gstart_d, n.gstart_h, (size_t) (g + 1) * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
@@ -11242,6 +11550,7 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
             return n.issue(l, n.round_e[0], dst, n.issue_err);
         });
     }
+    NanoStamp::of(n.device).stamp(NanoStamp::kBRet, st);
     return true;
 }
 
@@ -11251,10 +11560,13 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
     const int64_t l = c.layer, T = c.T;
     bool ok = true;
     if (NanoWaitClock::of(n.device).on) NanoWaitClock::of(n.device).gap_open(1, st);
+    NanoStamp& nst = NanoStamp::of(n.device);
+    nst.stamp(NanoStamp::kFHost0, st);
     bool staged_now = false;   // the look-ahead's copies: round 0 waits for them although this call streamed nothing itself
     if (n.issue_fut.valid() && !n.issue_fut.get()) { err = n.issue_err; ok = false; }
     if (n.pre_fut.valid()) { staged_now = true; if (!n.pre_fut.get()) { err = n.pre_err; ok = false; } }
     if (NanoWaitClock::of(n.device).on) NanoWaitClock::of(n.device).gap_close(1, st);
+    nst.stamp(NanoStamp::kFHost1, st);
     double cpu_ms = 0;
     if (n.cpu_fut.valid()) {
         cpu_ms = n.cpu_fut.get();
@@ -11288,11 +11600,13 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
         NanoWaitClock& wc = NanoWaitClock::of(n.device);
         std::array<cudaEvent_t, 3>* tm = wc.on ? wc.next() : nullptr;
         if (tm != nullptr) (void) cudaEventRecord((*tm)[0], st);
+        nst.stamp(NanoStamp::kFWait, st);
         if ((!n.round_e[(size_t) r].empty() || (r == 0 && staged_now)) && cudaStreamWaitEvent(st, n.ev_staged, 0) != cudaSuccess) {
             err = "prefill (nano): staging event";
             return false;
         }
         if (tm != nullptr) (void) cudaEventRecord((*tm)[1], st);
+        nst.stamp(NanoStamp::kFKern, st);
         const int32_t g0 = n.round_g0[(size_t) r], ng = n.round_g0[(size_t) r + 1] - g0;
         if (ng > 0)
             strata::kernels::nano_mxfp4_grouped(n.gptr_d + g0, nullptr, (size_t) strata::core::kNanoUpBytes, n.gstart_d + g0,
@@ -11301,6 +11615,7 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
         if (tm != nullptr) (void) cudaEventRecord((*tm)[2], st);
     }
     strata::kernels::nano_expert_combine(n.parts, c.weights, c.latent_out, (int) T, kNK, (int) kNIo, st);
+    nst.stamp(NanoStamp::kFRet, st);
     const cudaError_t le = cudaGetLastError();
     if (le != cudaSuccess) { err = std::string("prefill (nano): experts: ") + cudaGetErrorString(le); return false; }
     return true;
@@ -11410,6 +11725,22 @@ static bool nano_logpos_rows(void* st, strata::nano::Scratch& scratch, const str
     return ok;
 }
 
+// FIX D2: the drafter's prompt pass's piece (mtp.cpp nano_pf_t: STRATA_NANO_MTP_PF_T, default 256, 8..2048), parsed the same way
+static int64_t nano_mtp_pf_t_env() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_NANO_MTP_PF_T");
+        const int x = e != nullptr ? std::atoi(e) : 256;
+        return (int64_t) std::clamp(x, 8, 2048);
+    }();
+    return v;
+}
+
+// FIX D2: STRATA_NANO_DRAFT_ASYNC=0 runs the drafter's prompt pass inside on_chunk again (the stage waits for it)
+static bool nano_draft_async() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_DRAFT_ASYNC"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+
 bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n, int64_t pos0, std::string& err) {
     using namespace strata::nano;
     NanoPf& p = *nano_;
@@ -11420,6 +11751,10 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     core::SessionState& ss = *p.ss;
     if (pos0 < 0 || pos0 + n > ss.nano.cells) { err = "prefill (nano): the prompt runs past the context"; return false; }
     const int64_t sub = p.chunk;
+    NanoStamp& nst = NanoStamp::of(p.device);   // STRATA_NANO_PF_STAMPS (measurement only)
+    nst.begin(p.device, st, pos0);
+    if (nst.on) strata::nano::nk::g_nc_stamp = [](int tag, cudaStream_t s) { int d = 0; (void) cudaGetDevice(&d); NanoStamp::of(d).stamp(tag, s); };
+    nst.stamp(NanoStamp::kCall, st);
     // the rows in: the embeddings (first stage), else the previous stage's hand-off
     if (stage_lb_ == 0) {
         for (int64_t a = 0; a < n; a += sub) {
@@ -11440,11 +11775,18 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
                 return false;
             }
             embed_to_streams(st, p.emb_d, p.streams + (size_t) a * kNRow, (int) T);
+            nst.stamp(NanoStamp::kEmb0, st);
             if (cudaStreamSynchronize(st) != cudaSuccess) { err = std::string("prefill (nano): ") + cudaGetErrorString(cudaGetLastError()); return false; }
         }
     } else if (cudaMemcpyAsync(p.streams, hand_in, (size_t) n * kNRow * 4, cudaMemcpyHostToDevice, st) != cudaSuccess) {
         err = "prefill (nano): hand-off read failed";
         return false;
+    } else if (nst.stamp(NanoStamp::kHandIn0, st), nano_hand_read_cb_) {   // FIX C: the single hand-off buffer: the sender may write it again once it is on this card
+        if (cudaStreamSynchronize(st) != cudaSuccess) { err = "prefill (nano): hand-off read failed"; return false; }
+        nst.stamp(NanoStamp::kHandIn1, st);
+        std::function<void()> cb = std::move(nano_hand_read_cb_);
+        nano_hand_read_cb_ = nullptr;
+        cb();
     }
     // the blocks: layer by layer, each over the sub-chunks in order (a chunk-major call has one)
     const char* dump = nano_dump_prefix();
@@ -11541,9 +11883,11 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     };
     p.kv_pending = -1;
     if (!kv_prefetch_after(stage_lb_)) return false;
+    NanoWaitClock& kc = NanoWaitClock::of(p.device);   // STRATA_NANO_PF_KINDS (measurement only)
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         const NanoLayer& row = kLayerTable[(int) l];
         const bool kv_layer = kv_staged && row.mixer == Mixer::DSA;
+        if (kc.kon) kc.mark(kKindOut, st);
         if (kv_layer) {   // this layer's cells [0, pos0) into the staging pool: the prefetch's, or now on the compute stream
             if (p.kv_pending == row.mixer_ord) {
                 if (cudaStreamWaitEvent(st, p.kv_ready, 0) != cudaSuccess) { err = "prefill (nano): waiting for the KV prefetch"; return false; }
@@ -11553,9 +11897,12 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
                                                     kv_s, st);
             }
             p.kv_staged_cells += pos0;
+            nst.stamp(NanoStamp::kKvDone, st);
         }
         // several sub-chunks and every expert on its way: the layer's mixers first, then its experts (block_mix / block_experts)
         const bool halves = halves_on && n > sub && row.ffn == Ffn::MoE && p.pre_layer == l && p.h_d != nullptr && n <= p.sv_cap && n <= p.rows_cap;
+        // FIX D2: the two-half walk keeps the shared expert's rows in h_d; the last call's drafter pass may still read it
+        if (halves && !draft_fence(st, false)) { err = "prefill (nano): ordering on the drafter's pass failed"; return false; }
         for (int half = halves ? 0 : 2; half != (halves ? 2 : 3); ++half)
         for (int64_t a = 0; a < n; a += sub) {
             const int64_t T = std::min(sub, n - a);
@@ -11573,6 +11920,16 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
                 c.dsa.stage_host_by_dma = kv_host_dma;
             }
             c.experts = ExpertRunner{&p, &NanoPf::begin_cb, &NanoPf::finish_cb};
+            if (kc.kon) { c.mark = &NanoWaitClock::mark_cb; c.mark_user = &kc; }
+            if (nst.on) {   // STRATA_NANO_PF_STAMPS: a stamp at every part (and the kinds' event when both are on)
+                c.mark = [](void* u, int kind, void* stream) {
+                    const int dev = *static_cast<int*>(u);
+                    NanoWaitClock& w = NanoWaitClock::of(dev);
+                    if (w.kon) w.mark(kind, (cudaStream_t) stream);
+                    NanoStamp::of(dev).stamp(kind, (cudaStream_t) stream);
+                };
+                c.mark_user = &p.device;
+            }
             const bool done = half == 0 ? block_mix(c, row, (int) T, pos0 + a, sv, err)
                             : half == 1 ? block_experts(c, row, (int) T, sv, err)
                                         : block(c, row, (int) T, pos0 + a, StateMode::update, err);
@@ -11596,7 +11953,11 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
             if (cudaPeekAtLastError() != cudaSuccess) { err = std::string("prefill (nano): KV streaming: ") + cudaGetErrorString(cudaGetLastError()); return false; }
             if (!kv_prefetch_after(l + 1)) return false;
         }
-        if (row.ffn == Ffn::MoE && !look_ahead(l + 1)) return false;
+        if (row.ffn == Ffn::MoE) {
+            nst.stamp(NanoStamp::kLook0, st);
+            if (!look_ahead(l + 1)) return false;
+            nst.stamp(NanoStamp::kLook1, st);
+        }
         {   // STRATA_NANO_PF_TIMING=2: per block wall time (a stream sync per block: diagnostic only)
             static const bool tm2 = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); return e != nullptr && e[0] == '2'; }();
             static thread_local NanoClock::time_point tl;
@@ -11628,19 +11989,47 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     static const bool tm_on = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); return e != nullptr && (e[0] == '1' || e[0] == '2'); }();
     if (tm_on) (void) cudaStreamSynchronize(st);
     const double ms_blocks = std::chrono::duration<double, std::milli>(NanoClock::now() - t0).count();
+    if (kc.kon) kc.mark(kKindOut, st);   // closes the last block's span
+    nst.stamp(NanoStamp::kBlocksDone, st);
+    // PF_TIMING=3: host laps of the parts after the blocks (khost: 0 hand-off copy + the sync that drains the blocks, 1 waiting for
+    // the next stage's previous call, 2 the last stage's head_read + drain, 3 its checkpoint part, 4 on_chunk (drafter, joins),
+    // 5 a first stage's checkpoint part)
+    NanoClock::time_point tl = NanoClock::now();
+    auto lap = [&](int k) { if (!kc.on) return; const NanoClock::time_point t = NanoClock::now(); kc.khost[k] += std::chrono::duration<double, std::milli>(t - tl).count(); tl = t; };
     if (next_ != nullptr) {   // the hand-off: this chunk's rows to a pinned buffer, the next stage reads them on its thread
-        float* h = p.hand[p.hand_next];
-        p.hand_next ^= 1;
-        if (cudaMemcpyAsync(h, p.streams, (size_t) n * kNRow * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        // FIX C (STRATA_NANO_HAND_SINGLE, default on): one pinned buffer, written again once the next stage has copied the last
+        // hand-off to its card (at its call's start, long before it ends), so a super-chunk twice as long pins what two did
+        const bool single = nano_hand_single();
+        if (single && p.hand_free.valid()) p.hand_free.wait();
+        float* h = single ? p.hand[0] : p.hand[p.hand_next];
+        if (!single) p.hand_next ^= 1;
+        if (kc.on && kc.hand_ev[0] == nullptr) { (void) cudaEventCreate(&kc.hand_ev[0]); (void) cudaEventCreate(&kc.hand_ev[1]); }
+        if (kc.on && kc.hand_ev[0] != nullptr) (void) cudaEventRecord(kc.hand_ev[0], st);
+        nst.stamp(NanoStamp::kHand0, st);
+        if (cudaMemcpyAsync(h, p.streams, (size_t) n * kNRow * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
             err = std::string("prefill (nano): hand-off write: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        if (kc.on && kc.hand_ev[0] != nullptr) { (void) cudaEventRecord(kc.hand_ev[1], st); kc.hand_rec = true; }
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            err = std::string("prefill (nano): hand-off write: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        lap(0);
+        nst.stamp(NanoStamp::kHand1, st);
         if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }   // (it read the other buffer)
+        lap(1);
+        nst.stamp(NanoStamp::kNext1, st);
         Prefill* nx = next_;
         nx->nano_dump_pos_ = nano_dump_pos_;
-        next_run_ = std::async(std::launch::async, [this, nx, h, n, pos0]() -> bool {
+        struct HandFree { std::promise<void> pr; std::atomic<bool> set{false}; void done() { if (!set.exchange(true)) pr.set_value(); } };
+        std::shared_ptr<HandFree> hf;
+        if (single) { hf = std::make_shared<HandFree>(); p.hand_free = hf->pr.get_future(); }
+        next_run_ = std::async(std::launch::async, [this, nx, h, n, pos0, hf]() -> bool {
             std::string e;
+            // (an early failure or a throw frees the buffer too: the guard clears the callback and sets the promise on every exit)
+            struct HandGuard { Prefill* nx; std::shared_ptr<HandFree> hf; ~HandGuard() { if (hf) { nx->nano_hand_read_cb_ = nullptr; hf->done(); } } } guard{nx, hf};
+            if (hf) nx->nano_hand_read_cb_ = [hf] { hf->done(); };
             const bool ok = nx->nano_stage(nullptr, h, n, pos0, e);
             if (!ok) next_err_ = e;
             return ok;
@@ -11648,24 +12037,48 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     } else {
         // the last stage: the final normed h of every row (head_read), the MTP drafter's prompt input (on_chunk)
         if (on_chunk) {
+            if (!draft_fence(st, false)) { err = "prefill (nano): ordering on the drafter's pass failed"; return false; }   // FIX D2
+            nst.stamp(NanoStamp::kHead0, st);
             for (int64_t a = 0; a < n; a += sub)
                 head_read(st, p.w->head, p.streams + (size_t) a * kNRow, (int) std::min(sub, n - a), p.h_d + (size_t) a * kHidden);
         }
         if (cudaStreamSynchronize(st) != cudaSuccess) { err = std::string("prefill (nano): ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        nst.stamp(NanoStamp::kHead1, st);
+        lap(2);
         if (on_chunk && nano_logpos_file() != nullptr && nano_lp_tokens_ != nullptr &&
             !nano_logpos_rows(st, p.scratch, p.w->head, p.h_d, nano_lp_tokens_, nano_lp_pos0_, nano_lp_n_, pos0, n, err)) return false;
         // this stage's checkpoint part first, then on_chunk, which joins the stages' parts (the Qwen order); the state is the one
         // after row n - 1, so on_chunk may checkpoint only at the last sub-chunk (layer_major_mid() before it)
+        lap(7);
         if (on_stage_chunk && !on_stage_chunk(pos0 + n, err)) return false;
-        if (on_chunk)
+        lap(3);
+        // FIX D2 (STRATA_NANO_DRAFT_ASYNC, default on): the drafter's pass over these rows stays on its own stream while this stage
+        // waits for its next rows; the next write of h_d (the two-half walk's shared rows, head_read) orders on it (draft_fence)
+        on_chunk_async_ = nano_draft_stream != nullptr && nano_draft_async();
+        // One report for the whole call when the pass runs on: the drafter's token upload is a pageable copy, which waits for the
+        // drafter's stream, so a report per sub-chunk waited for the sub-chunk before.  The drafter's pieces (its pf_t rows) start
+        // at the same rows either way when the sub-chunk is a multiple of them; else one report per sub-chunk as before.
+        if (on_chunk && on_chunk_async_ && sub % nano_mtp_pf_t_env() == 0) {
+            lm_mid_ = false;
+            const bool ok = on_chunk(reinterpret_cast<const float*>(p.h_d), n, pos0, err);
+            draft_pending_ = true;
+            on_chunk_async_ = false;
+            if (!ok) return false;
+        } else if (on_chunk)
             for (int64_t a = 0; a < n; a += sub) {
                 lm_mid_ = a + sub < n;
                 const bool ok = on_chunk(reinterpret_cast<const float*>(p.h_d + (size_t) a * kHidden), std::min(sub, n - a), pos0 + a, err);
                 lm_mid_ = false;
-                if (!ok) return false;
+                if (on_chunk_async_) draft_pending_ = true;
+                if (!ok) { on_chunk_async_ = false; return false; }
             }
+        on_chunk_async_ = false;
+        nst.stamp(NanoStamp::kOnChunk1, st);
+        lap(4);
     }
     if (next_ != nullptr && on_stage_chunk && !on_stage_chunk(pos0 + n, err)) return false;
+    if (next_ != nullptr) lap(5);
+    nst.end(st, pos0, n);
     stats_.tokens += n;
     stats_.chunks += (n + sub - 1) / sub;
     const double ms_stage = std::chrono::duration<double, std::milli>(NanoClock::now() - t0).count();
@@ -11685,6 +12098,24 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
         std::fprintf(stderr, "strata prefill (nano) wait: CUDA%d rows %lld at %lld: %.0f ms, of it waiting for streamed experts %.0f ms, expert kernels %.0f ms, "
                              "everything else %.0f ms; experts streamed so far %lld\n",
                      p.device, (long long) n, (long long) pos0, ms_stage, w, r, ms_stage - w - r, (long long) sm);
+        float hand_ms = 0;
+        if (kc.hand_rec) { (void) cudaEventElapsedTime(&hand_ms, kc.hand_ev[0], kc.hand_ev[1]); kc.hand_rec = false; }
+        std::fprintf(stderr, "strata prefill (nano) host: CUDA%d rows %lld at %lld: blocks enqueued %.0f ms; after them: hand-off copy %.1f ms on the card, "
+                             "hand-off sync (drains the blocks) %.0f ms, waiting for the next stage's previous call %.0f ms, head + drain %.0f ms, "
+                             "checkpoint part %.0f ms (first stage %.0f), on_chunk (drafter, joins) %.0f ms\n",
+                     p.device, (long long) n, (long long) pos0, ms_blocks, hand_ms, kc.khost[0], kc.khost[1], kc.khost[2], kc.khost[3], kc.khost[5],
+                     kc.khost[4]);
+        for (double& x : kc.khost) x = 0;
+        if (kc.kon) {
+            kc.kinds_sum();
+            double* k = kc.ksum;
+            std::fprintf(stderr, "strata prefill (nano) kinds: CUDA%d rows %lld at %lld (card ms, a span runs to the next mark): hc reads/writes + norms %.0f, "
+                                 "router %.0f, GDP mixer %.0f, DSA mixer %.0f, dense FFN %.0f, shared expert %.0f, expert begin (routing read-back) %.0f, "
+                                 "expert finish (stream waits + kernels + idle) %.0f, routed up %.0f, between blocks %.0f\n",
+                         p.device, (long long) n, (long long) pos0, k[kKindHc], k[kKindRouter], k[kKindGdp], k[kKindDsa], k[kKindDense], k[kKindShared],
+                         k[kKindExpBegin], k[kKindExpFinish], k[kKindRoutedUp], k[kKindOut]);
+            for (double& x : kc.ksum) x = 0;
+        }
     }
     {   // STRATA_NANO_PF_TIMING=1: one line per stage call (blocks, rows, wall ms incl. its waits)
         static const bool tm = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); return e != nullptr && e[0] == '1'; }();

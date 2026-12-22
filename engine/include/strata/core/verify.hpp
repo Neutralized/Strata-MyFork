@@ -675,6 +675,7 @@ private:
     bool nano_commit_exec(int keep, std::string& err);
     bool nano_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     int nano_service(PoolMultiFn pool, void* user, std::string& err);
+    void nano_wstamps_print(bool sync = false);   ///< STRATA_NANO_WIN_STAMPS (measurement only), verify.cpp
     bool nano_capture_all(std::string& err);
     bool nano_pl_commit_async(int n_keep, std::string& err);
     bool nano_window_wait_failed(std::string& err) const;

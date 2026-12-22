@@ -123,7 +123,15 @@ bool nano_dbg() {
     static const bool on = [] { const char* v = std::getenv("STRATA_NANO_DBG_PL"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_NANO_WIN_STAMPS=<pos> (measurement only): GPU clock stamps inside the window graphs (block parts, the expert tier's waits,
+// the GDP steps) and the host's ring service times; STRATA_NANO_WIN_STAMPS_N (default 10) windows from position <pos> on are printed
+int64_t win_stamps_pos() { static const int64_t v = [] { const char* e = std::getenv("STRATA_NANO_WIN_STAMPS"); return e ? std::atoll(e) : (int64_t) -1; }(); return v; }
+int win_stamps_n() { static const int v = [] { const char* e = std::getenv("STRATA_NANO_WIN_STAMPS_N"); return e ? std::atoi(e) : 10; }(); return v; }
+int64_t host_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+constexpr int kWinStampCap = 1792;   // slots 1800 / 1801: the commit graph's start and end
+thread_local void* t_win_rec = nullptr;   // the NanoWin recording with stamps on this thread
 }  // namespace
+namespace strata::nano::nk { using NcStampFn = void (*)(int, cudaStream_t); extern thread_local NcStampFn g_nc_stamp_tl; }
 #endif
 
 #if defined(STRATA_GPU_METAL)
@@ -7007,6 +7015,7 @@ bool Verifier::done(std::string& err) {
     if (q != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(q); return false; }
 #if defined(STRATA_NANO)
     if (nano_ != nullptr && nano_window_wait_failed(err)) return false;
+    if (nano_ != nullptr) nano_wstamps_print();
 #endif
     if (copy_used_) {   // no host function of this window may raise flag B in the next one
         if (cudaStreamQuery(copy_) == cudaErrorNotReady) return false;
@@ -7028,6 +7037,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         std::fprintf(stderr, "nano-dbg finish v=%p T=%d pick0=%d logits %g %g %g\n", (void*) this, fl_T_,
                      ((volatile int32_t*) h_out_)[0], lg[0], lg[1], lg[2]);
     }
+    if (nano_ != nullptr) nano_wstamps_print(true);   // STRATA_NANO_WIN_STAMPS: the pipelined last stage ends here
     nano_trace_finish();
 #endif
     if (fl_prof_) accumulate_profile(prof_pin_);
@@ -7233,6 +7243,24 @@ struct Verifier::NanoWin {
     int32_t ring_layer[strata::kernels::kWindowMaxT + 1][strata::nano::kLayers] = {};   ///< ring k's block
     int rec_T = 0, rec_ring = 0;        ///< while recording: the window size and the rings so far
     int cur_ring = 0;                   ///< the ring of the MoE layer between its begin and finish (recording)
+    // STRATA_NANO_WIN_STAMPS (measurement only)
+    unsigned long long* sd = nullptr;
+    std::vector<int> stag[strata::kernels::kWindowMaxT + 1];
+    int64_t s_off = 0;                  ///< GPU ns - host ns (calibrated before the first printed window)
+    bool s_cal = false;
+    int s_recal = 0;                    ///< recalibrate once this many windows are printed (clock drift)
+    int s_printed = 0;
+    int64_t h_launch = 0;
+    std::vector<std::array<int64_t, 3>> h_ring;   ///< per ring: layer, seen (host ns), flag raised (host ns)
+    std::string wout;                   ///< the buffered lines
+    static void wstamp_tag(int tag, cudaStream_t st) {
+        NanoWin* n = static_cast<NanoWin*>(t_win_rec);
+        if (n == nullptr || n->sd == nullptr) return;
+        std::vector<int>& v = n->stag[n->rec_T];
+        if ((int) v.size() >= kWinStampCap) return;
+        v.push_back(tag);
+        strata::kernels::gpu_stamp(n->sd, (int) v.size() - 1, st);
+    }
 
     static bool begin_cb(void* u, const strata::nano::ExpertCall& c, std::string& err) {
         NanoWin& n = *(NanoWin*) u;
@@ -7259,13 +7287,17 @@ struct Verifier::NanoWin {
         const int64_t ne = (int64_t) c.T * kNanoK;
         const size_t ub = (size_t) strata::core::kNanoUpBytes;
         // 1. the VRAM cache hits the pool published (groups [0, counts[0]), one expert blob [up | down] each)
+        wstamp_tag(110, (cudaStream_t) st);
         wait_handoff(n.v->m_flagA_, ring, n.werr_m + 0, 0ull, st);   // timeout (Windows 1.2 s cap) -> werr, reported
         copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
+        wstamp_tag(111, (cudaStream_t) st);
         nano_mxfp4_grouped(n.ptr_d, nullptr, ub, n.start_d, n.counts_d, n.tok_d, n.dst_d, n.cap, c.latent_in, n.inter,
                            n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         // 2. the PCIe share (groups [0, counts[2]) of ptr2/start2): DMA'd into staging (mode 0), read in place from the
         // mapped arena (mode 1), or staged by a copy kernel here (mode 2)
+        wstamp_tag(112, (cudaStream_t) st);
         wait_handoff(n.v->m_flagB_, ring, n.werr_m + 1, 0ull, st);
+        wstamp_tag(113, (cudaStream_t) st);
         if (n.v->sink_.pcie_mode == 0)   // DMA: the PCIe groups were published with flag A; re-read after flag B anyway
             copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
         if (n.v->sink_.pcie_mode == 2) {
@@ -7276,16 +7308,45 @@ struct Verifier::NanoWin {
         nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, n.cap, c.latent_in,
                            n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         // 3. the CPU's rows (the GPU's own rows dst[0, counts[1]) zeroed), then the GPU's rows added (0 + hit: exact)
+        wstamp_tag(114, (cudaStream_t) st);
         wait_handoff(n.v->m_flag_, ring, n.werr_m + 2, 0ull, st);
+        wstamp_tag(115, (cudaStream_t) st);
         copy_rows_from_mapped(n.parts, n.y_m, ne, kNanoIo, n.dst_d, n.counts_d + 1, st);
         moe_hit_add(n.parts, n.hits, n.dst_d, n.counts_d + 1, ne, kNanoIo, st);
         nano_expert_combine(n.parts, c.weights, c.latent_out, c.T, kNanoK, (int) kNanoIo, st);
+        wstamp_tag(116, (cudaStream_t) st);
         if (nano_trace_on()) count_nonfinite_rows((const float*) c.latent_out, c.T, kNanoIo, n.nf_m + (64 + c.layer) * 16, st);
         const cudaError_t le = cudaGetLastError();
         if (le != cudaSuccess) { err = std::string("verify (nano): expert rows: ") + cudaGetErrorString(le); return false; }
         return true;
     }
 };
+
+void Verifier::nano_wstamps_print(bool sync) {
+    if (sync && nano_->sd != nullptr && nano_->s_cal) (void) cudaStreamSynchronize(cs_);
+    // (buffered: printing between windows held the host thread that serves the rings, see wout; written at the N-th window)
+    if (nano_->sd != nullptr && nano_->s_cal && last_pos0_ >= win_stamps_pos() && nano_->s_printed < win_stamps_n()) {
+        NanoWin* n = nano_;
+        const int64_t hd = host_ns();
+        const std::vector<int>& tg = n->stag[last_t_];
+        unsigned long long g[1802];
+        if (cudaMemcpy(g, n->sd, sizeof g, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            ++n->s_printed;
+            const auto rel = [&](unsigned long long x) { return ((int64_t) x - n->s_off - n->h_launch) / 1e3; };
+            char b[256];
+            std::snprintf(b, sizeof b, "wwin %d pos %lld T %d stamps %zu done_seen %.1f commit_before %.1f %.1f launch_abs %lld\n",
+                          device_, (long long) last_pos0_, last_t_, tg.size(), (hd - n->h_launch) / 1e3, rel(g[1800]), rel(g[1801]),
+                          (long long) (n->h_launch / 1000));
+            n->wout += b;
+            for (size_t i = 0; i < tg.size(); ++i) { std::snprintf(b, sizeof b, "wst %d %zu %d %.1f\n", device_, i, tg[i], rel(g[i])); n->wout += b; }
+            for (const auto& r : n->h_ring) {
+                std::snprintf(b, sizeof b, "wring %d %lld %.1f %.1f\n", device_, (long long) r[0], (r[1] - n->h_launch) / 1e3, (r[2] - n->h_launch) / 1e3);
+                n->wout += b;
+            }
+        }
+        if (n->s_printed >= win_stamps_n()) { std::fputs(n->wout.c_str(), stderr); std::fflush(stderr); n->wout.clear(); }
+    }
+}
 
 void Verifier::nano_free() {
     NanoWin* n = nano_;
@@ -7478,6 +7539,8 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         const char* ge = std::getenv("STRATA_NANO_VERIFY_GRAPHS");
         n->graphs = kNanoVerifyGraphs && !(ge != nullptr && ge[0] == '0');
     }
+    if (win_stamps_pos() >= 0 && cudaMalloc((void**) &n->sd, 1816 * 8) == cudaSuccess) n->dev_allocs.push_back(n->sd);
+    else { n->sd = nullptr; (void) cudaGetLastError(); }
     return true;
 }
 
@@ -7490,6 +7553,17 @@ bool Verifier::nano_record(int T, std::string& err) {
     cudaStream_t st = cs_;
     n->rec_T = T;
     n->rec_ring = 0;
+    struct RecStamps {   // STRATA_NANO_WIN_STAMPS: this recording's stamps (block parts, GDP steps, expert waits)
+        NanoWin* n;
+        RecStamps(NanoWin* w) : n(w) {
+            if (n->sd == nullptr) return;
+            n->stag[n->rec_T].clear();
+            t_win_rec = n;
+            strata::nano::nk::g_nc_stamp_tl = &NanoWin::wstamp_tag;
+        }
+        ~RecStamps() { if (n->sd != nullptr) { t_win_rec = nullptr; strata::nano::nk::g_nc_stamp_tl = nullptr; } }
+    } rec_stamps{n};
+    NanoWin::wstamp_tag(100, st);
     strata::kernels::copy_i32_from_mapped(n->pos_d, n->pos_m, T, st);
     if (lb_ == 0) {
         strata::kernels::copy_from_mapped((float*) n->emb_d, (const float*) n->emb_m, (int64_t) T * kHidden / 2, st);
@@ -7497,9 +7571,11 @@ bool Verifier::nano_record(int T, std::string& err) {
     } else {
         strata::kernels::copy_from_mapped(n->streams, hand_in_, (int64_t) T * kNanoHand, st);
     }
+    NanoWin::wstamp_tag(101, st);
     for (int64_t l = lb_; l < le_; ++l) {
         const NanoLayer& row = kLayerTable[(int) l];
         BlockCtx c;
+        if (n->sd != nullptr) c.mark = [](void*, int kind, void* s) { NanoWin::wstamp_tag(kind, (cudaStream_t) s); };
         c.stream = st;
         c.w = &(*n->w)[(int) l];
         c.scratch = &n->scratch;
@@ -7517,8 +7593,10 @@ bool Verifier::nano_record(int T, std::string& err) {
         if (nano_trace_on()) strata::kernels::count_nonfinite_rows(n->streams, T, kNanoHand, n->nf_m + l * 16, st);
     }
     n->ring_n[T] = n->rec_ring;
+    NanoWin::wstamp_tag(120, st);
     if (le_ < kLayers) {   // an earlier stage: the streams are the hand-off (pinned / peer memory)
         strata::kernels::copy_from_mapped(hand_out_, n->streams, (int64_t) T * kNanoHand, st);
+        NanoWin::wstamp_tag(121, st);
     } else {
         uint8_t* act = T <= 6 ? n->scratch.act_q8 : nullptr;   // UP head_q8: the act image for short windows
         head_read(st, n->w->head, n->streams, T, n->h_d, act);
@@ -7526,6 +7604,7 @@ bool Verifier::nano_record(int T, std::string& err) {
         if (nan_guard_on() && m_nf_ != nullptr)   // #879: a row with a NaN or an infinity is reported by note_nonfinite
             strata::kernels::logits_nonfinite_rows(n->logits, T, (int) kVocab, m_nf_, st);
         strata::kernels::argmax_rows(n->logits, T, (int) n_vocab_, n->amax, m_out_, st);
+        NanoWin::wstamp_tag(121, st);
     }
     const cudaError_t le = cudaGetLastError();
     if (le != cudaSuccess) { err = std::string("verify (nano): window record: ") + cudaGetErrorString(le); return false; }
@@ -7565,6 +7644,8 @@ bool Verifier::nano_record_commit(int keep, std::string& err) {
     using namespace strata::nano;
     NanoWin* n = nano_;
     SessionState& ss = *ss_;
+    if (n->sd != nullptr) strata::kernels::gpu_stamp(n->sd, 1800, cs_);
+    struct CommitEnd { NanoWin* n; cudaStream_t s; ~CommitEnd() { if (n->sd != nullptr) strata::kernels::gpu_stamp(n->sd, 1801, s); } } commit_end{n, cs_};
     for (int64_t l = lb_; l < le_; ++l) {
         const NanoLayer& row = kLayerTable[(int) l];
         if (row.mixer != Mixer::GDP) continue;   // DSA: the accepted rows' cells are written, the rest get overwritten
@@ -7653,6 +7734,24 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
     for (int i = 0; i < 3; ++i) ((volatile uint32_t*) n->werr_h)[i] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
+    if (n->sd != nullptr && (!n->s_cal || n->s_printed >= n->s_recal) && n->s_printed < win_stamps_n() && pos0 >= win_stamps_pos()) {   // STRATA_NANO_WIN_STAMPS: the clock map, once
+        (void) cudaStreamSynchronize(cs_);
+        int64_t best = INT64_MAX;
+        for (int k = 0; k < 8; ++k) {
+            const int64_t a = host_ns();
+            strata::kernels::gpu_stamp(n->sd, 1802 + k, cs_);
+            (void) cudaStreamSynchronize(cs_);
+            const int64_t b = host_ns();
+            unsigned long long g = 0;
+            (void) cudaMemcpy(&g, n->sd + 1802 + k, 8, cudaMemcpyDeviceToHost);
+            if (b - a < best) { best = b - a; n->s_off = (int64_t) g - (a + b) / 2; }
+        }
+        n->s_cal = true;
+        n->s_recal = n->s_printed + 16;
+        std::fprintf(stderr, "strata wstamps: CUDA%d clock map +-%.1f us\n", device_, best / 2e3);
+    }
+    n->h_launch = host_ns();
+    n->h_ring.clear();
     if (n->graphs && n->exec[T] == nullptr && !nano_capture(T, err)) {
         std::fprintf(stderr, "strata verify (nano): the %d-token window graph was not captured (%s): the windows run eagerly\n", T, err.c_str());
         err.clear();
@@ -7711,6 +7810,7 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
         const Clock::time_point b = Clock::now();
         ms_wait += now_ms() - fl_since_ms_;
         const int64_t layer = n->ring_layer[T][fl_k_];
+        const int64_t h_seen = n->sd != nullptr ? host_ns() : 0;
         // the pool's activation: the bf16 latent widened to F32 (exact), [T][768]
         const volatile uint16_t* lat = n->lat_h;
         for (size_t i = 0; i < (size_t) T * kNanoIo; ++i) {
@@ -7735,6 +7835,7 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
             raise_flag_b_ordered(want);
         }
         *(volatile uint32_t*) h_flag_ = want;
+        if (n->sd != nullptr) n->h_ring.push_back({layer, h_seen, host_ns()});
         ++fl_k_;
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();

@@ -134,6 +134,9 @@ public:
     /// [n_embd]) for prefill(): a cell whose next position is a picture's takes that row in place of the token's own.
     /// `n` positions; nullptr: no pictures.  The rows stay valid until the next call.
     void set_embd_rows(const float* const* rows, int64_t n) { embd_rows_ = rows; embd_rows_n_ = rows ? n : 0; }
+    /// Test only (STRATA_NANO_MTP_KV_HASH): FNV-1a of the draft layer's DSA K, V and indexer keys over cells [0, cells), its
+    /// stream synchronized first (FIX D2's check that the prompt pass on its own stream writes the same cells).  0: failed.
+    uint64_t nano_kv_hash(int64_t cells);
 #endif
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,

@@ -19,6 +19,7 @@
 #include "strata/kernels/kv_stream.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <cmath>
 #include <cstdio>
@@ -1347,6 +1348,237 @@ void test_kv_stream(const Weights& W, Ours& o) {
     scratch_destroy(sc);
 }
 
+// FIX D1 (mode `hc`, also part of the full run): the fused wide-stream kernels against the two-kernel order, bit for bit
+// (T 1, 3, 7, 64, 4096; prebaked and raw parameters; with and without the extra update), then each kernel's card time and
+// achieved bandwidth at T 4096 (20 back-to-back launches after a warm-up).
+void test_hc(bool timing) {
+    constexpr int H = 3072, R = 3;
+    const float eps = 1e-5f, mf = 0.5f;
+    const int Ts[] = {1, 3, 7, 64, 4096};
+    const int Tmax = 4096;
+    const size_t NS = (size_t) Tmax * R * H, NO = (size_t) Tmax * H;
+    float* s0 = rf32(NS, 0.0f, 2.0f);
+    float* sa = dalloc<float>(NS);
+    float* sb = dalloc<float>(NS);
+    uint16_t* upd = rbf(NO, 0.0f, 1.0f);
+    uint16_t* ext = rbf(NO, 0.0f, 1.0f);
+    uint16_t* nwa = rbf(H, 1.0f, 0.3f);
+    uint16_t* nwb = rbf(H, 1.0f, 0.3f);
+    float* pr = rf32(3, 0.4f, 0.3f);
+    float* pr2 = rf32(3, 0.4f, 0.3f);
+    float* pw = rf32(3, 0.8f, 0.3f);
+    float* pret = rf32(3, 0.9f, 0.1f);
+    uint16_t *oa = dalloc<uint16_t>(NO), *ob = dalloc<uint16_t>(NO), *fa = dalloc<uint16_t>(NO), *fb = dalloc<uint16_t>(NO);
+    auto same = [&](const char* name, const void* x, const void* y, size_t bytes) {
+        std::vector<uint8_t> hx((size_t) bytes), hy((size_t) bytes);
+        CK(cudaStreamSynchronize(g_st));
+        CK(cudaMemcpy(hx.data(), x, bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hy.data(), y, bytes, cudaMemcpyDeviceToHost));
+        const bool ok = std::memcmp(hx.data(), hy.data(), (size_t) bytes) == 0;
+        std::printf("%s  %s\n", ok ? "PASS" : "FAIL", name);
+        if (!ok) ++g_fail;
+    };
+    for (int T : Ts)
+        for (int pb = 0; pb < 2; ++pb) {
+            char nm[160];
+            // read2 == read(a) ; read(b)
+            nk::nc_wide_read_rmsnorm(s0, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, pb, nullptr);
+            nk::nc_wide_read_rmsnorm(s0, pr2, (const bf*) nwb, (bf*) ob, T, H, R, eps, g_st, pb, nullptr);
+            nk::nc_wide_read2_rmsnorm(s0, pr, (const bf*) nwa, (bf*) fa, pr2, (const bf*) nwb, (bf*) fb, T, H, eps, g_st, pb);
+            std::snprintf(nm, sizeof nm, "hc read2 T=%d prebaked=%d: out a", T, pb); same(nm, oa, fa, (size_t) T * H * 2);
+            std::snprintf(nm, sizeof nm, "hc read2 T=%d prebaked=%d: out b", T, pb); same(nm, ob, fb, (size_t) T * H * 2);
+            for (int ex = 0; ex < 2; ++ex) {
+                dset(sa, s0, (size_t) T * R * H);
+                dset(sb, s0, (size_t) T * R * H);
+                nk::nc_wide_write(sa, (const bf*) upd, ex ? (const bf*) ext : nullptr, pw, pret, mf, T, H, R, g_st, pb);
+                nk::nc_wide_read_rmsnorm(sa, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, pb, nullptr);
+                nk::nc_wide_write_read(sb, (const bf*) upd, ex ? (const bf*) ext : nullptr, pw, pret, mf, pr, (const bf*) nwa, (bf*) fa, T, H, eps,
+                                       g_st, pb);
+                std::snprintf(nm, sizeof nm, "hc write_read T=%d prebaked=%d extra=%d: streams", T, pb, ex); same(nm, sa, sb, (size_t) T * R * H * 4);
+                std::snprintf(nm, sizeof nm, "hc write_read T=%d prebaked=%d extra=%d: out", T, pb, ex); same(nm, oa, fa, (size_t) T * H * 2);
+            }
+        }
+    if (timing) {
+        const int T = Tmax, reps = 20;
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        auto run = [&](const char* name, double bytes_per_tok, const std::function<void()>& f) {
+            f(); f();
+            CK(cudaEventRecord(e0, g_st));
+            for (int i = 0; i < reps; ++i) f();
+            CK(cudaEventRecord(e1, g_st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            const double per = ms / reps;
+            std::printf("hc time T=%d %-34s %8.3f ms  %7.1f GB/s\n", T, name, per, bytes_per_tok * T / (per * 1e6));
+        };
+        const double S = (double) R * H * 4, O = (double) H * 2;
+        dset(sa, s0, NS);
+        run("read (old)", S + O, [&] { nk::nc_wide_read_rmsnorm(sa, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, true, nullptr); });
+        run("write (old)", 2 * S + O, [&] { nk::nc_wide_write(sa, (const bf*) upd, nullptr, pw, pret, mf, T, H, R, g_st, true); });
+        run("write + extra (old)", 2 * S + 2 * O, [&] { nk::nc_wide_write(sa, (const bf*) upd, (const bf*) ext, pw, pret, mf, T, H, R, g_st, true); });
+        run("read2 (new)", S + 2 * O, [&] { nk::nc_wide_read2_rmsnorm(sa, pr, (const bf*) nwa, (bf*) fa, pr2, (const bf*) nwb, (bf*) fb, T, H, eps, g_st, true); });
+        run("write_read (new)", 2 * S + 2 * O, [&] { nk::nc_wide_write_read(sa, (const bf*) upd, nullptr, pw, pret, mf, pr, (const bf*) nwa, (bf*) fa, T, H, eps, g_st, true); });
+        run("read ; read (old pair of read2)", 2 * (S + O), [&] {
+            nk::nc_wide_read_rmsnorm(sa, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, true, nullptr);
+            nk::nc_wide_read_rmsnorm(sa, pr2, (const bf*) nwb, (bf*) ob, T, H, R, eps, g_st, true, nullptr); });
+        run("write ; read (old pair of write_read)", 3 * S + 2 * O, [&] {
+            nk::nc_wide_write(sa, (const bf*) upd, nullptr, pw, pret, mf, T, H, R, g_st, true);
+            nk::nc_wide_read_rmsnorm(sa, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, true, nullptr); });
+        // block_mix's routing save (3 D2D copies): does cudaMemcpyAsync D2D return at once behind queued work, and its card time
+        {
+            const size_t lat = (size_t) T * 768 * 2, ids = (size_t) T * 10 * 4;
+            uint8_t *a = dalloc<uint8_t>(lat), *b = dalloc<uint8_t>(lat), *c = dalloc<uint8_t>(ids), *d = dalloc<uint8_t>(ids);
+            CK(cudaStreamSynchronize(g_st));
+            for (int i = 0; i < 20; ++i) nk::nc_wide_read_rmsnorm(sa, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, true, nullptr);
+            auto h0 = std::chrono::steady_clock::now();
+            CK(cudaEventRecord(e0, g_st));
+            CK(cudaMemcpyAsync(b, a, lat, cudaMemcpyDeviceToDevice, g_st));
+            CK(cudaMemcpyAsync(d, c, ids, cudaMemcpyDeviceToDevice, g_st));
+            CK(cudaMemcpyAsync(d, c, ids, cudaMemcpyDeviceToDevice, g_st));
+            CK(cudaEventRecord(e1, g_st));
+            auto h1 = std::chrono::steady_clock::now();
+            CK(cudaEventSynchronize(e1));
+            auto h2 = std::chrono::steady_clock::now();
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            std::printf("hc save copies: host %.3f ms for the 3 cudaMemcpyAsync D2D behind ~20 queued reads (until done %.3f ms); card %.3f ms\n",
+                        std::chrono::duration<double, std::milli>(h1 - h0).count(), std::chrono::duration<double, std::milli>(h2 - h0).count(), ms);
+            // the stall a D2D copy may put between two kernels: (read ; 3 copies ; read) x 20 against (read ; read) x 20, card time
+            auto seq = [&](int mode) {
+                CK(cudaStreamSynchronize(g_st));
+                CK(cudaEventRecord(e0, g_st));
+                for (int i = 0; i < 20; ++i) {
+                    nk::nc_wide_read_rmsnorm(sa, pr, (const bf*) nwa, (bf*) oa, T, H, R, eps, g_st, true, nullptr);
+                    if (mode == 1) {
+                        CK(cudaMemcpyAsync(b, a, lat, cudaMemcpyDeviceToDevice, g_st));
+                        CK(cudaMemcpyAsync(d, c, ids, cudaMemcpyDeviceToDevice, g_st));
+                        CK(cudaMemcpyAsync(d, c, ids, cudaMemcpyDeviceToDevice, g_st));
+                    }
+                    nk::nc_wide_read_rmsnorm(sa, pr2, (const bf*) nwb, (bf*) ob, T, H, R, eps, g_st, true, nullptr);
+                }
+                CK(cudaEventRecord(e1, g_st));
+                CK(cudaEventSynchronize(e1));
+                float t = 0;
+                CK(cudaEventElapsedTime(&t, e0, e1));
+                return t / 20;
+            };
+            (void) seq(0); (void) seq(1);
+            const float t0 = seq(0), t1 = seq(1);
+            std::printf("hc save copies between two kernels: %.3f ms per (read ; read), %.3f ms per (read ; 3 D2D copies ; read): +%.3f ms\n",
+                        t0, t1, t1 - t0);
+            for (void* q : {(void*) a, (void*) b, (void*) c, (void*) d}) CK(cudaFree(q));
+        }
+        CK(cudaEventDestroy(e0));
+        CK(cudaEventDestroy(e1));
+    }
+    CK(cudaStreamSynchronize(g_st));
+    for (void* p : {(void*) s0, (void*) sa, (void*) sb, (void*) upd, (void*) ext, (void*) nwa, (void*) nwb, (void*) pr, (void*) pr2, (void*) pw,
+                    (void*) pret, (void*) oa, (void*) ob, (void*) fa, (void*) fb})
+        CK(cudaFree(p));
+}
+
+// FIX E1 (mode `e1`, also part of the full run): (a) the GDP WY prefill with the register-tiled products against the 16x16 kernel,
+// state and output bit for bit (T 1000 / 4096: a tail step and full steps); (b) the GDP in-projection's split epilogue against the
+// product into the fused buffer + nc_split_6_bf16, the six buffers bit for bit (T 2 / 5 / 8 on native_mmvq, 64 / 1000 on the WMMA GEMM).
+void test_e1(Scratch& sc, bool timing) {
+    constexpr int NH = 24;
+    for (int T : {1000, 4096}) {
+        uint16_t* q = rbf((size_t) T * NH * 128, 0.0f, 1.0f);
+        uint16_t* k = rbf((size_t) T * 3 * NH * 128, 0.0f, 1.0f);
+        uint16_t* v = rbf((size_t) T * 3 * NH * 64, 0.0f, 1.0f);
+        uint16_t* dr = rbf((size_t) T * NH, 0.0f, 2.0f);
+        uint16_t* br = rbf((size_t) T * 3 * NH, 0.0f, 2.0f);
+        float* alog = rf32(NH, -0.5f, 0.3f);
+        float* dtb = rf32(NH, 0.0f, 0.5f);
+        float* st0 = rf32((size_t) NH * 64 * 128, 0.0f, 0.1f);
+        float *sa = dalloc<float>((size_t) NH * 64 * 128), *sb = dalloc<float>((size_t) NH * 64 * 128);
+        uint16_t *oa = dalloc<uint16_t>((size_t) T * NH * 64), *ob = dalloc<uint16_t>((size_t) T * NH * 64);
+        const size_t ws = (size_t) 2 * 4096 * (12288 + 3072) * 2;   // the prompt scratch's deq at chunk 4096 (252 MB)
+        void* w = dalloc<uint8_t>(ws);
+        float ms[2] = {0, 0};
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        for (int rt = 0; rt < 2; ++rt) {
+            nk::nano_wy_rt_set(rt);
+            float* st = rt ? sb : sa;
+            uint16_t* o = rt ? ob : oa;
+            dset(st, st0, (size_t) NH * 64 * 128);
+            CK(cudaEventRecord(e0, g_st));
+            const bool ok = nk::nc_gdp_wy_prefill((cublasHandle_t) sc.blas, w, ws, (const bf*) q, (const bf*) k, (const bf*) v, (const bf*) dr,
+                                                  (const bf*) br, alog, dtb, st, (bf*) o, T, NH, -1e30f, g_st, true, true);
+            CK(cudaEventRecord(e1, g_st));
+            CK(cudaEventSynchronize(e1));
+            CK(cudaEventElapsedTime(&ms[rt], e0, e1));
+            if (!ok) { std::printf("FAIL  e1 wy T=%d rt=%d: nc_gdp_wy_prefill refused\n", T, rt); ++g_fail; }
+        }
+        nk::nano_wy_rt_set(-1);
+        auto same = [&](const char* what, const void* x, const void* y, size_t bytes) {
+            std::vector<uint8_t> hx(bytes), hy(bytes);
+            CK(cudaMemcpy(hx.data(), x, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hy.data(), y, bytes, cudaMemcpyDeviceToHost));
+            const bool okk = std::memcmp(hx.data(), hy.data(), bytes) == 0;
+            std::printf("%s  e1 wy T=%d %s (16x16 %.2f ms, register tile %.2f ms)\n", okk ? "PASS" : "FAIL", T, what, ms[0], ms[1]);
+            if (!okk) ++g_fail;
+        };
+        same("state", sa, sb, (size_t) NH * 64 * 128 * 4);
+        same("output", oa, ob, (size_t) T * NH * 64 * 2);
+        if (timing && T == 4096)   // NCX_WY_PROF=1 (through WSLENV): the per-kernel times of 28 calls each, 16x16 then register tile
+            for (int rt = 0; rt < 2; ++rt) {
+                nk::nano_wy_rt_set(rt);
+                for (int i = 0; i < 28; ++i)
+                    (void) nk::nc_gdp_wy_prefill((cublasHandle_t) sc.blas, w, ws, (const bf*) q, (const bf*) k, (const bf*) v, (const bf*) dr,
+                                                 (const bf*) br, alog, dtb, sb, (bf*) ob, T, NH, -1e30f, g_st, true, true);
+                CK(cudaStreamSynchronize(g_st));
+                std::printf("(above: register tile %d)\n", rt);
+            }
+        nk::nano_wy_rt_set(-1);
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        for (void* p : {(void*) q, (void*) k, (void*) v, (void*) dr, (void*) br, (void*) alog, (void*) dtb, (void*) st0, (void*) sa, (void*) sb,
+                        (void*) oa, (void*) ob, w}) CK(cudaFree(p));
+    }
+    // (b) the split epilogue
+    const int d[6] = {kGdpQ, kGdpK, kGdpV, kGdpO, kGdpVHeads, kGdpBeta};
+    int N = 0;
+    for (int x : d) N += x;
+    const int K = kHidden, TM = 1000;
+    QMat wq = rq8(N, K);
+    nk::NcLinearWeight lw; lw.qtype = nk::NcQuantType::Q8_0; lw.raw = (uint8_t*) wq.d; lw.N = N; lw.K = K;
+    nk::NanoLinBufs b;
+    b.deq = (bf*) sc.deq; b.deq_elems = sc.deq_elems; b.f32 = sc.lin_f32; b.f32_elems = sc.lin_f32_elems; b.xq = sc.lin_xq; b.xq_bytes = sc.lin_xq_bytes;
+    uint16_t* x = rbf((size_t) TM * K, 0.0f, 1.0f);
+    uint16_t* fused = dalloc<uint16_t>((size_t) TM * N);
+    uint16_t *ra[6], *rb[6];
+    for (int i = 0; i < 6; ++i) { ra[i] = dalloc<uint16_t>((size_t) TM * d[i]); rb[i] = dalloc<uint16_t>((size_t) TM * d[i]); }
+    nk::nano_linear_set_mode(1);
+    for (int T : {2, 5, 8, 64, 1000}) {
+        if (T > sc.max_T) continue;
+        const bool ok1 = nk::nano_q8_linear((const bf*) x, lw, (bf*) fused, nullptr, T, b, g_st);
+        nk::nc_split_6_bf16((const bf*) fused, (bf*) ra[0], d[0], (bf*) ra[1], d[1], (bf*) ra[2], d[2], (bf*) ra[3], d[3], (bf*) ra[4], d[4],
+                            (bf*) ra[5], d[5], T, g_st);
+        nk::NanoSplit6 sp{{(bf*) rb[0], (bf*) rb[1], (bf*) rb[2], (bf*) rb[3], (bf*) rb[4], (bf*) rb[5]}, {d[0], d[1], d[2], d[3], d[4], d[5]}};
+        const bool ok2 = nk::nano_q8_linear((const bf*) x, lw, (bf*) fused, nullptr, T, b, g_st, false, &sp);
+        if (!ok1 || !ok2) { std::printf("FAIL  e1 split T=%d: nano_q8_linear refused (%d %d)\n", T, (int) ok1, (int) ok2); ++g_fail; continue; }
+        CK(cudaStreamSynchronize(g_st));
+        bool okk = true;
+        for (int i = 0; i < 6; ++i) {
+            std::vector<uint8_t> ha((size_t) T * d[i] * 2), hb((size_t) T * d[i] * 2);
+            CK(cudaMemcpy(ha.data(), ra[i], ha.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hb.data(), rb[i], hb.size(), cudaMemcpyDeviceToHost));
+            okk = okk && std::memcmp(ha.data(), hb.data(), ha.size()) == 0;
+        }
+        std::printf("%s  e1 split epilogue T=%d: the six buffers\n", okk ? "PASS" : "FAIL", T);
+        if (!okk) ++g_fail;
+    }
+    nk::nano_linear_set_mode(-1);
+    CK(cudaStreamSynchronize(g_st));
+    CK(cudaFree(x)); CK(cudaFree(fused)); CK(cudaFree((void*) wq.d));
+    for (int i = 0; i < 6; ++i) { CK(cudaFree(ra[i])); CK(cudaFree(rb[i])); }
+    (void) timing;
+}
+
 int main(int argc, char** argv) {
     int dev = argc > 1 ? std::atoi(argv[1]) : 0;
     // the live Qwen4 config's switch for the prompt GEMMs (Gemm::bf16 / nano_q8_linear read it once)
@@ -1356,6 +1588,11 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, dev));
     std::printf("nano_parity: device %d (%s, %s), sm %d\n", dev, prop.name, prop.gcnArchName, nk::nc_device_sm_version(dev));
+    if (argc > 2 && std::strcmp(argv[2], "hc") == 0) {
+        test_hc(true);
+        std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     Ours o;
     std::string err;
     constexpr int kMaxT = 1024;
@@ -1366,6 +1603,11 @@ int main(int argc, char** argv) {
     if (!o.runner) { std::printf("%s\n", err.c_str()); return 2; }
     CK(cudaMalloc(&o.replay, (size_t) 16 * kGdpReplay.bytes_per_row()));
     CK(cudaStreamSynchronize(g_st));
+    if (argc > 2 && std::strcmp(argv[2], "e1") == 0) {
+        test_e1(o.sc, true);
+        std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && std::strcmp(argv[2], "dsa") == 0) {
         test_dsa_prompt();
         std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
@@ -1402,6 +1644,8 @@ int main(int argc, char** argv) {
     nk::nano_linear_set_mode(-1);
     if (only_lin) { CK(cudaStreamSynchronize(g_st)); std::printf("nano_parity: %s (%d failed)\n", g_fail ? "FAIL" : "ALL PASS", g_fail); return g_fail ? 1 : 0; }
     g_tol = true;
+    test_hc(false);
+    test_e1(o.sc, false);
     test_blocks(W, o);
     test_mtp(W, o);
     test_head(o);

@@ -40,6 +40,8 @@ namespace strata::nano::nk {
 // ---- UP nc_kernels.cu:19-48
 // ---- Runtime per-device SM capability cache ----
 static int g_dev_sm_cache[32] = {};
+NcStampFn g_nc_stamp = nullptr;
+thread_local NcStampFn g_nc_stamp_tl = nullptr;
 
 int nc_device_sm_version(int dev_id) {
     if (dev_id >= 0 && dev_id < 32 && g_dev_sm_cache[dev_id] != 0) {
@@ -443,6 +445,173 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
     upd(st0, r0, w0);
     upd(st1, r1, w1);
     upd(st2, r2, w2);
+}
+
+// FIX D1 (STRATA_NANO_HC_FUSE): two passes over the same 36 KiB of streams per token made one.  Every value is computed with
+// k_wide_read_rmsnorm_v4's / k_wide_write_v4's own operations in their order (one block of 256 threads per token, thread i the
+// float4s i + 256 k, the same sum of squares and block reduction), so the outputs are those kernels' bits; only the streams
+// are read once instead of twice.  tests/nano/nano_parity.cu mode `hc` checks both bit for bit against the two-kernel order.
+// - read2: the MoE side's read (router input) and the mixer's read of the same pre-mixer streams
+// - write_read: a block's write (update [+ extra]) and the next read of the streams it wrote
+__device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq, const uint2 (&wreg)[6], __nv_bfloat16* out,
+                                              int t, int H, int H4, float eps, float* s_warp, int tid) {
+    sumsq = warp_reduce_sum(sumsq);
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[8] = rsqrtf(total / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[8];
+    uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 wbits = wreg[k];
+            float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
+            float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
+            float4 m = xr[k];
+            uint2 ob;
+            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
+            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            out4[i] = ob;
+        }
+    }
+}
+
+__device__ __forceinline__ float4 hc_mix(float4 a, float4 b, float4 c, float f0, float f1, float f2, float& sumsq) {
+    float4 m;
+    m.x = d_bf16_round(fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
+    m.y = d_bf16_round(fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
+    m.z = d_bf16_round(fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
+    m.w = d_bf16_round(fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
+    sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
+    return m;
+}
+
+__global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __restrict__ streams,
+                                        const float* __restrict__ read_a, const __nv_bfloat16* __restrict__ norm_a,
+                                        __nv_bfloat16* __restrict__ out_a,
+                                        const float* __restrict__ read_b, const __nv_bfloat16* __restrict__ norm_b,
+                                        __nv_bfloat16* __restrict__ out_b, int H, float eps, bool prebaked) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    __shared__ float s_warp[2][9];
+    const float a0 = prebaked ? read_a[0] : d_sigmoid(read_a[0]);
+    const float a1 = prebaked ? read_a[1] : d_sigmoid(read_a[1]);
+    const float a2 = prebaked ? read_a[2] : d_sigmoid(read_a[2]);
+    const float b0 = prebaked ? read_b[0] : d_sigmoid(read_b[0]);
+    const float b1 = prebaked ? read_b[1] : d_sigmoid(read_b[1]);
+    const float b2 = prebaked ? read_b[2] : d_sigmoid(read_b[2]);
+    const uint2* nwa = reinterpret_cast<const uint2*>(norm_a);
+    const uint2* nwb = reinterpret_cast<const uint2*>(norm_b);
+    uint2 wa[6], wb[6];
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int i = tid + k * 256;
+        wa[k] = (i < H4) ? nwa[i] : make_uint2(0u, 0u);
+        wb[k] = (i < H4) ? nwb[i] : make_uint2(0u, 0u);
+    }
+    const float4* st0 = reinterpret_cast<const float4*>(streams + (int64_t)t * 3 * H);
+    const float4* st1 = st0 + H4;
+    const float4* st2 = st1 + H4;
+    float4 xa[6], xb[6];
+    float sa = 0.0f, sb = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            const float4 a = st0[i], b = st1[i], c = st2[i];
+            xa[k] = hc_mix(a, b, c, a0, a1, a2, sa);
+            xb[k] = hc_mix(a, b, c, b0, b1, b2, sb);
+        }
+    }
+    hc_norm_store(xa, sa, wa, out_a, t, H, H4, eps, s_warp[0], tid);
+    hc_norm_store(xb, sb, wb, out_b, t, H, H4, eps, s_warp[1], tid);
+}
+
+__global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ streams,
+                                     const __nv_bfloat16* __restrict__ update,
+                                     const __nv_bfloat16* __restrict__ extra_update,
+                                     const float* __restrict__ write_param,
+                                     const float* __restrict__ ret_param, float max_forget,
+                                     const float* __restrict__ read_param, const __nv_bfloat16* __restrict__ norm_w,
+                                     __nv_bfloat16* __restrict__ out, int H, float eps, bool prebaked) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    __shared__ float s_warp[9];
+    const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
+    const float w1 = prebaked ? write_param[1] : (2.0f * d_sigmoid(write_param[1]));
+    const float w2 = prebaked ? write_param[2] : (2.0f * d_sigmoid(write_param[2]));
+    const float r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[0]));
+    const float r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[1]));
+    const float r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
+    const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
+    const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
+    const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+    uint2 wreg[6];
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int i = tid + k * 256;
+        wreg[k] = (i < H4) ? nw4[i] : make_uint2(0u, 0u);
+    }
+    float4* st0 = reinterpret_cast<float4*>(streams + (int64_t)t * 3 * H);
+    float4* st1 = st0 + H4;
+    float4* st2 = st1 + H4;
+    float4 xr[6];
+    float sumsq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            const int64_t idx = (int64_t)t * H4 + i;
+            uint2 u = reinterpret_cast<const uint2*>(update)[idx];
+            float2 u01 = nc_bf162_to_f32x2_dev(u.x);
+            float2 u23 = nc_bf162_to_f32x2_dev(u.y);
+            if (extra_update != nullptr) {
+                uint2 e = reinterpret_cast<const uint2*>(extra_update)[idx];
+                float2 e01 = nc_bf162_to_f32x2_dev(e.x);
+                float2 e23 = nc_bf162_to_f32x2_dev(e.y);
+                u01.x += e01.x; u01.y += e01.y;
+                u23.x += e23.x; u23.y += e23.y;
+            }
+            auto upd = [&](float4* ptr, float rf, float wf) {
+                float4 s = ptr[i];
+                s.x = fmaf(s.x, rf, wf * u01.x);
+                s.y = fmaf(s.y, rf, wf * u01.y);
+                s.z = fmaf(s.z, rf, wf * u23.x);
+                s.w = fmaf(s.w, rf, wf * u23.y);
+                ptr[i] = s;
+                return s;
+            };
+            const float4 a = upd(st0, r0, w0);
+            const float4 b = upd(st1, r1, w1);
+            const float4 c = upd(st2, r2, w2);
+            xr[k] = hc_mix(a, b, c, f0, f1, f2, sumsq);
+        }
+    }
+    hc_norm_store(xr, sumsq, wreg, out, t, H, H4, eps, s_warp, tid);
+}
+
+bool nc_wide_fuse_ok(int H, int R) { return R == 3 && (H & 3) == 0 && H <= 6144; }
+
+void nc_wide_read2_rmsnorm(const float* streams, const float* read_a, const __nv_bfloat16* norm_a, __nv_bfloat16* out_a,
+                           const float* read_b, const __nv_bfloat16* norm_b, __nv_bfloat16* out_b,
+                           int T, int H, float eps, cudaStream_t stream, bool prebaked) {
+    k_wide_read2_rmsnorm_v4<<<T, 256, 0, stream>>>(streams, read_a, norm_a, out_a, read_b, norm_b, out_b, H, eps, prebaked);
+}
+
+void nc_wide_write_read(float* streams, const __nv_bfloat16* update, const __nv_bfloat16* extra_update, const float* d_write_param,
+                        const float* d_ret_param, float max_forget, const float* d_read_param, const __nv_bfloat16* norm_w,
+                        __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, bool prebaked) {
+    k_wide_write_read_v4<<<T, 256, 0, stream>>>(streams, update, extra_update, d_write_param, d_ret_param, max_forget, d_read_param,
+                                               norm_w, out, H, eps, prebaked);
 }
 
 __global__ void k_wide_write(float* __restrict__ streams,
@@ -1606,6 +1775,96 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm_f64(const __nv_bfloat16* 
     }
 }
 
+// FIX E1 (STRATA_NANO_WY_RT, default on): the batched FP32 product of the GDP WY steps with a register tile, (16 TM) x (16 TN)
+// outputs a block, TM x TN a thread (rows tm + 16 i, columns tn + 16 j).  Every output is k_nano_f32_gemm's: the products of a
+// 16-wide k slice summed by fmaf in ascending k from 0, the slices' sums added to the output in ascending order, then C (+)= it.
+template <int TM, int TN>
+__global__ void __launch_bounds__(256) k_nano_f32_gemm_rt(const float* __restrict__ A, int lda, long long sA, const float* __restrict__ B,
+                                                          int ldb, long long sB, bool trB, float* __restrict__ C, int ldc, long long sC,
+                                                          int M, int N, int K, bool add) {
+    constexpr int BM = 16 * TM, BN = 16 * TN;
+    __shared__ float As[16][BM + 1], Bs[16][BN + 1];   // [k][m], [k][n]
+    const int z = blockIdx.z;
+    A += (long long) z * sA; B += (long long) z * sB; C += (long long) z * sC;
+    const int tid = threadIdx.x, tn = tid & 15, tm = tid >> 4;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    float acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        for (int i = tid; i < 16 * BM; i += 256) {   // A tile: BM rows x 16 k (k fastest: coalesced rows)
+            const int r = i >> 4, kk = i & 15, m = m0 + r, k = k0 + kk;
+            As[kk][r] = (m < M && k < K) ? A[(long long) m * lda + k] : 0.0f;
+        }
+        for (int i = tid; i < 16 * BN; i += 256) {
+            int kk, c;
+            if (trB) { c = i >> 4; kk = i & 15; } else { kk = i / BN; c = i - kk * BN; }
+            const int n = n0 + c, k = k0 + kk;
+            Bs[kk][c] = (n < N && k < K) ? (trB ? B[(long long) n * ldb + k] : B[(long long) k * ldb + n]) : 0.0f;
+        }
+        __syncthreads();
+        const int kk_end = min(16, K - k0);
+        float part[TM][TN];
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j) part[i][j] = 0.0f;
+        for (int kk = 0; kk < kk_end; ++kk) {
+            float a[TM], b[TN];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) a[i] = As[kk][tm + 16 * i];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) b[j] = Bs[kk][tn + 16 * j];
+#pragma unroll
+            for (int i = 0; i < TM; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) part[i][j] = fmaf(a[i], b[j], part[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j) acc[i][j] += part[i][j];
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int m = m0 + tm + 16 * i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int n = n0 + tn + 16 * j;
+            if (n < N) { float* c = C + (long long) m * ldc + n; *c = add ? *c + acc[i][j] : acc[i][j]; }
+        }
+    }
+}
+
+static int g_wy_rt_force = -1;   // nano_wy_rt_set (tests)
+void nano_wy_rt_set(int mode) { g_wy_rt_force = mode; }
+static bool nano_wy_rt_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_WY_RT"); return e == nullptr || e[0] != '0'; }();
+    return g_wy_rt_force >= 0 ? g_wy_rt_force != 0 : on;
+}
+
+// FIX E1: the register-tiled product where the shape fits whole tiles (the WY steps' 128 x 96 x 128 and 96 x 192 x 96); false: not taken
+static bool nano_f32_gemm_rt(const float* A, int lda, long long sA, const float* B, int ldb, long long sB, bool trB, float* C, int ldc,
+                             long long sC, int M, int N, int K, bool add, int batch, cudaStream_t st) {
+    if (!nano_wy_rt_env()) return false;
+    const int tm = M % 64 == 0 ? 4 : M % 32 == 0 ? 2 : 0, tn = N % 64 == 0 ? 4 : N % 32 == 0 ? 2 : 0;
+    if (tm == 0 || tn == 0) return false;
+    for (int b0 = 0; b0 < batch; b0 += 65535) {
+        const int nb = std::min(65535, batch - b0);
+        const dim3 g((unsigned) (N / (16 * tn)), (unsigned) (M / (16 * tm)), (unsigned) nb);
+        const float* a = A + (long long) b0 * sA; const float* b = B + (long long) b0 * sB; float* c = C + (long long) b0 * sC;
+        if (tm == 4 && tn == 4) k_nano_f32_gemm_rt<4, 4><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
+        else if (tm == 4) k_nano_f32_gemm_rt<4, 2><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
+        else if (tn == 4) k_nano_f32_gemm_rt<2, 4><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
+        else k_nano_f32_gemm_rt<2, 2><<<g, 256, 0, st>>>(a, lda, sA, b, ldb, sB, trB, c, ldc, sC, M, N, K, add);
+    }
+    return true;
+}
+
 template <typename TA>
 static void nano_f32_gemm(const TA* A, int lda, long long sA, const float* B, int ldb, long long sB, bool trB, float* C, int ldc,
                           long long sC, int M, int N, int K, bool add, int batch, cudaStream_t st) {
@@ -2633,7 +2892,8 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
             cudaFree(ref);
             return CUBLAS_STATUS_SUCCESS;
         }
-        nano_f32_gemm<float>(A, lda, stride, Bp, ldb, state ? 8192LL : stride, tr, C, ldc, stride, M, N, K, add, batch, stream);
+        if (!nano_f32_gemm_rt(A, lda, stride, Bp, ldb, state ? 8192LL : stride, tr, C, ldc, stride, M, N, K, add, batch, stream))
+            nano_f32_gemm<float>(A, lda, stride, Bp, ldb, state ? 8192LL : stride, tr, C, ldc, stride, M, N, K, add, batch, stream);
         return cudaPeekAtLastError() == cudaSuccess ? CUBLAS_STATUS_SUCCESS : (cublasStatus_t) 1;
     };
 
@@ -2653,16 +2913,20 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         static double pacc[5] = {0, 0, 0, 0, 0};
         static int pcalls = 0;
         if (wyprof) { if (!pe[0]) for (auto& e : pe) cudaEventCreate(&e); cudaEventRecord(pe[0], stream); }
+        nc_stamp(70, stream);
         k_gdp_wy_prepare<<<dim3(32, count), 128, 0, stream>>>(
             q_sub, k_sub, v_sub, d_sub, b_sub, A_log, dt_bias, blocks,
             sub_T, n_heads, decay_lower_bound, neg_exp_a_prebaked, hh_outer);
         if (wyprof) cudaEventRecord(pe[1], stream);
 
+        nc_stamp(71, stream);
         GdpWyBlock* z = blocks;
         if (mm(128, 96, 128, &z->qk[0][0], 128, &z->qk[0][0], 128, &z->gram[0][0], 96, count, true, false, false) != CUBLAS_STATUS_SUCCESS)
             return false;
         if (wyprof) cudaEventRecord(pe[2], stream);
+        nc_stamp(72, stream);
         k_gdp_wy_factor<<<count, 256, 0, stream>>>(z);
+        nc_stamp(73, stream);
         if (wyprof) cudaEventRecord(pe[3], stream);
         if (mm(96, 192, 96, &z->gram[0][0], 96, &z->rhs[0][0], 192, &z->wu[0][0], 192, count, false, false, false) != CUBLAS_STATUS_SUCCESS)
             return false;
@@ -2694,8 +2958,10 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
             cudaMemcpyAsync(chk_state, ssm_state, st_elems * 4, cudaMemcpyDeviceToDevice, stream);
             launch_seq(chk_state, chk_out);
         }
+        nc_stamp(74, stream);
         if (seq_mode && !seq_check) {
             launch_seq(ssm_state, o_sub);
+            nc_stamp(75, stream);
         } else
         for (int start = 0; start < sub_T; start += 32, z += n_heads) {
             if (mm(128, 64, 128, &z->wu[0][0], 192, ssm_state, 128, &z->wu[0][0] + 128, 192, n_heads, true, true, true) != CUBLAS_STATUS_SUCCESS)
@@ -5183,6 +5449,24 @@ __global__ void k_nano_f32_to_bf16_2d(const float* __restrict__ in, int64_t ldi,
     if (c < cols && r < rows) out[(int64_t) r * ldo + c] = nc_f32_to_bf16_dev(in[(int64_t) r * ldi + c]);
 }
 
+// FIX E1: k_nano_f32_to_bf16_2d's conversion, each column into its split buffer (row r0 + r, column c0 + c of the [T][N] product)
+__global__ void k_nano_f32_to_bf16_split(const float* __restrict__ in, int64_t ldi, NanoSplit6 sp, int r0, int c0, int rows, int cols) {
+    const int c = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int r = (int) blockIdx.y;
+    if (c >= cols || r >= rows) return;
+    int col = c0 + c, i = 0;
+    while (i < 5 && col >= sp.d[i]) { col -= sp.d[i]; ++i; }
+    sp.o[i][(int64_t) (r0 + r) * sp.d[i] + col] = nc_f32_to_bf16_dev(in[(int64_t) r * ldi + c]);
+}
+
+static void nano_f32_rows_to_split(const float* in, int64_t ldi, const NanoSplit6& sp, int r0, int c0, int rows, int cols, cudaStream_t st) {
+    for (int a = 0; a < rows; a += 65535) {
+        const int rr = std::min(65535, rows - a);
+        k_nano_f32_to_bf16_split<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rr), 256, 0, st>>>(in + (int64_t) a * ldi, ldi, sp, r0 + a,
+                                                                                                         c0, rr, cols);
+    }
+}
+
 void nano_f32_rows_to_bf16(const float* in, int64_t ldi, __nv_bfloat16* out, int64_t ldo, int rows, int cols, cudaStream_t st) {
     for (int r0 = 0; r0 < rows; r0 += 65535) {
         const int rr = std::min(65535, rows - r0);
@@ -5214,7 +5498,7 @@ void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_
 }
 
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
-                    cudaStream_t stream, bool xq_ready) {
+                    cudaStream_t stream, bool xq_ready, const NanoSplit6* split) {
     if (W.qtype != NcQuantType::Q8_0 || W.raw == nullptr || g_nano_lin_mode == 0 || T < 1) return false;
     const int N = W.N, K = W.K;
     if (K % 32 != 0) return false;
@@ -5230,7 +5514,10 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
             std::fprintf(stderr, "[nano] native_mmvq (N %d K %d T %d): %s\n", N, K, T, e.what());
             return false;
         }
-        if (Cf == nullptr) nano_f32_rows_to_bf16(y, N, C, N, T, N, stream);
+        if (Cf == nullptr) {
+            if (split != nullptr) nano_f32_rows_to_split(y, N, *split, 0, 0, T, N, stream);
+            else nano_f32_rows_to_bf16(y, N, C, N, T, N, stream);
+        }
         return true;
     }
     if (!(g_nano_lin_mode == 1 || nano_wmma_env())) return false;
@@ -5253,7 +5540,10 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
                 std::abort();
             }
             first = false;
-            if (Cf == nullptr) nano_f32_rows_to_bf16(y, ldy, C + (int64_t) t0 * N + n0, N, tt, n, stream);
+            if (Cf == nullptr) {
+                if (split != nullptr) nano_f32_rows_to_split(y, ldy, *split, t0, (int) n0, tt, n, stream);
+                else nano_f32_rows_to_bf16(y, ldy, C + (int64_t) t0 * N + n0, N, tt, n, stream);
+            }
         }
     }
     return true;
