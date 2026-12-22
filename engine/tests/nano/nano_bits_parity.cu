@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--head")) hg = argv[i + 1]; else if (!std::strcmp(argv[i], "--offset")) ho = std::atoll(argv[i + 1]); else if (!std::strcmp(argv[i], "--h")) hh = argv[i + 1];
     auto part = [&](const char* p) { return only.find(p) != std::string::npos; };
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
-    if (only == "step3kernels" || only == "step3probe") { bad = only == "step3probe" ? nano_step3b_probe() : nano_step3b_kernels(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
+    if (part("step3kernels") || part("step3probe")) { bad = part("step3probe") ? nano_step3b_probe() : nano_step3b_kernels(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     if (only.find("step3") != std::string::npos) { bad = nano_step3_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     std::printf("part step3 not run (the kernels before the rewrite against now): --only step3\n");

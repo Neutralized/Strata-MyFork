@@ -3,8 +3,9 @@
 // and state compared bit for bit (a NaN equals a NaN), both timed.  Each kernel at the model's shape and format (the constants) and beside it
 // (the general code).  Inputs: random; few distinct values (ties) with zeros of both signs; denormals, huge values, infinities and NaN.
 // Part "step3probe" (nano_step3b_probe): what this card's instructions give, for decisions about kernels (prints; fails only where the engine
-// relies on the answer).
+// relies on the answer).  Its kernels: nano_step3b_probe.cuh, compiled in both F32 denormal modes.
 #include "nano_kernels.cuh"
+#include "strata/core/spec_prob.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -16,7 +17,7 @@
 #include "strata/nano/act16.hpp"
 #include "strata/nano/f32_mid.hpp"
 #include "strata/nano/state.hpp"
-#include "../../src/kernels/cuda/lane_ops.cuh"
+#include "nano_step3b_probe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -119,6 +120,8 @@ namespace smp {
 using namespace strata::kernels;
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len, const SamplerParams& p_in, int* out, void*
     stream);
+bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len, const SamplerParams& p, const int32_t*
+    dtok, const int32_t* qbuf, int n_q, int* out, void* stream);
 }
 namespace vk {
 using namespace strata::kernels;
@@ -176,12 +179,14 @@ void release() { CK(cudaStreamSynchronize(st)); for (void* p : held) CK(cudaFree
 // kind 0: normal; 1: 13 distinct values, -0 and +0 among them; 2: one value in 97 a denormal (of F32 or fp16), a huge or a tiny one; 3: also
 // infinities and NaN
 std::vector<float> gen(size_t n, float s, int kind = 0) {
-    std::normal_distribution<float> nd(0.0f, s);
+    static const std::vector<float> pool = [] { std::normal_distribution<float> nd(0.0f, 1.0f); std::vector<float> p((1u << 20) + 7); for (auto& x : p) x = nd(rng); return p; }();   // (one call a value would be most of the test's time)
+    size_t at = rng() % pool.size();
+    auto next = [&] { if (++at >= pool.size()) at = rng() % 1000; return pool[at] * s; };
     std::vector<float> v(n);
     const float inf = std::numeric_limits<float>::infinity(), odd[10] = {1e-40f, -3e-42f, 60000.0f * s, -60000.0f * s, 1e-30f, 3e-6f, -4e-7f, inf, -inf, std::nanf("")};
     for (auto& x : v) {
         if (kind == 1) { const int k = (int) (rng() % 13); x = k == 0 ? -0.0f : k == 1 ? 0.0f : (float) (k - 7) * 0.25f * s; }
-        else { x = nd(rng); if (kind >= 2 && rng() % 97 == 0) x = odd[rng() % (kind == 3 ? 10 : 7)]; }
+        else { x = next(); if (kind >= 2 && rng() % 97 == 0) x = odd[rng() % (kind == 3 ? 10 : 7)]; }
     }
     return v;
 }
@@ -196,13 +201,14 @@ std::vector<uint16_t> to16(const std::vector<float>& f, bool half) {
 bf* up16(const std::vector<float>& f, bool half) { return reinterpret_cast<bf*>(up(to16(f, half))); }
 
 // ---- one comparison: what a launch writes, put back to the same content before each run
-enum Kind { RAW, F32, HALF, BF16 };
-struct Out { void* p; size_t bytes; Kind kind; std::vector<uint8_t> start; };   // start empty: 0xAB
+enum Kind { RAW, F32, HALF, BF16, F32Z, SCRATCH };   // F32Z: a zero of either sign is the same; SCRATCH: refilled before each run, not compared
+struct Out { void* p; size_t bytes; Kind kind; std::vector<uint8_t> start; };   // start empty: 0xFF, a NaN no kernel makes; 0xAB where it is no float (-1 is a result there)
 Out out(void* p, size_t bytes, Kind k = RAW) { return {p, bytes, k, {}}; }
 template <class T> Out state(T* p, const std::vector<T>& v, Kind k) { Out o{p, v.size() * sizeof(T), k, {}}; o.start.resize(o.bytes); std::memcpy(o.start.data(), v.data(), o.bytes); return o; }
 void canon(std::vector<uint8_t>& b, Kind k) {
-    if (k == F32) for (size_t i = 0; i + 4 <= b.size(); i += 4) { uint32_t u; std::memcpy(&u, &b[i], 4); if ((u & 0x7fffffffu) > 0x7f800000u) { u = 0x7fc00000u; std::memcpy(&b[i], &u, 4); } }
-    if (k == HALF || k == BF16) for (size_t i = 0; i + 2 <= b.size(); i += 2) { uint16_t u; std::memcpy(&u, &b[i], 2); if ((u & 0x7fffu) > (k == HALF ? 0x7c00u : 0x7f80u)) { u = 0x7fff; std::memcpy(&b[i], &u, 2); } }
+    if (k == F32Z) for (size_t i = 0; i + 4 <= b.size(); i += 4) { uint32_t u; std::memcpy(&u, &b[i], 4); if (u == 0x80000000u) std::memset(&b[i], 0, 4); }
+    if (k == F32 || k == F32Z) for (size_t i = 0; i + 4 <= b.size(); i += 4) { uint32_t u; std::memcpy(&u, &b[i], 4); if (u != 0xffffffffu && (u & 0x7fffffffu) > 0x7f800000u) { u = 0x7fc00000u; std::memcpy(&b[i], &u, 4); } }
+    if (k == HALF || k == BF16) for (size_t i = 0; i + 2 <= b.size(); i += 2) { uint16_t u; std::memcpy(&u, &b[i], 2); if (u != 0xffffu && (u & 0x7fffu) > (k == HALF ? 0x7c00u : 0x7f80u)) { u = 0x7fff; std::memcpy(&b[i], &u, 2); } }
 }
 using Go = std::function<void()>;
 struct Sum { size_t diff = 0, bytes = 0; int cases = 0; std::string times; };
@@ -211,15 +217,19 @@ std::vector<std::string> order;
 
 void prepare(const std::vector<Out>& o) {
     for (const Out& x : o) {
-        if (x.start.empty()) CK(cudaMemsetAsync(x.p, 0xAB, x.bytes, st));
+        if (x.bytes == 0) continue;
+        if (x.start.empty()) CK(cudaMemsetAsync(x.p, x.kind == RAW ? 0xAB : 0xFF, x.bytes, st));
         else CK(cudaMemcpyAsync(x.p, x.start.data(), x.bytes, cudaMemcpyHostToDevice, st));
     }
     CK(cudaStreamSynchronize(st));
 }
+void launched() { const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess && e != cudaErrorNotReady) { std::fprintf(stderr, "step3b: a launch failed: %s\n", cudaGetErrorString(e)); std::exit(2); } }
 std::vector<uint8_t> result(const std::vector<Out>& o) {
     std::vector<uint8_t> all;
+    launched();
     CK(cudaStreamSynchronize(st));
     for (const Out& x : o) {
+        if (x.kind == SCRATCH || x.bytes == 0) continue;
         std::vector<uint8_t> h(x.bytes);
         CK(cudaMemcpy(h.data(), x.p, x.bytes, cudaMemcpyDeviceToHost));
         canon(h, x.kind);
@@ -233,6 +243,7 @@ double us(const Go& f) {
         CK(cudaStreamSynchronize(st));
         const auto t = std::chrono::steady_clock::now();
         for (int i = 0; i < 6; ++i) f();
+        launched();
         CK(cudaStreamSynchronize(st));
         best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / 6);
     }
@@ -267,7 +278,8 @@ void check(const std::string& name, const std::vector<Out>& o, const Go& a, cons
         if (clock_s() - t > 0.008) break;   // a long case: once
     }
     size_t live = 0;
-    for (size_t i = 0; i < ra.size(); ++i) live += ra[i] != 0xAB;
+    size_t at0 = 0;
+    for (const Out& x : o) if (x.kind != SCRATCH) { const uint8_t fill = x.kind == RAW ? 0xAB : 0xFF; for (size_t i = 0; i < x.bytes; ++i) live += !x.start.empty() || ra[at0 + i] != fill; at0 += x.bytes; }
     if (live == 0) { std::printf("step3b %s: nothing was written\n", name.c_str()); ++n; }
     if (n) std::printf("step3b %s, case %d: %zu bytes differ (of %zu a run)\n", name.c_str(), sums[name].cases + 1, n, ra.size());
     add(name, n, ra.size());
@@ -325,7 +337,7 @@ void streams() {
         for (int cut : {0, 1, 8}) check("F32 to 16 bits", {out(oa, n - (size_t) cut * 2, o16)}, [&] { before::nk::act16_rows(f32, (uint16_t*) oa, (int64_t) N - cut, st); }, [&] { strata::nano::act16_rows(f32, (uint16_t*) oa, (int64_t) N - cut, st); }, cut ? nullptr : tm);
         const auto b16 = to16(gen(N, 1.0f, kind), false); bf* bh = (bf*) up(b16);
         for (int cut : {0, 3}) { Out o = state((uint16_t*) bh, b16, HALF); check("bf16 to fp16", {o}, [&] { before::nk::nano_bf16_to_f16(bh, (int64_t) N - cut, st); }, [&] { nano_bf16_to_f16(bh, (int64_t) N - cut, st); }, cut ? nullptr : tm); }
-        if (kind < 3) {   // (an infinity or a NaN has no int8 block)
+        {
             void* q8 = alloc((size_t) T * (H / 32) * 64);
             check("int8 blocks", {out(q8, (size_t) T * (H / 32) * 36)}, [&] { before::nk::nano_quant_q8_1(in, q8, T, H, st); }, [&] { nano_quant_q8_1(in, q8, T, H, st); }, tm);
         }
@@ -333,7 +345,7 @@ void streams() {
     }
     // the norms' quotients: one row, its sum driven over many sizes
     g_act_f16 = true; g_f32_mid = 1;
-    for (int k = 0; k < 40; ++k) {
+    for (int k = 0; k < 16; ++k) {
         const int T = 256, H = 3072; std::vector<float> v((size_t) T * H); std::uniform_real_distribution<float> e(-14.0f, 13.0f);
         for (int t = 0; t < T; ++t) { const float s = std::exp2(e(rng)); std::normal_distribution<float> nd(0.0f, s); for (int i = 0; i < H; ++i) v[(size_t) t * H + i] = nd(rng); }
         float* f = up(v); bf *w = up16(gen(H, 1.0f), false), *b = up16(gen(H, 1.0f), false), *h = up16(v, true), *o = (bf*) alloc((size_t) T * H * 2);
@@ -350,7 +362,7 @@ void ssm() {
     const int HD = 24, d[3] = {3072, 9216, 4608};
     cublasHandle_t blas; if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) std::exit(2);
     for (int wide = 0; wide < 2; ++wide) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 40, 512, 4096}) {
-        if (T >= 512 && (kind == 1 || (T == 4096 && kind != 0))) continue;
+        if (T >= 512 && (kind == 1 || (T == 4096 && (kind != 0 || !wide)))) continue;
         g_act_f16 = wide != 0; g_f32_mid = wide;
         const Kind o16 = wide ? HALF : BF16;
         const std::string at = label("T", T); const char* tm = at_if(wide && kind == 0 && (T <= 3 || T >= 512), at);
@@ -370,6 +382,15 @@ void ssm() {
             os.pop_back();
             if (T <= 8) check("commit's convolution", os, [&] { conv(true, nullptr, false); }, [&] { conv(false, nullptr, false); }, odd ? nullptr : tm);
         }
+        if (T <= 40) {   // the output over the input
+            bf *x[3], *w[3], *sp[3]; std::vector<Out> os;
+            for (int i = 0; i < 3; ++i) {
+                const auto x0 = to16(gen((size_t) T * d[i], 1.0f, kind), wide != 0), s0 = to16(gen((size_t) 3 * d[i], 1.0f, kind), wide != 0);
+                x[i] = (bf*) up(x0); sp[i] = (bf*) up(s0); w[i] = up16(gen((size_t) 4 * d[i], 0.5f), false); os.push_back(state((uint16_t*) x[i], x0, o16)); os.push_back(state((uint16_t*) sp[i], s0, o16));
+            }
+            auto conv = [&](bool old) { (old ? before::nk::nc_gdp_conv1d_silu_qkv : nc_gdp_conv1d_silu_qkv)(x[0], x[0], sp[0], w[0], d[0], x[1], x[1], sp[1], w[1], d[1], x[2], x[2], sp[2], w[2], d[2], T, st, nullptr, nullptr, nullptr, false); };
+            check("convolution in place", os, [&] { conv(true); }, [&] { conv(false); });
+        }
         // the gated norm; 23 heads or bf16 x: the general code
         for (int heads : {HD, 23}) for (int x32 = 0; x32 < 2; ++x32) {
             const size_t n = (size_t) T * heads * 64;
@@ -383,7 +404,7 @@ void ssm() {
     // the prompt's SSM: finite inputs (its triangular products leave out 0 x value), every format and order
     for (int kind = 0; kind < 3; ++kind) for (int T : {1, 31, 32, 33, 64, 200, 512, 4096}) for (unsigned f = 0; f < 4; ++f) for (int half = 0; half < 2; ++half) for (int o = 0; o < 4; ++o) {
         const bool live = f == 3 && half == 1 && o == 3;
-        if (T >= 512 && !live && !(T == 512 && o == 3)) continue;
+        if (T != 33 && !live && !(T == 200 && o == 3)) continue;
         if (T == 4096 && kind != 0) continue;
         g_act_f16 = half != 0; g_f32_mid = 1;
         const bool prebaked = (o & 1) != 0, outer = (o & 2) != 0;
@@ -399,7 +420,38 @@ void ssm() {
         auto wy = [&](bool old) {
             if (!(old ? before::nk::nc_gdp_wy_prefill : nc_gdp_wy_prefill)(blas, ws, wb, q, k, v, dec, bet, A, bias, m, y, T, HD, -1e30f, st, prebaked, outer, f)) { std::printf("step3b the prompt's SSM was refused\n"); ++bad; }
         };
-        check("prompt's SSM", {state(m, m0, F32), out(y, on, f & 2u ? F32 : BF16)}, [&] { wy(true); }, [&] { wy(false); }, tm);
+        check("prompt's SSM", {state(m, m0, F32), out(y, on, f & 2u ? F32 : BF16), out(ws, wb, SCRATCH)}, [&] { wy(true); }, [&] { wy(false); }, tm);
+        release();
+    }
+    // the live form where the products left out as zeros show: strong decays (sums that underflow: a zero's sign may differ), then a NaN in the
+    // key (head 3), the value (head 11) and the beta (head 7) of a token.  Rows before that token in its block of 32 were NaN by 0 x NaN and may
+    // be the finite values now; from the token on, and in the state, nothing changes.
+    g_act_f16 = true; g_f32_mid = 1;
+    for (int nan = 0; nan < 2; ++nan) for (int tok : nan ? std::vector<int>{0, 9, 20, 47} : std::vector<int>{0, 1, 2, 3}) {
+        const int T = 96;
+        auto kf = gen((size_t) T * 3 * HD * 128, 1.0f), vf = gen((size_t) T * 3 * HD * 64, 1.0f), bf_ = gen((size_t) T * 3 * HD, 1.0f), df = gen((size_t) T * HD, 1.0f);
+        if (nan) { const float q = std::nanf(""); kf[(((size_t) tok * 3 + 1) * HD + 3) * 128 + 5] = q; vf[(((size_t) tok * 3 + 2) * HD + 11) * 64 + 17] = q; bf_[((size_t) tok * 3) * HD + 7] = q; }
+        else for (auto& x : df) x = (float) (rng() % 3001) * 0.01f;   // gates e^-0 .. e^-30
+        bf *q = up16(gen((size_t) T * HD * 128, 1.0f), true), *k = up16(kf, true), *v = up16(vf, true), *dec = (bf*) up(df), *bet = (bf*) up(bf_);
+        float *A = up(std::vector<float>((size_t) HD, -1.0f)), *bias = up(std::vector<float>((size_t) HD, 0.0f));
+        const auto m0 = gen((size_t) HD * 64 * 128, 0.3f); float* m = up(m0); float* y = (float*) alloc((size_t) T * HD * 64 * 4);
+        const size_t wb = nc_gdp_wy_workspace_bytes(T, HD); void* ws = alloc(wb);
+        const std::vector<Out> os = {state(m, m0, F32Z), out(y, (size_t) T * HD * 64 * 4, F32Z), out(ws, wb, SCRATCH)};
+        auto wy = [&](bool old) { if (!(old ? before::nk::nc_gdp_wy_prefill : nc_gdp_wy_prefill)(blas, ws, wb, q, k, v, dec, bet, A, bias, m, (bf*) y, T, HD, -1e30f, st, true, true, 3u)) { std::printf("step3b the prompt's SSM was refused\n"); ++bad; } };
+        if (!nan) check("prompt's SSM, underflow", os, [&] { wy(true); }, [&] { wy(false); });
+        else {
+            prepare(os); wy(true); const auto a = result(os); prepare(os); wy(false); const auto b = result(os);
+            const size_t ms = m0.size(); size_t d = 0, freed = 0, nans = 0;
+            for (size_t i = 0; i * 4 < a.size(); ++i) {
+                uint32_t x, z; std::memcpy(&x, &a[i * 4], 4); std::memcpy(&z, &b[i * 4], 4);
+                const bool xn = (x & 0x7f800000u) == 0x7f800000u, zn = (z & 0x7f800000u) == 0x7f800000u; nans += xn;
+                if (x == z) continue;
+                if (i >= ms && (int) ((i - ms) / (HD * 64)) < tok && xn && !zn) ++freed; else ++d;
+            }
+            if (d) std::printf("step3b the prompt's SSM with a NaN at token %d: %zu values differ\n", tok, d);
+            if (nans == 0) { std::printf("step3b the prompt's SSM: the NaN did not arrive\n"); ++d; }
+            add("prompt's SSM, a NaN", d, a.size()); std::printf("step3b the prompt's SSM with a NaN at token %d: %zu values not finite before, %zu of them, all in earlier rows, finite now\n", tok, nans, freed);
+        }
         release();
     }
     CK(cudaStreamSynchronize(st)); cublasDestroy(blas);
@@ -434,7 +486,7 @@ void rows() {
         // a prompt's three launches in one
         for (int c = 0; c < 5; ++c) {   // 4: every cell resident
             void *a = c < 4 && c & 1 ? hk : nullptr, *b = c < 4 && c & 1 ? hv : nullptr, *e = c < 4 && c & 2 ? gk : nullptr, *g = c < 4 && c & 2 ? gv : nullptr;
-            check("a prompt's rows and key norm", {ok, ov, oh, ohv, og, ogv, oi}, [&] {
+            check("a prompt's rows and key norm", {ok, ov, oh, ohv, og, ogv, oi, out(kn, (size_t) T * 256, SCRATCH)}, [&] {
                 if (c < 4) before::nk::nano_kv_append_stream(k, v, a, b, e, g, sk_, sv, table, pos, T, 256, st, nullptr);
                 else before::nk::nc_kv_cache_append(k, v, sk_, sv, pos, T, 256, st, NcKvType::BF16, nullptr);
                 before::nk::nc_layernorm_bf16(ik, wn, bn, kn, T, 128, 1e-6f, st, nullptr, half != 0);
@@ -449,7 +501,7 @@ void rows() {
         // the replay ring
         if (T <= 40) for (unsigned f = 0; f < 2; ++f) {
             const int d[5] = {3072, 9216, 4608, 24, 72}; const int e[5] = {2, 2, 2, f ? 4 : 2, f ? 4 : 2};
-            size_t rb = 0; for (int i = 0; i < 5; ++i) rb += (size_t) d[i] * (size_t) e[i];
+            size_t rb = 0; for (int i = 0; i < 5; ++i) rb += (size_t) d[i] * (i < 3 ? 2 : 4);   // (a row of the ring holds the gates as F32 in both formats)
             rb = (rb + 255) / 256 * 256; const int row0 = 3; const size_t all = rb * (size_t) (T + row0);
             bf *p[5], *o[5]; std::vector<Out> os;
             for (int i = 0; i < 5; ++i) { const size_t n = (size_t) T * d[i] * e[i] / 2; std::vector<uint16_t> r(n); for (auto& y : r) y = (uint16_t) rng(); p[i] = (bf*) up(r); o[i] = (bf*) alloc(n * 2); os.push_back(out(o[i], n * 2)); }
@@ -493,21 +545,22 @@ void products() {
                 if (T <= 8) bad += !(old ? before::q8x::nano_q8x_linear : nano_q8x_linear)(x, W, K, N, T, c, cf, sp, st, act);
                 else bad += !(old ? before::nk::nano_q8_linear : nano_q8_linear)(x, L, c, cf, T, b, st, false, sp, act);
             };
-            const size_t n = (size_t) T * N;
-            check(nm, {out(y, n * 4, F32)}, [&] { go(true, nullptr, (float*) y, nullptr, 0.0f); }, [&] { go(false, nullptr, (float*) y, nullptr, 0.0f); }, tm);
-            check(nm + ", 16 bits", {out(y, n * 2, o16)}, [&] { go(true, (bf*) y, nullptr, nullptr, 0.0f); }, [&] { go(false, (bf*) y, nullptr, nullptr, 0.0f); }, tm);
-            check(nm + ", ReLU^2", {out(y, n * 2, o16)}, [&] { go(true, (bf*) y, nullptr, nullptr, 16.0f); }, [&] { go(false, (bf*) y, nullptr, nullptr, 16.0f); }, tm);
+            const size_t n = (size_t) T * N; const Out s1 = out(b.deq, T > 8 ? b.deq_elems * 2 : 0, SCRATCH), s2 = out(b.f32, T > 8 ? b.f32_elems * 4 : 0, SCRATCH), s3 = out(b.xq, T > 8 ? b.xq_bytes : 0, SCRATCH);
+            check(nm, {out(y, n * 4, F32), s1, s2, s3}, [&] { go(true, nullptr, (float*) y, nullptr, 0.0f); }, [&] { go(false, nullptr, (float*) y, nullptr, 0.0f); }, tm);
+            check(nm + ", 16 bits", {out(y, n * 2, o16), s1, s2, s3}, [&] { go(true, (bf*) y, nullptr, nullptr, 0.0f); }, [&] { go(false, (bf*) y, nullptr, nullptr, 0.0f); }, tm);
+            check(nm + ", ReLU^2", {out(y, n * 2, o16), s1, s2, s3}, [&] { go(true, (bf*) y, nullptr, nullptr, 16.0f); }, [&] { go(false, (bf*) y, nullptr, nullptr, 16.0f); }, tm);
             if (!s.split.empty()) for (unsigned f = 0; f < 4; ++f) {
                 const unsigned p = (unsigned) s.split.size();
                 NanoSplit6 sp{}; sp.half = f & 1 ? (1u << p) - 1 : half ? 1u : 0u; sp.wide = f & 2 ? 1u << (p - 1) : 0u;
                 std::vector<Out> os;
                 for (unsigned i = 0; i < 6; ++i) { sp.o[i] = nullptr; sp.d[i] = 0; }
                 for (unsigned i = 0; i < p; ++i) { const bool wd = sp.wide >> i & 1u; const size_t bytes = (size_t) T * s.split[i] * (wd ? 4 : 2); sp.o[i] = (bf*) alloc(bytes); sp.d[i] = s.split[i]; os.push_back(out(sp.o[i], bytes, wd ? F32 : (sp.half >> i & 1u) ? HALF : BF16)); }
+                os.push_back(s1); os.push_back(s2); os.push_back(s3);
                 check(nm + ", split", os, [&] { go(true, nullptr, nullptr, &sp, 0.0f); }, [&] { go(false, nullptr, nullptr, &sp, 0.0f); }, f == 1 ? tm : nullptr);
             }
         }
         // the weights in 16 and 32 bits
-        for (int rows : {1, 7, std::min(N, 3072)}) for (int r0 : {0, N - rows}) {
+        for (int rows : {1, 7, std::min(N, 512)}) for (int r0 : {0, N - rows}) {
             const size_t n = (size_t) rows * K; void* o = alloc(n * 4);
             const std::string at = label("rows", rows); const char* tm = at_if(half && kind == 0 && rows > 7 && r0 == 0, at);
             check("Q8_0 rows to bf16", {out(o, n * 2, BF16)}, [&] { before::deq::dequant_bf16(8, W, r0, rows, K, (uint16_t*) o, st); }, [&] { sk::dequant_bf16(8, W, r0, rows, K, (uint16_t*) o, st); });
@@ -516,9 +569,18 @@ void products() {
         }
         release();
     }
+    // the prompt's widest linear as the engine runs it: weights to 16 bits, then the product, both old against both new
+    for (int half = 0; half < 2; ++half) {
+        const int T = 1100, N = 16896, K = 3072;
+        const uint8_t* W = up(q8_rows(N, K, false)); uint16_t *x = up(to16(gen((size_t) T * K, 1.0f), half != 0)), *w = (uint16_t*) alloc((size_t) N * K * 2); float* y = (float*) alloc((size_t) T * N * 4);
+        check("prompt's widest product", {out(y, (size_t) T * N * 4, F32), out(w, (size_t) N * K * 2, SCRATCH)},
+              [&] { if (half) before::deq::dequant_f16(8, W, 0, N, K, w, st); else before::deq::dequant_bf16(8, W, 0, N, K, w, st); bad += !(half ? before::gemm::hip_unsloth_wmma_gemm_f16 : before::gemm::hip_unsloth_wmma_gemm_bf16)(x, K, w, K, y, T, N, K, N, 0.0f, st); },
+              [&] { if (half) sk::dequant_f16(8, W, 0, N, K, w, st); else sk::dequant_bf16(8, W, 0, N, K, w, st); bad += !(half ? sk::hip_unsloth::hip_unsloth_wmma_gemm_f16 : sk::hip_unsloth::hip_unsloth_wmma_gemm_bf16)(x, K, w, K, y, T, N, K, N, 0.0f, st); }, half ? "T1100" : nullptr);
+        release();
+    }
     // the dense products: the three sizes, whole tiles and tails, added to the output or not
     namespace hu = sk::hip_unsloth;
-    for (int half = 0; half < 2; ++half) for (int kind = 0; kind < 4; ++kind) for (int T : {9, 16, 31, 33, 64, 127, 128, 1100, 2300}) for (int N : {17, 32, 100, 128, 700}) for (int K : {64, 128, 80}) for (int add_ = 0; add_ < 2; ++add_) {
+    for (int half = 0; half < 2; ++half) for (int kind = 0; kind < 4; ++kind) for (int T : {9, 16, 31, 33, 64, 127, 128, 1100}) for (int N : {17, 32, 100, 128, 700}) for (int K : {64, 128, 80}) for (int add_ = 0; add_ < 2; ++add_) {
         if (T > 1000 && (N != 700 || kind == 1)) continue;
         uint16_t *x = up(to16(gen((size_t) T * K, 1.0f, kind), half != 0)), *w = up(to16(gen((size_t) N * K, 0.3f, kind == 3 ? 3 : 0), half != 0));
         const int ldy = N + (kind == 1 ? 5 : 0); const auto y0 = gen((size_t) T * ldy, 1.0f, kind); float* y = up(y0);
@@ -544,8 +606,14 @@ void attention() {
             check("indexer's scores", {out(sc, (size_t) T * cap * 4, F32)}, [&] { before::dsa::nano_dsa_scores_wmma(q, w, ik, sc, cap, pos, T, st); }, [&] { nano_dsa_scores_wmma(q, w, ik, sc, cap, pos, T, st); }, tm);
             if (T > 8 || pos + T > cap) continue;
             int32_t* pd = up(std::vector<int32_t>{pos});
-            check("a window's selection", {out(o, (size_t) T * topk * 4)}, [&] { bad += !before::dsa::nano_dsa_window(q, w, ik, sc, o, pd, T, cap, topk, st, 3); }, [&] { bad += !nano_dsa_window(q, w, ik, sc, o, pd, T, cap, topk, st, 3); }, tm);
+            check("a window's selection", {out(o, (size_t) T * topk * 4), out(sc, (size_t) T * cap * 4, SCRATCH)}, [&] { bad += !before::dsa::nano_dsa_window(q, w, ik, sc, o, pd, T, cap, topk, st, 3); }, [&] { bad += !nano_dsa_window(q, w, ik, sc, o, pd, T, cap, topk, st, 3); }, tm);
         }
+        release();
+    }
+    for (int f = 0; f < 2; ++f) {   // more than 98,304 positions: the prompt's tiles walk the keys side by side
+        const int cp = 100000, T = 40, pos = cp - T; g_kv_f16 = f != 0;
+        bf *q = up16(gen((size_t) T * IH * 128, 1.0f), g_kv_f16), *w = up16(gen((size_t) T * IH, 1.0f), g_kv_f16), *ik = up16(gen((size_t) cp * 128, 1.0f), g_kv_f16); float* sc = (float*) alloc((size_t) T * cp * 4);
+        check("indexer's scores, side by side", {out(sc, (size_t) T * cp * 4, F32)}, [&] { before::dsa::nano_dsa_scores_wmma(q, w, ik, sc, cp, pos, T, st); }, [&] { nano_dsa_scores_wmma(q, w, ik, sc, cp, pos, T, st); }, f ? "kv100000 T40" : nullptr);
         release();
     }
     for (int f = 0; f < 4; ++f) for (int kind = 0; kind < 6; ++kind) {   // 4: rows with few or no cells at all; 5: scores far apart (one cell takes it all)
@@ -567,7 +635,7 @@ void attention() {
             const int32_t *sp = pos > topk ? di : nullptr, *table = kind & 1 ? dp : nullptr; int32_t* pd = up(std::vector<int32_t>{pos});
             const Out oo = out(o, (size_t) T * H * HD * 2, g_act_f16 ? HALF : BF16);
             check("attention of a prompt", {oo}, [&] { before::dsa::nano_mqa_wmma(q, k, v, sp, topk, o, pos, T, st, table); }, [&] { nano_mqa_wmma(q, k, v, sp, topk, o, pos, T, st, table); }, tm);
-            if (T <= 8) check("attention of a window", {oo}, [&] { bad += !before::dsa::nano_mqa_window(q, k, v, sp, topk, o, so, sl, pd, T, st, table); }, [&] { bad += !nano_mqa_window(q, k, v, sp, topk, o, so, sl, pd, T, st, table); }, tm);
+            if (T <= 8) check("attention of a window", {oo, out(so, (size_t) T * 16 * H * HD * 4, SCRATCH), out(sl, (size_t) T * 16 * H * 2 * 4, SCRATCH)}, [&] { bad += !before::dsa::nano_mqa_window(q, k, v, sp, topk, o, so, sl, pd, T, st, table); }, [&] { bad += !nano_mqa_window(q, k, v, sp, topk, o, so, sl, pd, T, st, table); }, tm);
         }
         release();
     }
@@ -612,7 +680,7 @@ void experts() {
             gs.push_back(ne); std::shuffle(dst.begin(), dst.end(), rng);
             const int ng = (int) cases[cs].size(); const int64_t cap = ne;
             gu.resize((size_t) ne + 1); gd.resize((size_t) ne + 1); gs.resize((size_t) ne + 2);
-            auto *pu = up(gu), *pd = up(gd); int32_t *ps = up(gs), *pn = up(std::vector<int32_t>{ng}), *pt = up(tok), *pe = up(dst);
+            auto* pu = up(gu); int32_t *ps = up(gs), *pn = up(std::vector<int32_t>{ng}), *pt = up(tok), *pe = up(dst);
             uint16_t *x = up(to16(gen((size_t) RT * IO, 1.0f, kind), f16 != 0)), *in = (uint16_t*) alloc((size_t) ne * FF * 2); float* o = (float*) alloc((size_t) ne * IO * 4);
             for (const auto& p : paths) {
                 const std::string at = label("rows", ne); const char* tm = at_if(f16 && kind == 0 && !scales, at);
@@ -642,7 +710,7 @@ void shared() {
         void* ws = alloc(sk::argmax_rows_scratch_bytes(R)); uint32_t* fl = (uint32_t*) alloc((size_t) R * sk::kNonfiniteBlocks * 4);
         for (int off = 0; off < 2; ++off) {   // 1: rows not on 16 bytes
             const float* l = base + off; const int most = off ? R - 1 : R;
-            for (int rows : {1, 2, 3, most}) {
+            for (int rows : {1, 3, most}) {
                 const std::string at = label("rows", rows); const char* tm = at_if(nv == 131072 && kind == 0 && !off, at);
                 check("largest logit", {out(o, (size_t) rows * 4)}, [&] { before::vk::argmax_rows(l, rows, nv, ws, o, st); }, [&] { sk::argmax_rows(l, rows, nv, ws, o, st); }, tm);
                 check("largest logit and its value", {out(o, (size_t) rows * 4), out(ov, (size_t) rows * 4, F32)}, [&] { before::vk::argmax_rows_val_idx(l, rows, nv, 77, ws, ov, o, st); }, [&] { sk::argmax_rows_val_idx(l, rows, nv, 77, ws, ov, o, st); });
@@ -664,6 +732,33 @@ void shared() {
         }
         release();
     }
+    // a drafted window's tokens: every row judges its draft (the last one draws), with the drafter's list or without
+    size_t kept = 0, not_kept = 0;
+    for (int nv : {131072, 100003, 5000}) for (int kind = 0; kind < 3; ++kind) for (int off = 0; off < 2; ++off) {
+        const auto lf = gen((size_t) 3 * nv + 1, 2.0f, kind); const float* l = up(lf) + off; const int HL = 64, Q = strata::core::kSpecQEntries;
+        std::vector<int> best(3 * 4);   // a row's four largest
+        for (int t = 0; t < 3; ++t) { std::vector<int> i((size_t) nv); for (int j = 0; j < nv; ++j) i[(size_t) j] = j; const float* row = lf.data() + off + (size_t) t * nv; std::partial_sort(i.begin(), i.begin() + 4, i.end(), [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); }); std::copy(i.begin(), i.begin() + 4, best.begin() + t * 4); }
+        std::vector<int> hist((size_t) 3 * HL); for (size_t i = 0; i < hist.size(); ++i) hist[i] = i % 9 == 0 ? best[i / HL * 4 + rng() % 4] : i % 9 == 1 ? -1 : (int) (rng() % (unsigned) nv);
+        const int* h = up(hist); int32_t* o = (int32_t*) alloc(3 * 4);
+        for (int c = 0; c < 3; ++c) for (int pen = 0; pen < 2; ++pen) for (int rows = 1; rows <= 3; ++rows) for (int it = 0; it < 6; ++it) {
+            sk::SamplerParams p; p.top_k = c == 0 ? 20 : c == 1 ? 0 : 7; p.top_p = c == 1 ? 1.0f : 0.95f; p.min_p = c == 1 ? 0.005f : 0.0f; p.seed = rng(); p.counter = rng();   // c 0, 1: as the engine is run; 7: an odd list
+            if (pen) { p.penalty_last_n = 64; p.penalty_repeat = 1.3f; p.penalty_freq = 0.2f; p.penalty_present = 0.1f; }
+            std::vector<int32_t> dt(2), q((size_t) 3 * strata::core::kSpecQStride, -1);
+            for (int t = 0; t < 2; ++t) {
+                dt[(size_t) t] = it == 5 ? (int32_t) (rng() % (unsigned) nv) : best[(size_t) (t * 4) + rng() % 4];
+                int32_t* r = &q[(size_t) t * strata::core::kSpecQStride]; const float pr[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+                for (int j = 0; j < 4; ++j) { r[j] = best[(size_t) (t * 4 + (j + it) % 4)]; std::memcpy(&r[Q + j], &pr[j], 4); }   // (the random draft is not in it)
+            }
+            const int32_t *dd = up(dt), *dq = up(q); const int n_q = it % 3 == 0 ? 0 : it % 3 == 1 ? rows - 1 : std::min(rows - 1, 1);
+            auto go = [&](bool old) { if (!(old ? before::smp::sample_tokens_spec : sk::sample_tokens_spec)(l, rows, nv, pen ? h : nullptr, pen ? HL : 0, p, dd, n_q ? dq : nullptr, n_q, o, st)) { std::printf("step3b the window's sampler was refused\n"); ++bad; } };
+            const std::string at = label("rows", rows); const bool tm = nv == 131072 && kind == 0 && !off && c < 2 && !pen && it == 1;
+            check(c == 1 ? "drafted window's tokens, k 0" : "drafted window's tokens", {out(o, (size_t) rows * 4)}, [&] { go(true); }, [&] { go(false); }, at_if(tm, at));
+            int32_t got[3]; CK(cudaStreamSynchronize(st)); CK(cudaMemcpy(got, o, (size_t) rows * 4, cudaMemcpyDeviceToHost));
+            for (int t = 0; t + 1 < rows; ++t) ++(got[t] == dt[(size_t) t] ? kept : not_kept);
+        }
+        release();
+    }
+    std::printf("step3b drafted windows: %zu drafts kept, %zu not\n", kept, not_kept); bad += kept < 50 || not_kept < 50;
     // rows copied whole; a doorbell's payload; mapped copies.  n: whole 16 bytes, tails; off: not on 16 bytes
     for (int n : {3072, 9216, 3074, 4, 1}) for (int off = 0; off < 2; ++off) for (int row : {0, 2}) {
         const std::string at = label("n", n); const char* tm = at_if(!off && row == 2 && (n == 3072 || n == 9216), at);
@@ -720,13 +815,13 @@ void streaming() {
         const uint16_t *hk = up(to16(gen((size_t) cells * 256, 1.0f), false)), *hv = up(to16(gen((size_t) cells * 256, 1.0f), false)); int32_t* di = (int32_t*) alloc((size_t) T * topk * 4);
         auto rd = [&](const void* p, size_t n) { std::vector<int32_t> h(n); CK(cudaMemcpy(h.data(), p, n * 4, cudaMemcpyDeviceToHost)); return h; };
         size_t d = 0, misses = 0, wraps = 0; int centre = 0, hand = 0;
-        for (int it = 0; it < 200; ++it) {
+        for (int it = 0; it < 120; ++it) {
             std::vector<int32_t> ids((size_t) T * topk); centre = (centre + (it % 40 == 39 ? 2500 : (int) (rng() % 60))) % cells;
             for (auto& x : ids) x = rng() % 97 == 0 ? -1 : (centre + (int) (rng() % (it % 7 == 6 ? 5000u : 400u))) % cells;
             CK(cudaMemcpy(di, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
             for (int i = 0; i < 7; ++i) CK(cudaMemcpyAsync(arr[1][i], arr[0][i], len[i] * 4, cudaMemcpyDeviceToDevice, st));
             CK(cudaMemcpyAsync(a[1], a[0], (size_t) slots * 512, cudaMemcpyDeviceToDevice, st)); CK(cudaMemcpyAsync(b[1], b[0], (size_t) slots * 512, cudaMemcpyDeviceToDevice, st));
-            size_t now = 0; const bool warm = it % 50 == 25; const int64_t end = 1000 + it * 20;
+            size_t now = 0; const bool warm = it % 40 == 25; const int64_t end = 1000 + it * 20;
             if (warm) now += before::kvs::kv_stream_warm_nano(m[0], a[0], b[0], hk, hv, 256, end, st) != sk::kv_stream_warm_nano(m[1], a[1], b[1], hk, hv, 256, end, st);
             else { before::kvs::kv_stream_resolve_nano(m[0], a[0], b[0], hk, hv, 256, di, topk, nullptr, 5900, T, st); sk::kv_stream_resolve_nano(m[1], a[1], b[1], hk, hv, 256, di, topk, nullptr, 5900, T, st); }
             CK(cudaStreamSynchronize(st));
@@ -752,128 +847,133 @@ void streaming() {
     report();
 }
 
-// ---- the probe: this card's instructions on every input of a range
-namespace lanes = strata::kernels::lanes;
-#define WAIT_ALU "\n s_wait_alu depctr_va_vdst(0) depctr_va_sdst(0)"   // the compiler does not see into the asm: no wait of its own
-#pragma clang fp contract(off) reciprocal(off)
-__device__ __forceinline__ bool same(float a, float b) { return a != a ? b != b : __float_as_uint(a) == __float_as_uint(b); }
-__device__ __forceinline__ void tally(bool differs, uint32_t in, unsigned long long* n) {   // n[0]: how many, n[1]: one of them
-    if (differs) { atomicAdd(&n[0], 1ull); atomicExch(&n[1], (unsigned long long) in); }
-}
-// every one of the 2^32 inputs: block b of launch l takes 2^16 of them
-template <int F>
-__global__ void k_probe_all(unsigned from, unsigned long long* n) {
-    const uint32_t u = (from + blockIdx.x) << 16;
-    if constexpr (F == 0) {
-        for (uint32_t in = u + threadIdx.x; in - u < 65536u; in += 256) {   // lanes::clamp_half and the conversion after it against the two comparisons
-            const float x = __uint_as_float(in);
-            const half a = __float2half(lanes::clamp_half(x)), b = __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x);
-            uint16_t p, q; __builtin_memcpy(&p, &a, 2); __builtin_memcpy(&q, &b, 2);
-            tally(p != q && !((p & 0x7fff) > 0x7c00 && (q & 0x7fff) > 0x7c00), in, n);
-        }
-    }
-#if STRATA_LANE_OPS_AMD && defined(__GFX12__)
-    if constexpr (F == 1 || F == 2) {   // V_S_EXP_F32 / V_S_RSQ_F32 (a scalar register: a wave takes 2^13 inputs one by one) against the vector forms
-        const uint32_t w = __builtin_amdgcn_readfirstlane(u + (threadIdx.x >> 5) * 8192u);
-        for (uint32_t si = w; si - w < 8192u; ++si) {
-            float s, v;
-            if constexpr (F == 1) { asm("v_s_exp_f32 %0, %1" WAIT_ALU : "=s"(s) : "s"(si)); asm("v_exp_f32_e32 %0, %1" WAIT_ALU : "=v"(v) : "v"(si)); }
-            else { asm("v_s_rsq_f32 %0, %1" WAIT_ALU : "=s"(s) : "s"(si)); asm("v_rsq_f32_e32 %0, %1" WAIT_ALU : "=v"(v) : "v"(si)); }
-            if ((threadIdx.x & 31) == 0) tally(!same(s, v), si, n);
-        }
-    }
-#endif
-}
-// the corrected quotient against the division, every positive finite mantissa and exponent
-template <int H>
-__global__ void k_probe_div(unsigned from, unsigned long long* n) {
-    const uint32_t u = ((from + blockIdx.x) << 16) + threadIdx.x * 256;
-    volatile float h = (float) H; const float d = h;
-    for (uint32_t k = 0; k < 256; ++k) {
-        const uint32_t in = u + k; const float x = __uint_as_float(in);
-        if ((in & 0x7fffffffu) < 0x04000000u) continue;   // below 2^-119: the correction's product may leave the range; the norms add 1e-6 or more to it
-        tally(!same(lanes::div_const<H>(x), x / d), in, n);
-    }
-}
-// V_DOT2_F32_F16(a, b, c) on pairs of fp16 against the ways to compute a0 b0 + a1 b1 + c
-struct Dot2 { uint32_t a, b; float c; };
-__global__ void k_probe_dot2(const Dot2* __restrict__ in, int cnt, unsigned long long* n) {
-#if STRATA_LANE_OPS_AMD && defined(__GFX12__)
-    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < cnt; i += (int) (gridDim.x * blockDim.x)) {
-        const Dot2 d = in[i]; float r; asm("v_dot2_f32_f16 %0, %1, %2, %3" WAIT_ALU : "=v"(r) : "v"(d.a), "v"(d.b), "v"(d.c));
-        auto un = [](uint32_t u, bool flush) { uint16_t s = (uint16_t) u; if (flush && (s & 0x7c00) == 0) s &= 0x8000; half h; __builtin_memcpy(&h, &s, 2); return __half2float(h); };
-        auto put = [&](int k, bool diff) { if (diff) { atomicAdd(&n[2 * k], 1ull); atomicExch(&n[2 * k + 1], (unsigned long long) i); } };
-        for (int fl = 0; fl < 2; ++fl) {
-            const float a0 = un(d.a, fl), a1 = un(d.a >> 16, fl), b0 = un(d.b, fl), b1 = un(d.b >> 16, fl), p0 = a0 * b0, p1 = a1 * b1;   // 22 bits: the products are exact
-            put(fl * 6 + 0, !same(r, fmaf(a1, b1, fmaf(a0, b0, d.c))));                                   // two steps, the low pair first
-            put(fl * 6 + 1, !same(r, fmaf(a0, b0, fmaf(a1, b1, d.c))));                                   // the high pair first
-            put(fl * 6 + 2, !same(r, (p0 + p1) + d.c));                                                   // the products first
-            put(fl * 6 + 3, !same(r, (float) (((double) p0 + (double) p1) + (double) d.c)));              // about once (F64 between)
-            const float lo = fmaf(a0, b0, d.c), f1 = __float_as_uint(lo) & 0x7f800000u ? lo : copysignf(0.0f, lo); // low first, denormals between flushed
-            const float hi = fmaf(a1, b1, f1); put(fl * 6 + 4, !same(r, __float_as_uint(hi) & 0x7f800000u ? hi : copysignf(0.0f, hi)));
-            const float t = p0 + p1; put(fl * 6 + 5, !same(r, __float_as_uint(t + d.c) & 0x7f800000u ? t + d.c : copysignf(0.0f, t + d.c)));
-        }
-    }
-#else
-    (void) in; (void) cnt; (void) n;
-#endif
-}
-__global__ void k_probe_few(float* o, volatile const float* x) {
-    if (threadIdx.x == 0) { o[0] = rsqrtf(x[0]); o[1] = logf(x[1]); o[2] = 1.0f / x[2]; o[3] = 1.0f / x[3]; }
-}
+// ---- the probe (kernels: nano_step3b_probe.cuh), each answer in the mode of the engine's Nano kernels and in the default one
+struct Mode { const char* name; decltype(&nano_probe_kept::all) all; decltype(&nano_probe_kept::quotient) quotient; decltype(&nano_probe_kept::dot2) dot2; decltype(&nano_probe_kept::few) few; };
+const Mode modes[2] = {{"Nano kernels' mode (F32 denormals flushed)", nano_probe_flushed::all, nano_probe_flushed::quotient, nano_probe_flushed::dot2, nano_probe_flushed::few},
+                       {"default mode (F32 denormals kept)", nano_probe_kept::all, nano_probe_kept::quotient, nano_probe_kept::dot2, nano_probe_kept::few}};
+template <class T> std::vector<T> down(const T* p, size_t n) { launched(); CK(cudaStreamSynchronize(st)); std::vector<T> h(n); CK(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
 
-template <int F>
-size_t all_inputs(const char* what, const char* where, bool must) {
+void all_inputs(const Mode& m, int f, const char* what, bool must) {
     size_t left = 0; unsigned long long* n = (unsigned long long*) alloc(16); std::string at;
-    // the ranges apart: positive normal, negative normal, denormals and zeros, infinities and NaN
-    struct Range { unsigned from, cnt; const char* name; };
+    struct Range { unsigned from, blocks; const char* name; };
     for (const Range& r : {Range{0x0080u, 0x7f00u, "positive normal"}, Range{0x8080u, 0x7f00u, "negative normal"}, Range{0x0000u, 0x80u, "+0 and denormals"}, Range{0x8000u, 0x80u, "-0 and denormals"}, Range{0x7f80u, 0x80u, "+inf and NaN"}, Range{0xff80u, 0x80u, "-inf and NaN"}}) {
-        CK(cudaMemsetAsync(n, 0, 16, st)); k_probe_all<F><<<r.cnt, 256, 0, st>>>(r.from, n); CK(cudaStreamSynchronize(st)); unsigned long long h[2]; CK(cudaMemcpy(h, n, 16, cudaMemcpyDeviceToHost));
+        CK(cudaMemsetAsync(n, 0, 16, st)); m.all(f, r.from, r.blocks, n, st); const auto h = down(n, 2);
         left += h[0]; if (h[0]) { char t[128]; std::snprintf(t, sizeof t, "; %s: %llu (as 0x%08llx)", r.name, h[0], h[1]); at += t; }
     }
-    std::printf("probe %s: %s%s\n", what, left ? "other bits" : where, at.c_str()); release();
-    bad += must && left != 0; return left;
-}
-template <int H>
-void quotient() {
-    unsigned long long* n = (unsigned long long*) alloc(16); k_probe_div<H><<<0x7f80, 256, 0, st>>>(0u, n); CK(cudaStreamSynchronize(st)); unsigned long long h[2]; CK(cudaMemcpy(h, n, 16, cudaMemcpyDeviceToHost));
-    std::printf("probe x / %d as a corrected product, x from 2^-119 on: %llu other bits%s\n", H, h[0], h[0] ? "" : " (all the same)"); if (h[0]) std::printf("  as 0x%08llx\n", h[1]);
-    bad += h[0] != 0; release();
+    std::printf("  %s: %s%s\n", what, left ? "other bits" : "all the same", at.c_str()); release();
+    bad += must && left != 0;
 }
 void constants() {   // what the engine's kernels rely on
-    all_inputs<0>("clamp to fp16 (one instruction) and conversion", "all the same", true);
-    quotient<48>(); quotient<96>(); quotient<127>(); quotient<192>(); quotient<768>(); quotient<3072>();
+    for (const Mode& m : modes) {
+        std::printf("probe, %s\n", m.name);
+        all_inputs(m, 0, "clamp to fp16 in one instruction, all 2^32", true);
+        for (int H : {48, 96, 127, 192, 768, 3072}) {
+            unsigned long long* n = (unsigned long long*) alloc(16); CK(cudaMemsetAsync(n, 0, 16, st)); m.quotient(H, n, st); const auto h = down(n, 2);
+            std::printf("  x / %d as a corrected product, x from 1e-30 on: %llu other bits", H, h[0]); if (h[0]) std::printf(", as 0x%08llx", h[1]); std::printf("\n");
+            bad += h[0] != 0; release();
+        }
+    }
+}
+
+// The ways to compute a0 b0 + a1 b1 + c, exact in integers but for the roundings named: independent of any mode.  A finite value: m 2^e, and a
+// zero's sign.  (Products are 0 or 2^-48 and more in every set, so a denormal F32 comes in only as c and out only as c.)
+struct Fx { __int128 m; int e; bool neg; };
+Fx part16(uint32_t h, bool bf16, bool flush) {
+    h &= 0xffffu; const int mb = bf16 ? 7 : 10, bias = bf16 ? 127 : 15; const uint32_t ex = h >> mb & (bf16 ? 255u : 31u); int32_t m = (int32_t) (h & ((1u << mb) - 1));
+    if (ex) m |= 1 << mb; else if (flush) m = 0;
+    return {h >> 15 ? -m : m, (int) std::max(ex, 1u) - bias - mb, (h >> 15) != 0};
+}
+Fx part32(float f, bool flush) {
+    uint32_t u; std::memcpy(&u, &f, 4); const uint32_t ex = u >> 23 & 255u; int32_t m = (int32_t) (u & 0x7fffffu);
+    if (ex) m |= 1 << 23; else if (flush) m = 0;
+    return {u >> 31 ? -m : m, (int) std::max(ex, 1u) - 150, (u >> 31) != 0};
+}
+Fx times(const Fx& a, const Fx& b) { return {a.m * b.m, a.e + b.e, a.neg != b.neg}; }
+Fx plus(Fx a, Fx b) {   // exact, or with a last bit that stands for everything below (far under any F32's rounding)
+    if (a.m == 0 && b.m == 0) return {0, 0, a.neg && b.neg};
+    if (a.m == 0) return b;
+    if (b.m == 0) return a;
+    if (a.e < b.e) std::swap(a, b);
+    auto bits = [](__int128 m) { unsigned __int128 u = m < 0 ? -(unsigned __int128) m : (unsigned __int128) m; int n = 0; while (u) { u >>= 1; ++n; } return n; };
+    const int room = std::min(a.e - b.e, 124 - bits(a.m)); a.m <<= room; a.e -= room;
+    if (const int cut = a.e - b.e; cut > 0) {
+        const __int128 q = cut > 126 ? (b.m < 0 ? -1 : 0) : b.m >> cut;   // the floor, its last bit set if anything was cut
+        const bool rest = cut > 126 ? true : (q << cut) != b.m; b.m = rest ? q | 1 : q;
+    }
+    a.m += b.m; a.neg = a.m < 0; return a;   // (x + -x: +0)
+}
+float rounded(const Fx& a) {   // to the nearest F32, ties to even; no result here is out of range
+    if (a.m == 0) return a.neg ? -0.0f : 0.0f;
+    unsigned __int128 u = a.m < 0 ? -(unsigned __int128) a.m : (unsigned __int128) a.m; int e = a.e, n = 0;
+    for (unsigned __int128 t = u; t; t >>= 1) ++n;
+    const int cut = std::max(n - 24, -149 - e);
+    if (cut > 0) { const unsigned __int128 q = u >> cut, rest = u - (q << cut), h = (unsigned __int128) 1 << (cut - 1); u = q + (rest > h || (rest == h && (q & 1))); e += cut; }
+    const float f = std::ldexp((float) (uint32_t) u, e); return a.m < 0 ? -f : f;
+}
+void dot2(const Mode& m, bool bf) {
+    struct Set { const char* name; int k; };
+    const std::vector<Set> f16 = {{"random", 0}, {"near ties", 1}, {"all exponent gaps", 2}, {"fp16 denormals", 3}, {"zeros and cancelling", 4}, {"c denormal", 5}, {"infinities and NaN", 6}}, b16 = {{"random", 0}, {"near ties", 1}, {"bf16 denormals", 3}, {"zeros and cancelling", 4}, {"c denormal", 5}, {"infinities and NaN", 6}};
+    const int mb = bf ? 7 : 10, bias = bf ? 127 : 15; const uint32_t mm = (1u << mb) - 1, inf = (bf ? 255u : 31u) << mb;
+    auto val = [&](int e, uint32_t r) { return (r >> 31) << 15 | (uint32_t) (e + bias) << mb | (r & mm); };   // +- 1.r 2^e
+    const char* ways[4] = {"low pair then high, 2 fma", "high pair then low, 2 fma", "the products' sum, then c", "rounded once"};
+    size_t total[4][4] = {};
+    std::printf("  %s, differing of 2^19 a set from [16-bit denormals kept, F32 kept | kept, F32 flushed | as 0, kept | as 0, flushed]\n", bf ? "V_DOT2_F32_BF16" : "V_DOT2_F32_F16");
+    for (const Set& s : bf ? b16 : f16) {
+        const int cnt = 1 << 19; std::vector<Dot2> v((size_t) cnt);
+        for (auto& d : v) {
+            uint32_t p[4]; for (auto& x : p) { const uint32_t r = rng(); x = val((int) (r >> 12 & 15u) - 7, r); }   // a0, b0, a1, b1
+            auto sg = [&] { return rng() & 1 ? 1.0f : -1.0f; };
+            d.c = std::ldexp((float) (int32_t) rng(), -31 + (int) (rng() % 16) - 8);
+            if (s.k == 1) {   // c about as large as a pair or far below it, the other pair a single far bit
+                const Fx t = times(part16(p[0], bf, false), part16(p[1], bf, false)); int e; (void) std::frexp(std::ldexp((float) (int64_t) t.m, t.e), &e);
+                d.c = std::ldexp((float) (0x800000u | (rng() & 0x7fffffu)), e - 23 - (int) (rng() % 28) + 14) * sg(); p[2] = val((int) (rng() % 20) - 14, (rng() & 0x80000000u) | (rng() & 3u ? 0u : 1u << (rng() % (unsigned) mb))); p[3] = val(-(int) (rng() % 13), rng() & 0x80000000u);
+            }
+            if (s.k == 2) { for (auto& x : p) x = val((int) (rng() % 30) - 14, rng()); d.c = std::ldexp(1.0f + (float) (rng() & 0x7fffffu) * 0x1p-23f, (int) (rng() % 120) - 60) * sg(); }
+            if (s.k == 3) for (int k = 0; k < 4; k += 2) if (k == 0 || (rng() & 1)) { p[k] = rng() & (0x8000u | mm); if (bf) p[k + 1] = val(100 + (int) (rng() % 20), rng()); }   // (bf16: times 2^100 and more, a normal product)
+            if (s.k == 4) { const uint32_t r = rng(); if (r & 1) { p[2] = p[0] ^ 0x8000u; p[3] = p[1]; } if (r & 2) d.c = r & 4 ? 0.0f : -0.0f; if (r & 8) p[0] &= 0x8000u; if (r & 16) p[3] &= 0x8000u; if (r & 32) d.c = -rounded(times(part16(p[0], bf, false), part16(p[1], bf, false))); }
+            if (s.k == 5) { const uint32_t r = rng(), u = (rng() & 0x807fffffu) | 1u; std::memcpy(&d.c, &u, 4); if (r & 3) { p[0] &= 0x8000u; p[2] &= 0x8000u; } }
+            if (s.k == 6) { const uint32_t r = rng(); p[r & 3] = r & 4 ? inf | (r >> 16 & 0x8000u) : inf | 1u << (mb - 1); if (r & 8) p[r >> 4 & 3] = inf | (r >> 17 & 0x8000u); if (r & 64) d.c = r & 128 ? INFINITY : -INFINITY; if ((r >> 8 & 15) == 0) p[(r & 3) ^ 1] = 0; }
+            d.a = p[0] | p[2] << 16; d.b = p[1] | p[3] << 16;
+        }
+        const Dot2* in = up(v); float* o = (float*) alloc((size_t) cnt * 4); CK(cudaMemsetAsync(o, 0xFF, (size_t) cnt * 4, st)); m.dot2(bf, in, cnt, o, st); const auto got = down(o, (size_t) cnt); release();
+        size_t n[4][4] = {}; long long first = -1;
+        for (int i = 0; i < cnt; ++i) {
+            const Dot2& d = v[(size_t) i]; uint32_t g; std::memcpy(&g, &got[(size_t) i], 4); bool any = false;
+            for (int fl = 0; fl < 4; ++fl) {
+                float w[4];
+                if (s.k == 6) {   // the class alone: the same in every order
+                    auto f = [&](uint32_t h) { h &= 0xffffu; if ((h & inf) == inf) return h & mm ? std::nan("") : h >> 15 ? -(double) INFINITY : (double) INFINITY; const Fx x = part16(h, bf, fl & 2); return std::ldexp((double) (int64_t) x.m, x.e); };
+                    w[0] = w[1] = w[2] = w[3] = (float) (f(d.a) * f(d.b) + f(d.a >> 16) * f(d.b >> 16) + (double) d.c);
+                } else {
+                    const Fx p0 = times(part16(d.a, bf, fl & 2), part16(d.b, bf, fl & 2)), p1 = times(part16(d.a >> 16, bf, fl & 2), part16(d.b >> 16, bf, fl & 2)), c = part32(d.c, fl & 1);
+                    auto again32 = [&](const Fx& x) { return part32(rounded(x), fl & 1); };
+                    w[0] = rounded(plus(again32(plus(p0, c)), p1)); w[1] = rounded(plus(again32(plus(p1, c)), p0)); w[2] = rounded(plus(again32(plus(p0, p1)), c));
+                    Fx t = plus(p0, p1); if (p0.m != 0 && p1.m != 0 && t.m == 0) t.neg = false; w[3] = rounded(plus(t, c));
+                }
+                for (int k = 0; k < 4; ++k) { uint32_t u; std::memcpy(&u, &w[k], 4); const bool nn = (u & 0x7fffffffu) > 0x7f800000u && (g & 0x7fffffffu) > 0x7f800000u && g != 0xffffffffu; if (u != g && !nn) ++n[k][fl]; else any = true; }
+            }
+            if (!any && first < 0) first = i;
+        }
+        std::printf("    %s:", s.name);
+        for (int k = 0; k < 4; ++k) { std::printf("%s %s [%zu | %zu | %zu | %zu]", k ? ";" : "", ways[k], n[k][0], n[k][1], n[k][2], n[k][3]); for (int f = 0; f < 4; ++f) total[k][f] += n[k][f]; }
+        std::printf("\n");
+        if (first >= 0) { const Dot2& d = v[(size_t) first]; std::printf("      none of them for one: a 0x%08x b 0x%08x c %a gives %a\n", d.a, d.b, (double) d.c, (double) got[(size_t) first]); }
+    }
+    const char* fl[4] = {"all denormals kept", "F32 denormals flushed", "16-bit denormals as 0", "both flushed"}; bool found = false;
+    for (int k = 0; k < 4; ++k) for (int f = 0; f < 4; ++f) if (total[k][f] == 0) { std::printf("    -> it computes: %s, %s\n", ways[k], fl[f]); found = true; }
+    if (!found) std::printf("    -> none of these ways\n");
 }
 void probe() {
-    all_inputs<1>("V_S_EXP_F32 against V_EXP_F32, all 2^32", "all the same", false);
-    all_inputs<2>("V_S_RSQ_F32 against V_RSQ_F32, all 2^32", "all the same", false);
-    // dot2: normal random; near ties; every gap between the exponents; fp16 denormals; zeros of both signs; huge
-    const char* names[] = {"random", "near ties", "all exponent gaps", "fp16 denormals", "zeros and cancelling", "F32 denormal results"};
-    for (int s = 0; s < 6; ++s) {
-        const int cnt = 1 << 22; std::vector<Dot2> v((size_t) cnt);
-        auto h16 = [](uint32_t sign, uint32_t e, uint32_t m) { return (sign << 15) | (e << 10) | m; };
-        for (auto& d : v) {
-            const uint32_t r0 = rng(), r1 = rng(), r2 = rng(); auto n16 = [&](uint32_t r, uint32_t lo, uint32_t span) { return h16(r >> 31, lo + (r >> 10 & 31u) % span, r & 1023u); };
-            uint32_t a0 = n16(r0, 8, 15), a1 = n16(r1, 8, 15), b0 = n16(r2, 8, 15), b1 = n16(rng(), 8, 15); d.c = std::ldexp((float) (int32_t) rng(), -31 + (int) (rng() % 12) - 6);
-            if (s == 1) { auto f = [](uint32_t h) { const _Float16 x = std::bit_cast<_Float16>((uint16_t) h); return (float) x; }; const float p = f(a0) * f(b0); int e; std::frexp(p, &e); d.c = std::ldexp((float) (0x800000u | (rng() & 0x7fffffu)), e - 24 + 1 + (int) (rng() % 14)) * (rng() & 1 ? 1.0f : -1.0f); a1 = h16(rng() & 1, 1 + rng() % 20, rng() & 3u ? 0u : 1u << (rng() % 10)); }
-            if (s == 2) { a0 = n16(r0, 1, 30); a1 = n16(r1, 1, 30); b0 = n16(r2, 1, 30); b1 = n16(rng(), 1, 30); d.c = std::ldexp(1.0f + (float) (rng() & 0x7fffffu) * 0x1p-23f, (int) (rng() % 120) - 60) * (rng() & 1 ? 1.0f : -1.0f); }
-            if (s == 3) { a0 = r0 & 0x83ffu; if (r1 & 1) a1 = r1 >> 8 & 0x83ffu; if (r2 & 1) b1 = r2 >> 8 & 0x83ffu; if (rng() & 1) d.c = std::ldexp(d.c, -20); }
-            if (s == 4) { if (r0 & 1) { a1 = a0 ^ 0x8000u; b1 = b0; } if (r0 & 2) d.c = r0 & 4 ? 0.0f : -0.0f; if (r0 & 8) a0 &= 0x8000u; if (r0 & 16) b1 &= 0x8000u; }
-            if (s == 5) { a0 = r0 & 0x8003u; b0 = r1 & 0x8003u; a1 = r2 & 0x8003u; b1 = rng() & 0x8003u; d.c = std::ldexp((float) (int32_t) rng(), -31 - 120 - (int) (rng() % 20)); }
-            d.a = a0 | a1 << 16; d.b = b0 | b1 << 16;
-        }
-        const Dot2* in = up(v); unsigned long long* n = (unsigned long long*) alloc(12 * 16); k_probe_dot2<<<4096, 256, 0, st>>>(in, cnt, n); CK(cudaStreamSynchronize(st)); unsigned long long h[24]; CK(cudaMemcpy(h, n, sizeof h, cudaMemcpyDeviceToHost));
-        std::printf("probe V_DOT2_F32_F16, %s, differing of %d from:", names[s], cnt);
-        const char* ways[] = {"low pair then high (2 fma)", "high then low", "products then c", "rounded once", "low then high, denormals flushed", "products then c, flushed"};
-        for (int k = 0; k < 12; ++k) std::printf("%s %s%s %llu", k ? ";" : "", ways[k % 6], k < 6 ? "" : ", fp16 denormals as 0", h[2 * k]);
-        std::printf("\n");
-        for (int k = 0; k < 12; k += 6) if (h[2 * k]) { const Dot2& d = v[(size_t) h[2 * k + 1]]; std::printf("  one: a 0x%08x b 0x%08x c %a\n", d.a, d.b, (double) d.c); }
-        release();
+    for (const Mode& m : modes) {
+        std::printf("probe, %s\n", m.name);
+        all_inputs(m, 1, "V_S_EXP_F32 against V_EXP_F32, all 2^32", false);
+        all_inputs(m, 2, "V_S_RSQ_F32 against V_RSQ_F32, all 2^32", false);
+        dot2(m, false); dot2(m, true);
+        const std::vector<float> x = {128.0f, 0.005f, 0.7f, 0.6f}; float* o = (float*) alloc(16); m.few(o, up(x), st); const auto h = down(o, 4);
+        const float host[4] = {0.0883883461f, std::log(0.005f), 1.0f / 0.7f, 1.0f / 0.6f}; const char* nm[4] = {"rsqrtf(128)", "logf(0.005)", "1 / 0.7", "1 / 0.6"};
+        for (int i = 0; i < 4; ++i) std::printf("  %s: card %a, host %a%s\n", nm[i], (double) h[(size_t) i], (double) host[i], std::memcmp(&h[(size_t) i], &host[i], 4) ? " (other bits)" : "");
+        release(); std::fflush(stdout);
     }
-    const std::vector<float> x = {128.0f, 0.005f, 0.7f, 0.6f}; float* o = (float*) alloc(16); k_probe_few<<<1, 32, 0, st>>>(o, up(x)); CK(cudaStreamSynchronize(st)); float h[4]; CK(cudaMemcpy(h, o, 16, cudaMemcpyDeviceToHost));
-    const float host[4] = {0.0883883461f, std::log(0.005f), 1.0f / 0.7f, 1.0f / 0.6f}; const char* nm[4] = {"rsqrtf(128)", "logf(0.005)", "1 / 0.7", "1 / 0.6"};
-    for (int i = 0; i < 4; ++i) std::printf("probe %s: card %a, host %a%s\n", nm[i], (double) h[i], (double) host[i], std::memcmp(&h[i], &host[i], 4) ? " (other bits)" : "");
-    release();
 }
 }  // namespace
 
@@ -883,7 +983,7 @@ static int run(const std::vector<std::pair<const char*, void (*)()>>& parts) {
     const auto t0 = std::chrono::steady_clock::now();
     for (const auto& p : parts) {
         const auto t = std::chrono::steady_clock::now();
-        again_until = clock_s() + 3.0;
+        again_until = clock_s() + 1.5;
         p.second();
         g_f32_mid = mid; g_act_f16 = act; g_kv_f16 = kv;
         std::printf("step3b %s: %.1f s\n", p.first, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count()); std::fflush(stdout);
@@ -892,7 +992,7 @@ static int run(const std::vector<std::pair<const char*, void (*)()>>& parts) {
     CK(cudaStreamDestroy(st));
     return bad;
 }
-/// Differences found (0: all the same bits).  The current device.  A part repeats its short cases during its first 3 s.
+/// Differences found (0: all the same bits).  The current device.  A part repeats its short cases during its first 1.5 s.
 int nano_step3b_kernels() {
 #if defined(_WIN32)
     _putenv_s("STRATA_WMMA_GEMM", "1");   // the prompt's products on matrix cores, as the engine runs

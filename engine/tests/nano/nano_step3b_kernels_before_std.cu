@@ -1022,6 +1022,175 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
     __syncwarp();
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
+// ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1) ----
+//
+// `sampled_probs_warp` is `sampled_tail_warp`'s chain without the pick: the same arithmetic instruction for
+// instruction (top_p's cut in double over the top_k list, min_p's threshold in logit space, temperature, the two
+// ordered sums), leaving the row's probabilities in `ex[0 .. n_keep)` and returning n_keep in every lane.  It is a
+// copy, not a refactor, so the sampler's own kernels keep their SASS.
+__device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerParams& p, double* ex) {
+    const int lane = (int) (threadIdx.x & 31);
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        __syncwarp();
+        double sum = 0.0;
+        if (lane == 0)
+            for (int i = 0; i < k; ++i) sum += ex[i];
+        sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
+        for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
+        __syncwarp();
+        int cut = k;
+        if (lane == 0) {
+            double cum = 0.0;
+            for (int i = 0; i < k; ++i) {
+                cum += ex[i];
+                if (cum >= (double) p.top_p) { cut = i + 1; break; }
+            }
+        }
+        cut = __shfl_sync(kFullMask, cut, 0);
+        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
+        n_keep = cut;
+        __syncwarp();
+    }
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    float smx = sel_logit[0] * inv_t;
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0)
+        for (int i = 0; i < n_keep; ++i) sum += ex[i];
+    sum = __shfl_sync(kFullMask, sum, 0);
+    __syncwarp();
+    for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+    __syncwarp();
+    return n_keep;
+}
+/// THE VERIFIER (one warp per window row): the row's post-chain distribution p from the split sampler's block lists,
+/// then spec_prob.hpp's rule - accept the row's draft d with min(1, p(d)/q(d)) (q from the drafter's list for rows
+/// < n_q, a point mass otherwise), and write out[t] = d on an accept, the residual sample on a reject (never d), the
+/// plain sample on the window's last row.  The host's `while (window[a+1] == out[a]) ++a` is unchanged.  Rows are
+/// independent: each draws its own uniforms from its position (p.counter + t).  `dtok` holds the T-1 drafts.
+template<bool Augmented>
+__global__ void __launch_bounds__(32)
+spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k, int T,
+                         const int32_t* __restrict__ dtok, const int32_t* __restrict__ qbuf, int n_q,
+                         int* __restrict__ out) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    __shared__ double rw[kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k;
+    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+    const uint64_t pos = p.counter + (uint64_t) t;
+    const int d = t < T - 1 ? dtok[t] : -1;
+    const bool has_q = t < n_q;
+    const int32_t* qid = has_q ? qbuf + (size_t) t * strata::core::kSpecQStride : nullptr;
+    const float* qpr = has_q ? (const float*) (qid + strata::core::kSpecQEntries) : nullptr;
+    const auto kind = strata::core::proposal::rowkind(t, T, n_q);
+    // lane 0: p(d), q(d) and the accept decision.  dec: 0 plain sample, 1 accept, 2 reject; point: no usable q(d)
+    int dec = 0, point = 1;
+    if (lane == 0 && d >= 0) {
+        double pd = 0.0;
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_ids[i] == d) { pd = ex[i]; break; }
+        double qd = -1.0;
+        if (has_q)
+            for (int i = 0; i < strata::core::kSpecQEntries && qid[i] >= 0; ++i)
+                if (qid[i] == d) { qd = (double) qpr[i]; break; }
+        point = qd > 0.0 ? 0 : 1;
+        const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept);
+        dec = (pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd)) ? 1 : 2;
+        if constexpr (Augmented) {
+            // An explicit mu candidate cannot silently become a point proposal.
+            if (has_q && (!(qd > 0.0) || !isfinite(qd))) dec = 3;
+        }
+    }
+    if constexpr (Augmented) {
+        if (lane == 0 && kind == strata::core::proposal::RowKind::MuOffer && (d < 0 || d >= n_vocab)) dec = 3;
+        if (lane == 0 && kind == strata::core::proposal::RowKind::NullTail) {
+            // Last row (including T=1) has d=-1, no dtok read or acceptance draw.
+            dec = 2; point = 0;
+        }
+    }
+    dec = __shfl_sync(kFullMask, dec, 0);
+    point = __shfl_sync(kFullMask, point, 0);
+    if (dec == 2) {   // the residual weights over p's support: max(0, p - q), or p without d for a point mass
+        for (int i = lane; i < n_keep; i += 32) {
+            double wi;
+            if (point) {
+                wi = sel_ids[i] == d ? 0.0 : ex[i];
+            } else {
+                double qi = 0.0;
+                for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
+                    if (qid[j] == sel_ids[i]) { qi = (double) qpr[j]; break; }
+                wi = ex[i] - qi;
+                if (wi < 0.0) wi = 0.0;
+            }
+            rw[i] = wi;
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        int tok;
+        if (dec == 3) {
+            tok = strata::core::proposal::kProposalSamplerErrorToken;
+        } else if (dec == 0) {   // no draft on this row: the plain sample, the exact-match sampler's own draw
+            const float u = philox_uniform(p.seed, pos);
+            double cum = 0.0;
+            tok = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { tok = sel_ids[i]; break; }
+            }
+        } else if (dec == 1) {
+            tok = d;
+        } else {
+            double sum = 0.0;
+            for (int i = 0; i < n_keep; ++i) sum += rw[i];
+            if (!(sum > 0.0)) {
+                if constexpr (Augmented) {
+                    tok = kind == strata::core::proposal::RowKind::NullTail
+                        ? strata::core::proposal::kProposalSamplerErrorToken : d;
+                } else {
+                    tok = d;   // preserve the legacy non-NULL rounding behavior
+                }
+            } else {
+                const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrResid);
+                double cum = 0.0;
+                int last = -1;
+                tok = sel_ids[0];
+                bool done = false;
+                for (int i = 0; i < n_keep; ++i) {
+                    if (!(rw[i] > 0.0)) continue;
+                    last = i;
+                    cum += rw[i] / sum;
+                    if ((double) u < cum) { tok = sel_ids[i]; done = true; break; }
+                }
+                if (!done && last >= 0) tok = sel_ids[last];
+            }
+        }
+        out[t] = tok;
+    }
+}
 // Which sampled path runs, read once: `STRATA_OLD_SAMPLER=1` is `sampler_kernel` (engine 0.1.20),
 // `STRATA_SAMPLER_ONE_BLOCK=1` the one-block kernel; by default the split top_k wherever it applies.
 enum class SampledPath { Split, OneBlock, Old };
@@ -1209,6 +1378,44 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
+}
+template<bool Augmented>
+static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
+                        void* stream) {
+    if constexpr (Augmented) {
+        if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
+            (n_tokens > 1 && dtok == nullptr)) return false;
+    }
+    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || p.temperature <= 0.0f) return false;
+    if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
+    const int k = sampled_k(p.top_k, n_vocab);
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
+        stream_capturing(stream))
+        return false;
+    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    if (scratch == nullptr) return false;
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
+    spec_verify_merge_kernel<Augmented><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks, n_vocab, p, k,
+                                                                                    n_tokens, dtok, qbuf, n_q, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        if constexpr (Augmented) return false;
+        std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) {
+        const cudaError_t sync = cudaDeviceSynchronize();
+        if constexpr (Augmented) { if (sync != cudaSuccess) return false; }
+    }
+    return true;
+}
+bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
+                        void* stream) {
+    return sample_tokens_spec_impl<false>(logits, n_tokens, n_vocab, history, history_len, p, dtok, qbuf, n_q, out, stream);
 }
 }  // namespace smp
 
