@@ -1,6 +1,7 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/platform/tick.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/stall_watch.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -1328,8 +1329,13 @@ void ExpertPool::wait_parked(const char* what) {
 void ExpertPool::wait_done(int n) {
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    uint32_t spins = 0, seen = 0;
-    std::chrono::steady_clock::time_point t0{};
+    uint32_t spins = 0;
+    StallWatch watch;
+    const auto work = [this] {   // each worker's current task (a task is claimed once): it moves while a batch counts none finished yet
+        uint64_t w = 0;
+        for (int i = 0; i < n_; ++i) w = (w ^ (uint32_t) wline_[(size_t) i].state.load(std::memory_order_relaxed)) * 1099511628211ull;
+        return w;
+    };
     for (;;) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
@@ -1339,9 +1345,7 @@ void ExpertPool::wait_done(int n) {
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
         strata_cpu_pause();
         if ((++spins & 1023u) != 0) continue;
-        const auto now = std::chrono::steady_clock::now();
-        if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
-        else if (now - t0 > kStall) {
+        if (watch.stalled(std::chrono::steady_clock::now(), d, kStall, work)) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked%s - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_count(), n_, numa_counters().c_str());

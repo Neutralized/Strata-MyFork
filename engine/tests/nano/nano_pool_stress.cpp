@@ -5,6 +5,7 @@
 //   nano_pool_stress [seconds]
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/stall_watch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -84,6 +85,29 @@ int main(int argc, char** argv) {
             }
             if (!ok || longest > (units + want - 1) / want * 16) bad("row cuts");
         }
+
+    // the stall watch, on made-up times: `step` seconds between checks, a finished task every `done_s`, another task taken every `work_s` (0: never)
+    const auto watched = [](double step, double done_s, double work_s, double end_s) {   // when it gives up, -1: not by end_s
+        cpu::StallWatch w;
+        const auto at = [](double s) { return cpu::StallWatch::Time(std::chrono::nanoseconds((int64_t) (s * 1e9))); };
+        for (double s = 5; s < end_s; s += step)
+            if (w.stalled(at(s), done_s > 0 ? (uint32_t) (s / done_s) : 0u, std::chrono::seconds(60), [&] { return work_s > 0 ? (uint64_t) (s / work_s) : 7ull; }))
+                return s - 5;
+        return -1.0;
+    };
+    for (double step : {0.001, 0.4, 3.0}) {
+        const double t = watched(step, 0, 0, 200);
+        if (t < 60 || t > 61.1 + 2 * step) bad("a batch without progress is given up after 60 s");
+        if (watched(step, 0, 50, 1000) >= 0) bad("tasks taken inside one uncounted batch are progress");
+        if (watched(step, 50, 0, 1000) >= 0) bad("tasks finished are progress");
+        if (watched(step, 0, 70, 1000) < 0) bad("one task of 70 s is a stall");
+    }
+    {   // a short wait never looks at the workers' lines
+        cpu::StallWatch w;
+        int looks = 0;
+        for (int us = 0; us < 900'000; us += 35) (void) w.stalled(cpu::StallWatch::Time(std::chrono::microseconds(us)), 0, std::chrono::seconds(60), [&] { return (uint64_t) ++looks; });
+        if (looks != 0) bad("a short wait looked at the workers");
+    }
 
     std::atomic<long> beat{0};
     std::atomic<bool> over{false};
