@@ -2008,7 +2008,7 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm_f64(const __nv_bfloat16* 
 // outputs a block, TM x TN a thread.  Every output is k_nano_f32_gemm's: the products of a 16-wide k slice summed by fmaf in
 // ascending k from 0, the slices' sums added to the output in ascending order, then C (+)= it.  Whole tiles, K a multiple of 16,
 // rows and strides of whole 16 bytes.  A thread has the rows tm + 16 i and the columns tn + 16 j (TRB) or TN tn + j.
-// lower: A is lower triangular, the slices right of a tile's diagonal are left out (exact zeros: the same sums for a finite B).
+// lower: A is lower triangular, the slices right of a tile's diagonal are left out (exact zeros: the same sums for a finite B, up to the sign of a zero).
 template <int TM, int TN, bool TRB, bool ADD>
 __global__ void __launch_bounds__(256) k_nano_f32_gemm_rt(const float* __restrict__ A, int lda, long long sA, const float* __restrict__ B,
                                                           int ldb, long long sB, float* __restrict__ C, int ldc, long long sC, int K, bool lower) {
@@ -3008,7 +3008,7 @@ __global__ void __launch_bounds__(128) k_gdp_wy_prepare(const __nv_bfloat16* __r
 }
 
 // Both factors are lower triangular.  M >= 8: the products that are exact zeros for a whole wave are left out (the same sums for a
-// finite L), a row's 4 values in one load.
+// finite L, up to the sign of a zero), a row's 4 values in one load.
 template <int M>
 __device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][100]) {
     constexpr int bottom = (M == 64) ? 32 : M;
