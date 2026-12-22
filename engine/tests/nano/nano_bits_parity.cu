@@ -202,6 +202,7 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
     if (only.find("step3") != std::string::npos) { bad = nano_step3_parity(); std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0; }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    std::printf("part step3 not run (the kernels before the rewrite against now): --only step3\n");
     bad += window_experts(); bad += draft_prob(); bad += end_word(); bad += end_word_graph(dev, true); (void) end_word_graph(dev, false);
     {
         const int d[3] = {3072, 9216, 4608}, tot = 16896, TM = 4096;

@@ -122,14 +122,15 @@ void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n));
 template <class T> T* up(const std::vector<T>& v) { T* d = static_cast<T*>(alloc(std::max<size_t>(1, v.size()) * sizeof(T))); if (!v.empty()) CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
 void release() { CK(cudaStreamSynchronize(st)); for (void* p : held) CK(cudaFree(p)); held.clear(); }
 
-// kind 0: normal; 1: 13 distinct values, -0 and +0 among them; 2: one value in 97 a denormal, a huge or a tiny one; 3: also infinities and NaN
+// kind 0: normal; 1: 13 distinct values, -0 and +0 among them; 2: one value in 97 a denormal (of F32 or fp16), a huge or a tiny one; 3: also
+// infinities and NaN
 std::vector<float> gen(size_t n, float s, int kind = 0) {
     std::normal_distribution<float> nd(0.0f, s);
     std::vector<float> v(n);
-    const float inf = std::numeric_limits<float>::infinity(), odd[8] = {1e-40f, -3e-42f, 60000.0f * s, -60000.0f * s, 1e-30f, inf, -inf, std::nanf("")};
+    const float inf = std::numeric_limits<float>::infinity(), odd[10] = {1e-40f, -3e-42f, 60000.0f * s, -60000.0f * s, 1e-30f, 3e-6f, -4e-7f, inf, -inf, std::nanf("")};
     for (auto& x : v) {
         if (kind == 1) { const int k = (int) (rng() % 13); x = k == 0 ? -0.0f : k == 1 ? 0.0f : (float) (k - 7) * 0.25f * s; }
-        else { x = nd(rng); if (kind >= 2 && rng() % 97 == 0) x = odd[rng() % (kind == 3 ? 8 : 5)]; }
+        else { x = nd(rng); if (kind >= 2 && rng() % 97 == 0) x = odd[rng() % (kind == 3 ? 10 : 7)]; }
     }
     return v;
 }
@@ -198,16 +199,26 @@ void timed(const std::string& name, const char* at, const Go& a, const Go& b) {
     std::snprintf(t, sizeof t, "  %s %.1f -> %.1f", at, ta, tb);
     sums[name].times += t;
 }
-/// both on the same start; `at` (not null): timed under that label
+double again_until = 0; size_t again = 0;   // a part's end of repeats (s of `clock_s`), how many it made
+double clock_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+/// both on the same start, the new one a few times more while the part has time for it (a race need not show the first time); `at` (not
+/// null): timed under that label
 void check(const std::string& name, const std::vector<Out>& o, const Go& a, const Go& b, const char* at = nullptr) {
     prepare(o); a(); const auto ra = result(o);
-    prepare(o); b(); const auto rb = result(o);
     size_t n = 0;
-    for (size_t i = 0; i < ra.size(); ++i) n += ra[i] != rb[i];
+    for (int k = 0; k < 5; ++k) {
+        const double t = clock_s();
+        if (k > 0 && t > again_until) break;
+        prepare(o); b(); const auto rb = result(o);
+        const size_t was = n;
+        if (std::memcmp(ra.data(), rb.data(), ra.size()) != 0) for (size_t i = 0; i < ra.size(); ++i) n += ra[i] != rb[i];
+        if (k > 0) { ++again; if (n != was && was == 0) std::printf("step3 %s: differs in run %d, not in the first\n", name.c_str(), k + 1); }
+        if (clock_s() - t > 0.008) break;   // a long case: once
+    }
     size_t live = 0;
     for (size_t i = 0; i < ra.size(); ++i) live += ra[i] != 0xAB;
     if (live == 0) { std::printf("step3 %s: nothing was written\n", name.c_str()); ++n; }
-    if (n) std::printf("step3 %s, case %d: %zu of %zu bytes differ\n", name.c_str(), sums[name].cases + 1, n, ra.size());
+    if (n) std::printf("step3 %s, case %d: %zu bytes differ (of %zu a run)\n", name.c_str(), sums[name].cases + 1, n, ra.size());
     add(name, n, ra.size());
     if (at) timed(name, at, a, b);
 }
@@ -237,6 +248,9 @@ void norms() {
         const bf* upd = wide ? (const bf*) inf32 : in;
         check("write and read", {state(s, s0, F32), out(oa, n, o16)}, [&] { before::nk::nc_wide_write_read(s, upd, nullptr, rb, keep, 1.0f, ra, na, oa, T, H, 1e-5f, st, true, wide != 0); },
               [&] { nc_wide_write_read(s, upd, nullptr, rb, keep, 1.0f, ra, na, oa, T, H, 1e-5f, st, true, wide != 0); }, tm);
+        const bf* ext = wide ? (const bf*) up(gen((size_t) T * H, 0.5f, kind)) : up16(gen((size_t) T * H, 0.5f, kind), false);
+        check("two updates and read", {state(s, s0, F32), out(oa, n, o16)}, [&] { before::nk::nc_wide_write_read(s, upd, ext, rb, keep, 1.0f, ra, na, oa, T, H, 1e-5f, st, true, wide != 0); },
+              [&] { nc_wide_write_read(s, upd, ext, rb, keep, 1.0f, ra, na, oa, T, H, 1e-5f, st, true, wide != 0); }, tm);
         check("RMSNorm", {out(oa, n, o16)}, [&] { before::nk::nc_rmsnorm_bf16(in, na, oa, T, H, 1e-5f, st); }, [&] { nc_rmsnorm_bf16(in, na, oa, T, H, 1e-5f, st); }, tm);
         check("RMSNorm of F32", {out(oa, n, o16)}, [&] { before::nk::nc_rmsnorm_f32_to_bf16(inf32, na, oa, T, H, 1e-5f, st, nullptr); },
               [&] { nc_rmsnorm_f32_to_bf16(inf32, na, oa, T, H, 1e-5f, st, nullptr); }, tm);
@@ -295,12 +309,15 @@ void ssm() {
         auto rec = [&](bool old, const bf* qq, bf* yy, float* h, bool ro) {
             (old ? before::nk::nc_gdp_recurrence : nc_gdp_recurrence)(qq, k, v, dec, bet, A, bias, m, yy, T, HD, 128, 64, 3, -1e30f, st, h, true, true, ro, f);
         };
-        if (T <= 40) {
-            check("recurrence", {om, oy}, [&] { rec(true, q, y, nullptr, false); }, [&] { rec(false, q, y, nullptr, false); }, tm);
-            check("recurrence, read-only", {om, oy}, [&] { rec(true, q, y, nullptr, true); }, [&] { rec(false, q, y, nullptr, true); }, tm);
-            check("commit's recurrence", {om}, [&] { rec(true, q, y, nullptr, false); }, [&] { rec(false, nullptr, nullptr, nullptr, false); }, tm);
+        if (T <= 40) for (int rows : {2, 4}) {   // the value rows a wave takes: both widths, timed, to choose from
+            nano_gdp_rows_set(rows);
+            const std::string rw = label(", rows ", rows);
+            check("recurrence" + rw, {om, oy}, [&] { rec(true, q, y, nullptr, false); }, [&] { rec(false, q, y, nullptr, false); }, tm);
+            check("read-only recurrence" + rw, {om, oy}, [&] { rec(true, q, y, nullptr, true); }, [&] { rec(false, q, y, nullptr, true); }, tm);
+            check("commit's recurrence" + rw, {om}, [&] { rec(true, q, y, nullptr, false); }, [&] { rec(false, nullptr, nullptr, nullptr, false); }, tm);
             if (hist) check("recurrence with history", {om, oy, out(hist, (size_t) T * HD * 64 * 128 * 4, F32)}, [&] { rec(true, q, y, hist, true); }, [&] { rec(false, q, y, hist, true); });
         }
+        nano_gdp_rows_set(0);
         if (T >= 16) {
             const size_t wb = nc_gdp_wy_workspace_bytes(T, HD); void* ws = alloc(wb);
             auto wy = [&](bool old) {
@@ -316,6 +333,43 @@ void ssm() {
         release();
     }
     CK(cudaStreamSynchronize(st)); cublasDestroy(blas);
+    report();
+}
+
+// The shapes nc_gdp_recurrence takes besides the model's: other value widths, both orders of k / v / beta, A not yet -exp(A), every
+// combination of the formats; and the 128-lane kernel (unaligned buffers, or not three reflectors), which only knows 64 value rows.
+void shapes() {
+    const int HD = 5;
+    for (int dv : {8, 16, 32, 64, 128}) for (int T : {1, 3}) for (int kind : {0, 3}) for (unsigned f = 0; f < 4; ++f) for (int half = 0; half < 2; ++half) for (int o = 0; o < 4; ++o) {
+        g_act_f16 = half != 0;
+        const bool outer = (o & 1) != 0, prebaked = (o & 2) != 0; const int k2 = kind == 3 ? 2 : kind;
+        bf *q = up16(gen((size_t) T * HD * 128, 1.0f, kind), half != 0), *k = up16(gen((size_t) T * 3 * HD * 128, 1.0f, kind), half != 0), *v = up16(gen((size_t) T * 3 * HD * dv, 1.0f, kind), half != 0);
+        const auto fd = gen((size_t) T * HD, 1.0f, k2), fb = gen((size_t) T * 3 * HD, 1.0f, k2);
+        bf *dec = f & 1u ? (bf*) up(fd) : up16(fd, false), *bet = f & 1u ? (bf*) up(fb) : up16(fb, false);
+        std::vector<float> a((size_t) HD); for (auto& x : a) x = (prebaked ? -0.5f : 0.1f) - (float) (rng() % 1000) * 0.002f;
+        float *A = up(a), *bias = up(gen(HD, 0.5f));
+        const auto m0 = gen((size_t) HD * dv * 128, 0.3f, k2); float* m = up(m0);
+        const size_t on = (size_t) T * HD * dv * (f & 2u ? 4 : 2); bf* y = (bf*) alloc(on);
+        for (int rows : {2, 4}) {
+            nano_gdp_rows_set(rows);
+            auto rec = [&](bool old, bool commit) { (old ? before::nk::nc_gdp_recurrence : nc_gdp_recurrence)(commit && !old ? nullptr : q, k, v, dec, bet, A, bias, m, commit && !old ? nullptr : y, T, HD, 128, dv, 3, -1e30f, st, nullptr, prebaked, outer, false, f); };
+            check("recurrence, other shapes", {state(m, m0, F32), out(y, on, f & 2u ? F32 : BF16)}, [&] { rec(true, false); }, [&] { rec(false, false); });
+            if (rows == 4 || dv == 64) check("commit, other shapes", {state(m, m0, F32)}, [&] { rec(true, true); }, [&] { rec(false, true); });
+        }
+        nano_gdp_rows_set(0);
+        release();
+    }
+    g_act_f16 = false;
+    for (int hh : {1, 2, 3, 4}) for (int T : {1, 3}) for (int kind = 0; kind < 4; ++kind) for (int outer = 0; outer < 2; ++outer) {
+        const auto vf = gen((size_t) T * hh * HD * 64, 1.0f, kind); auto vs = vf; vs.insert(vs.begin(), 0.0f);
+        bf *q = up16(gen((size_t) T * HD * 128, 1.0f, kind), false), *k = up16(gen((size_t) T * hh * HD * 128, 1.0f, kind), false), *v = up16(vf, false), *off = up16(vs, false) + 1;   // off: not on 4 bytes
+        bf *dec = up16(gen((size_t) T * HD, 1.0f), false), *bet = up16(gen((size_t) T * hh * HD, 1.0f), false);
+        float *A = up(gen(HD, 0.3f)), *bias = up(gen(HD, 0.5f)); const auto m0 = gen((size_t) HD * 64 * 128, 0.3f, kind == 3 ? 2 : kind); float* m = up(m0);
+        const size_t on = (size_t) T * HD * 64 * 2; bf* y = (bf*) alloc(on);
+        auto rec = [&](bool old) { (old ? before::nk::nc_gdp_recurrence : nc_gdp_recurrence)(q, k, old || hh == 3 ? off : v, dec, bet, A, bias, m, y, T, HD, 128, 64, hh, -1e30f, st, nullptr, false, outer != 0, false, 0u); };
+        check("recurrence, 128 lanes", {state(m, m0, F32), out(y, on, BF16)}, [&] { rec(true); }, [&] { rec(false); });
+        release();
+    }
     report();
 }
 
@@ -543,19 +597,20 @@ void sampling() {
 }
 }  // namespace
 
-/// Differences found (0: all the same bits).  The current device; about a minute.
+/// Differences found (0: all the same bits).  The current device.  A part repeats its short cases during its first 3 s.
 int nano_step3_parity() {
     const int mid = g_f32_mid; const bool act = g_act_f16, kv = g_kv_f16;
     CK(cudaStreamCreate(&st));
     const auto t0 = std::chrono::steady_clock::now();
-    const std::pair<const char*, void (*)()> parts[] = {{"norms", norms}, {"ssm", ssm}, {"products", products}, {"attention", attention}, {"experts", experts}, {"streaming", streaming}, {"sampling", sampling}};
+    const std::pair<const char*, void (*)()> parts[] = {{"norms", norms}, {"ssm", ssm}, {"shapes", shapes}, {"products", products}, {"attention", attention}, {"experts", experts}, {"streaming", streaming}, {"sampling", sampling}};
     for (const auto& p : parts) {
         const auto t = std::chrono::steady_clock::now();
+        again_until = clock_s() + 3.0;
         p.second();
         g_f32_mid = mid; g_act_f16 = act; g_kv_f16 = kv;
         std::printf("step3 %s: %.1f s\n", p.first, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
     }
-    std::printf("step3: %s, %.1f s\n", bad ? "DIFFERENCES" : "all the same bits", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::printf("step3: %s, %zu repeats, %.1f s\n", bad ? "DIFFERENCES" : "all the same bits", again, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     CK(cudaStreamDestroy(st));
     return bad;
 }
