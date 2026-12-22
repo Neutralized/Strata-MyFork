@@ -340,7 +340,7 @@ void ssm() {
 // combination of the formats; and the 128-lane kernel (unaligned buffers, or not three reflectors), which only knows 64 value rows.
 void shapes() {
     const int HD = 5;
-    for (int dv : {8, 16, 32, 64, 128}) for (int T : {1, 3}) for (int kind : {0, 3}) for (unsigned f = 0; f < 4; ++f) for (int half = 0; half < 2; ++half) for (int o = 0; o < 4; ++o) {
+    for (int dv : {8, 16, 32, 64, 128}) for (int T : {1, 3}) for (int kind : {0, 2, 3}) for (unsigned f = 0; f < 4; ++f) for (int half = 0; half < 2; ++half) for (int o = 0; o < 4; ++o) {
         g_act_f16 = half != 0;
         const bool outer = (o & 1) != 0, prebaked = (o & 2) != 0; const int k2 = kind == 3 ? 2 : kind;
         bf *q = up16(gen((size_t) T * HD * 128, 1.0f, kind), half != 0), *k = up16(gen((size_t) T * 3 * HD * 128, 1.0f, kind), half != 0), *v = up16(gen((size_t) T * 3 * HD * dv, 1.0f, kind), half != 0);
