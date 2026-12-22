@@ -14,6 +14,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "../prefill/wmma_gemm.h"
+#include "../kernels/cuda/lane_ops.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +38,7 @@ inline void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, c
 }  // namespace ncpdl
 
 namespace strata::nano::nk {
+namespace lanes = strata::kernels::lanes;
 
 // ---- UP nc_kernels.cu:19-48
 // ---- Runtime per-device SM capability cache ----
@@ -345,11 +347,11 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     int lane = tid & 31;
     int wid  = tid >> 5;
     if (lane == 0) s_warp[wid] = sumsq;
-    __syncthreads();
+    lanes::lds_barrier();
     float total = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) total = warp_reduce_sum(total);
     if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
-    __syncthreads();
+    lanes::lds_barrier();
     const float inv_rms = s_warp[0];
 
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
@@ -498,11 +500,11 @@ __device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq
     const int lane = tid & 31;
     const int wid  = tid >> 5;
     if (lane == 0) s_warp[wid] = sumsq;
-    __syncthreads();
+    lanes::lds_barrier();
     float total = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) total = warp_reduce_sum(total);
     if (tid == 0) s_warp[8] = rsqrtf(total / (float)H + eps);
-    __syncthreads();
+    lanes::lds_barrier();
     const float inv_rms = s_warp[8];
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
     #pragma unroll
@@ -728,11 +730,11 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
     int lane = tid & 31;
     int wid  = tid >> 5;
     if (lane == 0) s_warp[wid] = sumsq;
-    __syncthreads();
+    lanes::lds_barrier();
     float tot = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) tot = warp_reduce_sum(tot);
     if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
-    __syncthreads();
+    lanes::lds_barrier();
     float inv_rms = s_warp[0];
 
     __nv_bfloat16* dst = out + (int64_t)t * H;
@@ -784,7 +786,7 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
     int lane = tid & 31;
     int wid  = tid >> 5;
     if (lane == 0) { s_sum[wid] = sum; s_sq[wid] = sumsq; }
-    __syncthreads();
+    lanes::lds_barrier();
     float ts = (tid < 8) ? s_sum[tid] : 0.0f;
     float tq = (tid < 8) ? s_sq[tid] : 0.0f;
     if (wid == 0) { ts = warp_reduce_sum(ts); tq = warp_reduce_sum(tq); }
@@ -794,7 +796,7 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
         s_sum[0] = mean;
         s_sq[0]  = rsqrtf(var + eps);
     }
-    __syncthreads();
+    lanes::lds_barrier();
     float mean = s_sum[0];
     float inv_std = s_sq[0];
     __nv_bfloat16* dst = out + (int64_t)t * H;
@@ -1930,7 +1932,7 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm_rt(const float* __restric
             const int n = n0 + c, k = k0 + kk;
             Bs[kk][c] = (n < N && k < K) ? (trB ? B[(long long) n * ldb + k] : B[(long long) k * ldb + n]) : 0.0f;
         }
-        __syncthreads();
+        lanes::lds_barrier();
         const int kk_end = min(16, K - k0);
         float part[TM][TN];
 #pragma unroll
@@ -1952,7 +1954,7 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm_rt(const float* __restric
         for (int i = 0; i < TM; ++i)
 #pragma unroll
             for (int j = 0; j < TN; ++j) acc[i][j] += part[i][j];
-        __syncthreads();
+        lanes::lds_barrier();
     }
 #pragma unroll
     for (int i = 0; i < TM; ++i) {
@@ -2344,6 +2346,7 @@ void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_hist) {
     k_gdp_conv1d_silu<<<(C + 255) / 256, 256, 0, stream>>>(in, out, conv_state, conv_w, T, C, conv_hist);
 }
+template <bool QOUT>   // false (a commit): q moves its state on, nobody reads the filtered q
 __global__ void k_gdp_conv1d_silu_qkv(
     const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq,
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
@@ -2382,8 +2385,10 @@ __global__ void k_gdp_conv1d_silu_qkv(
 
     for (int t = 0; t < T; ++t) {
         float x = nano_ld16(in + (int64_t)t * C + c, h16);
-        float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
-        nano_st16(out + (int64_t)t * C + c, d_silu(y), h16);
+        if (QOUT || g >= dq) {
+            float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+            nano_st16(out + (int64_t)t * C + c, d_silu(y), h16);
+        }
         s0 = s1; s1 = s2; s2 = x;
         if (conv_hist != nullptr) {
             __nv_bfloat16* ht = conv_hist + ((int64_t)t * C + c) * 3;
@@ -2464,12 +2469,12 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist, bool ro) {
     int tot = dq + dk + dv;
-    if (g_nano_conv_rows && T >= 16 && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr && q_in != q_out && k_in != k_out && v_in != v_out) {
+    if (g_nano_conv_rows && T >= 16 && q_out != nullptr && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr && q_in != q_out && k_in != k_out && v_in != v_out) {
         k_nano_conv1d_silu_qkv_rows<<<dim3((unsigned) ((tot + 255) / 256), (unsigned) ((T + kConvRows - 1) / kConvRows)), 256, 0, stream>>>(
             q_in, q_out, q_st, q_w, dq, k_in, k_out, k_st, k_w, dk, v_in, v_out, v_st, v_w, dv, T, ro, nano_act_f16());
         return;
     }
-    ncpdl::launch(k_gdp_conv1d_silu_qkv, dim3((tot + 255) / 256), dim3(256), 0, stream,
+    ncpdl::launch(q_out != nullptr ? k_gdp_conv1d_silu_qkv<true> : k_gdp_conv1d_silu_qkv<false>, dim3((tot + 255) / 256), dim3(256), 0, stream,
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
         v_in, v_out, v_st, v_w, dv,
@@ -2585,6 +2590,7 @@ __device__ __forceinline__ float gdp_gate(const __nv_bfloat16* p, int64_t i, uns
 }
 // Zero-barrier, zero-shared-mem, float4/uint2 vectorized 1-warp-per-2-dv-rows GDP recurrence
 // (same 192/320-block grid as k_gdp_recurrence_128x8, eliminates 12 __syncthreads()/token).
+template <bool OUT>   // false (a commit): the state only, neither q nor out is touched
 __global__ void k_gdp_recurrence_warp128x8(
     const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
     const __nv_bfloat16* __restrict__ k,          // [T, H, n_hh, 128] or [T, n_hh, H, 128]
@@ -2641,6 +2647,7 @@ __global__ void k_gdp_recurrence_warp128x8(
             s1.x = fmaf(d1, kx, s1.x); s1.y = fmaf(d1, ky, s1.y); s1.z = fmaf(d1, kz, s1.z); s1.w = fmaf(d1, kw, s1.w);
         }
 
+        if constexpr (OUT) {
         const uint2 qb = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
         const float2 q01 = nano_ld162(qb.x, (f32 & 4u) != 0);
         const float2 q23 = nano_ld162(qb.y, (f32 & 4u) != 0);
@@ -2654,6 +2661,7 @@ __global__ void k_gdp_recurrence_warp128x8(
             *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + ((int64_t)t * H + h) * dv + dv0) = make_float2(o0, o1);
         } else if (lane == 0) {
             *reinterpret_cast<uint32_t*>(out + ((int64_t)t * H + h) * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
+        }
         }
         if (ssm_hist != nullptr) {
             float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
@@ -2680,12 +2688,12 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
     if (dk == 128 && (dv & 7) == 0 && aligned) {
-        ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
+        ncpdl::launch(out != nullptr ? k_gdp_recurrence_warp128x8<true> : k_gdp_recurrence_warp128x8<false>, grid, dim3(128), 0, stream,
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
             decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32);
         return;
     }
-    if (f32) { std::fprintf(stderr, "[nano] FATAL: F32 gates need the aligned GDP kernel\n"); std::abort(); }
+    if (f32 || out == nullptr) { std::fprintf(stderr, "[nano] FATAL: F32 gates and a commit need the aligned GDP kernel\n"); std::abort(); }
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
         decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro);
@@ -2799,7 +2807,7 @@ __device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][97]) {
             }
             v[j] = phase ? -x : x;
         }
-        __syncthreads();
+        lanes::lds_barrier();
         #pragma unroll
         for (int j = 0; j < count; ++j) {
             const int id = j * 256 + threadIdx.x;
@@ -2808,7 +2816,7 @@ __device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][97]) {
             const int col = base + (id % M);
             if (row < 96) L[row][col] = v[j];
         }
-        __syncthreads();
+        lanes::lds_barrier();
     }
 }
 
@@ -2825,12 +2833,12 @@ __global__ void k_gdp_wy_factor(GdpWyBlock* __restrict__ blocks) {
         }
         g[id][0] = f;
     }
-    __syncthreads();
+    lanes::lds_barrier();
     for (int p = id; p < 96 * 96; p += 256) {
         const int i = p / 96, j = p % 96;
         L[i][j] = (j == i) ? 1.0f : ((j < i) ? (z.beta[i] * z.gram[i][j] * g[i / 3][j / 3 + 1]) : 0.0f);
     }
-    __syncthreads();
+    lanes::lds_barrier();
     d_gdp_wy_invert<1>(L);
     d_gdp_wy_invert<2>(L);
     d_gdp_wy_invert<4>(L);
@@ -3001,7 +3009,7 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
     const int tid = threadIdx.x;
     const int row = tid >> 1, jg = tid & 1;
     for (int p = tid; p < JW * 128; p += 320) S_s[p / 128][p % 128] = ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)];
-    __syncthreads();
+    lanes::lds_barrier();
     for (int c = 0; c < nchunks; ++c) {
         const GdpWyBlock& z = blocks[(int64_t)c * H + h];
         if (tid < 256) {  // U[m][4jg..4jg+3], m = row
@@ -3022,7 +3030,7 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
             U_s[4 * jg + 2][row] = acc[2] + bs.z;
             U_s[4 * jg + 3][row] = acc[3] + bs.w;
         }
-        __syncthreads();
+        lanes::lds_barrier();
         {  // y[row][4jg..4jg+3], row < 160
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             const float4* rr = reinterpret_cast<const float4*>(&z.r[row][0]);
@@ -3058,7 +3066,7 @@ __global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_sta
                 for (int q = 0; q < 4; ++q) S_s[4 * jg + q][row - 32] = fmaf(total, S_s[4 * jg + q][row - 32], acc[q]);
             }
         }
-        __syncthreads();
+        lanes::lds_barrier();
     }
     for (int p = tid; p < JW * 128; p += 320) ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)] = S_s[p / 128][p % 128];
 }
@@ -3262,7 +3270,7 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
     float g = (x32 ? reinterpret_cast<const float*>(x)[idx] : nc_bf16_to_f32_dev(x[idx])) * d_silu(nano_ld16(z + idx, h16));
     float sq = warp_reduce_sum(g * g);
     if ((tid & 31) == 0) s_w[tid >> 5] = sq;
-    __syncthreads();
+    lanes::lds_barrier();
     float inv_rms = rsqrtf((s_w[0] + s_w[1]) / (float)dv + eps);
     float wt = nc_bf16_to_f32_dev(w[(int64_t)h * dv + tid]);
     nano_st16(out + idx, g * inv_rms * wt, h16);
@@ -3525,7 +3533,7 @@ __global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __rest
     sumsq = warp_reduce_sum(sumsq);
     const int lane = tid & 31, wid = tid >> 5;
     if (lane == 0) { s_sum[wid] = sum; s_sq[wid] = sumsq; }
-    __syncthreads();
+    lanes::lds_barrier();
     float ts = (tid < 8) ? s_sum[tid] : 0.0f;
     float tq = (tid < 8) ? s_sq[tid] : 0.0f;
     if (wid == 0) { ts = warp_reduce_sum(ts); tq = warp_reduce_sum(tq); }
@@ -3535,7 +3543,7 @@ __global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __rest
         s_sum[0] = mean;
         s_sq[0] = rsqrtf(var + eps);
     }
-    __syncthreads();
+    lanes::lds_barrier();
     const float mean = s_sum[0], inv_std = s_sq[0];
     __nv_bfloat16* dst = L.out + (int64_t) (job < T ? pos + t : t) * H;
     for (int h = tid; h < H; h += 256) {
@@ -4691,7 +4699,7 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
         }
         const int buf = k & 1;
         if (lane == 0) { s_val[buf][wid] = bv; s_idx[buf][wid] = bi; s_sc[buf][wid] = bs; }
-        __syncthreads();
+        lanes::lds_barrier();
 
         float   wv = s_val[buf][0];
         int32_t wi = s_idx[buf][0];

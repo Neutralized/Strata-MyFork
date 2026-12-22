@@ -241,10 +241,10 @@ void gdp_commit(Run& r, const GdpWeights& w, const GdpStateRef& st, int keep) {
     bf *dec = wide ? reinterpret_cast<bf*>(s.w_decay) : B(s.gdp_decay), *bet = wide ? reinterpret_cast<bf*>(s.w_beta) : B(s.gdp_beta);
     nano_gdp_replay_unpack(st.replay, st.replay_row0, keep, B(s.gdp_q), B(s.gdp_k), B(s.gdp_v), dec,
                            bet, dq, dk, dv, dd, db, (size_t) kGdpReplay.bytes_per_row(), r.st, wide ? 1u : 0u);
-    nc_gdp_conv1d_silu_qkv(B(s.gdp_q), B(s.gdp_q_c), B(st.conv_q), B(w.conv_q), dq, B(s.gdp_k), B(s.gdp_k_c), B(st.conv_k),
+    nc_gdp_conv1d_silu_qkv(B(s.gdp_q), nullptr, B(st.conv_q), B(w.conv_q), dq, B(s.gdp_k), B(s.gdp_k_c), B(st.conv_k),
                            B(w.conv_k), dk, B(s.gdp_v), B(s.gdp_v_c), B(st.conv_v), B(w.conv_v), dv, keep, r.st);
-    nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), dec, bet, w.ssm_a, w.dt_bias, st.ssm,
-                      B(s.gdp_o), keep, kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, -1e30f, r.st, nullptr, true, true,
+    nc_gdp_recurrence(nullptr, B(s.gdp_k_c), B(s.gdp_v_c), dec, bet, w.ssm_a, w.dt_bias, st.ssm,
+                      nullptr, keep, kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, -1e30f, r.st, nullptr, true, true,
                       false, wide ? 1u : 0u);
 }
 

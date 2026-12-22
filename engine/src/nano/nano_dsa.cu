@@ -8,6 +8,7 @@
 #include "nano_kernels.cuh"
 #include "strata/nano/f32_mid.hpp"
 #include "strata/nano/state.hpp"
+#include "../kernels/cuda/lane_ops.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@
 #pragma clang fp contract(fast) reciprocal(on)
 
 namespace strata::nano::nk {
+namespace lanes = strata::kernels::lanes;
 
 namespace {
 typedef short nd_s8 __attribute__((ext_vector_type(8)));
@@ -213,7 +215,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
         }
         if (lane == 31) s_a[wave] = incl;
         if (tid == 0) s_rem = 0;
-        __syncthreads();
+        lanes::lds_barrier();
         uint32_t before = incl - own;
         for (int i = 0; i < wave; ++i) before += s_a[i];
         if (before < want && want <= before + own) {   // one thread
@@ -223,16 +225,16 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
             s_prefix = (uint32_t) (top - i);
             s_rem = r;
         }
-        __syncthreads();
+        lanes::lds_barrier();
         at = s_prefix;
         const uint32_t got = s_rem;
-        __syncthreads();
+        lanes::lds_barrier();
         return got;
     };
     // a histogram of the keys with (key & mask) == pref over every `skip`-th group of four keys of the row
     auto fill = [&](int bins, int shift, uint32_t mask, uint32_t pref, int skip) {
         for (int i = tid; i < bins; i += NT) hist[i] = 0;
-        __syncthreads();
+        lanes::lds_barrier();
         const int step = NT * 4 * skip;
         for (int jj = tid * 4 * skip; jj < kv; jj += step * U) {
             float4 vv[U];
@@ -249,7 +251,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                     if (j + i < kv && (k[i] & mask) == pref) __atomic_fetch_add(&hist[(k[i] >> shift) & (uint32_t) (bins - 1)], 1u, __ATOMIC_RELAXED);
             }
         }
-        __syncthreads();
+        lanes::lds_barrier();
     };
     uint32_t at = 0;
     if constexpr (ONCE) {
@@ -273,7 +275,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                 lo |= at << 10;
             }
             if (tid == 0) c_n = 0;
-            __syncthreads();
+            lanes::lds_barrier();
             for (int gg = g0; gg < g1; gg += U) {
                 float4 vv[U];
 #pragma unroll
@@ -308,9 +310,9 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                         if (in[i]) { c_key[mine] = k[i]; c_idx[mine] = (uint8_t) (lane * 4 + i); ++mine; }
                 }
             }
-            __syncthreads();
+            lanes::lds_barrier();
             const int n = (int) c_n;
-            __syncthreads();
+            lanes::lds_barrier();
             if (n >= topk && n <= CAP) {
                 uint32_t pref = 0, rem = (uint32_t) topk;
 #pragma unroll
@@ -318,10 +320,10 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                     const int shift = p == 0 ? 21 : p == 1 ? 10 : 0, bins = p == 2 ? 1024 : 2048;
                     const uint32_t mask = p == 0 ? 0u : p == 1 ? ~0u << 21 : ~0u << 10;
                     for (int i = tid; i < bins; i += NT) hist[i] = 0;
-                    __syncthreads();
+                    lanes::lds_barrier();
                     for (int i = tid; i < n; i += NT)
                         if ((c_key[i] & mask) == pref) __atomic_fetch_add(&hist[(c_key[i] >> shift) & (uint32_t) (bins - 1)], 1u, __ATOMIC_RELAXED);
-                    __syncthreads();
+                    lanes::lds_barrier();
                     rem = find(bins, rem, at);
                     pref |= at << shift;
                 }
@@ -333,7 +335,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) { gt += __shfl_xor(gt, o); eq += __shfl_xor(eq, o); }
                 if (lane == 0) { s_a[wave] = gt; s_b[wave] = eq; }
-                __syncthreads();
+                lanes::lds_barrier();
                 gt = eq = 0;
                 for (int i = 0; i < wave; ++i) { gt += s_a[i]; eq += s_b[i]; }
                 for (int g = g0; g < g1; ++g) {
@@ -383,7 +385,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) { gt += __shfl_xor(gt, o); eq += __shfl_xor(eq, o); }
     if (lane == 0) { s_a[wave] = gt; s_b[wave] = eq; }
-    __syncthreads();
+    lanes::lds_barrier();
     gt = eq = 0;
     for (int i = 0; i < wave; ++i) { gt += s_a[i]; eq += s_b[i]; }
     for (int bb = j0; bb < j1; bb += 128 * U) {
@@ -575,7 +577,7 @@ __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* _
             *reinterpret_cast<uint4*>(&As[r][c]) = a[u];
             *reinterpret_cast<uint4*>(&Ws[r][c]) = H16 ? nd_bf_to_half64(w[u]) : w[u];
         }
-        __syncthreads();
+        lanes::lds_barrier();
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const nd_s8 af = *reinterpret_cast<const nd_s8*>(&As[wave * 16 + n][k * 16 + 8 * hh]);
@@ -589,7 +591,7 @@ __global__ void __launch_bounds__(128) k_nano_router_wmma(const __nv_bfloat16* _
                 acc[t] = s;
             }
         }
-        __syncthreads();
+        lanes::lds_barrier();
     }
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
@@ -658,7 +660,7 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
         qa[k] = *reinterpret_cast<const nd_s8*>(q + (size_t) col * HD + dim0 + k * 16 + 8 * half);
         acc[k] = nd_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     }
-    __syncthreads();
+    lanes::lds_barrier();
     for (int c0 = 0; c0 < n; c0 += WCH) {
         int row = c0 + lane < n ? (ids ? ids[c0 + lane] : first + c0 + lane) : -1;
         // NANO KV streaming: a streamed layer's cell -> its VRAM slot (kv_stream_resolve_nano ran for these rows just before);
@@ -691,7 +693,7 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
                 for (int i = 0; i < 8; ++i) S.part[wave][half * 8 + i][nt * 16 + col] = sc[i];
             }
         }
-        __syncthreads();
+        lanes::lds_barrier();
         {   // online softmax: head t / 8, 4 cells a thread
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
@@ -720,7 +722,7 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
                 S.mrow[r] = m_new;
             }
         }
-        __syncthreads();
+        lanes::lds_barrier();
         {   // p.v over this wave's 64 dims
             nd_f8 tmp[4];
 #pragma unroll
@@ -788,7 +790,7 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
         // no barrier: S.v is this wave's own; part / valid are not read here, and p / alpha are rewritten only after the next
         // chunk's first barrier, which every wave reaches after its p.v
     }
-    __syncthreads();
+    lanes::lds_barrier();
     if (SPLIT) {
         float* o = split_o + ((size_t) qi * 16 + blockIdx.y) * G * HD;
 #pragma unroll

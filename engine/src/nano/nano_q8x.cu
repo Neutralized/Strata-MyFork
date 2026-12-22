@@ -8,11 +8,13 @@
 // A warp takes bundles of 4 weight blocks (8 lanes a block, 4 weights a lane), NW warps stride over a row's bundles, ROWS rows a
 // block; U bundles are loaded before their arithmetic, so a thread keeps several loads in flight.
 #include "nano_kernels.cuh"
+#include "../kernels/cuda/lane_ops.cuh"
 
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::nano::nk {
+namespace lanes = strata::kernels::lanes;
 namespace {
 
 __device__ __forceinline__ float qx_bf(uint32_t bits16) { return __uint_as_float(bits16 << 16); }
@@ -104,7 +106,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
             const float s = qx_warp_sum(acc[m][r]);
             if (lane == 0) part[w][m][r] = s;
         }
-    __syncthreads();
+    lanes::lds_barrier();
     const int e = threadIdx.x;
     if (e >= M * ROWS) return;
     const int m = e / ROWS, col = row0 + e % ROWS;

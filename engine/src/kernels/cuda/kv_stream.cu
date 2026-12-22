@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -70,7 +71,7 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
         if (lane >= o) x += y;
     }
     if (lane == 31) warp_sums[w] = x;
-    __syncthreads();
+    lanes::lds_barrier();
     if (w == 0) {
         int t = warp_sums[lane];
         for (int o = 1; o < 32; o <<= 1) {
@@ -79,11 +80,9 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
         }
         warp_sums[lane] = t;
     }
-    __syncthreads();
+    lanes::lds_barrier();   // (the caller's next barrier comes before the next scan)
     total = warp_sums[31];
-    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
-    __syncthreads();
-    return excl;
+    return x - v + (w > 0 ? warp_sums[w - 1] : 0);
 }
 
 // Step 1 of a resolve for one block id `b`: a hit takes this epoch and its reference bit; a missing block is claimed
@@ -138,12 +137,11 @@ __device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const in
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
+        if (threadIdx.x == 0) s_cut = RT;   // (read in the step before, in front of its last barrier)
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
-        __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
-        __syncthreads();
+        lanes::lds_barrier();
         const int cut = s_cut;
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
@@ -259,7 +257,7 @@ __global__ void __launch_bounds__(RT) resolve_nano_kernel(KvStreamMap m, const i
     __shared__ int s_nmiss, s_lookups;
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
-    __syncthreads();
+    lanes::lds_barrier();
     if (pos_d) pos = pos_d[0];
     const bool sparse = ids != nullptr && pos + T > topk;
     int lookups = 0;

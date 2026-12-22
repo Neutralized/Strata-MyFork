@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/nano/f32_mid.hpp"
+#include "lane_ops.cuh"
 
 #include <string>
 
@@ -52,9 +53,11 @@ __device__ __forceinline__ float2 nx_bf162(uint32_t p) {
     return r;
 }
 
+typedef const STRATA_GLOBAL_MEM uint8_t* nx_bytes;   // weights: a pointer from an integer table, known to be the card's memory
+
 // One GGUF MXFP4 block (17 bytes, any alignment) -> its 32 values as 4 words of 8 nibbles in VALUE order (UP's packed
 // layout: word u holds values 8u .. 8u+7, value 8u+i in bits 4i..4i+3), and the half scale.
-__device__ __forceinline__ void nx_load_block(const uint8_t* __restrict__ b, uint32_t (&w)[4], float& sc_half) {
+__device__ __forceinline__ void nx_load_block(nx_bytes b, uint32_t (&w)[4], float& sc_half) {
     sc_half = 0.5f * nx_e8m0(b[0]);
     uint32_t q[4];
 #pragma unroll
@@ -108,7 +111,7 @@ __device__ __forceinline__ uint16_t nx_16(float x, bool h16) {
 // decode window) a block's weights and all its activations are requested before the first of them is waited for.  R = 8 takes
 // the first `cnt` rows.  The products and the order of the fused adds are the same for every R.
 template <bool H16, int R, int LANES>
-__device__ __forceinline__ void nx_row_dot(const uint8_t* __restrict__ wrow, const uint4* const* xr, int cnt, int lane,
+__device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr, int cnt, int lane,
                                            int n_blocks, float* acc) {
     constexpr bool h16 = H16;
     constexpr bool ahead = R <= 2;
@@ -141,7 +144,7 @@ __device__ __forceinline__ void nx_row_dot(const uint8_t* __restrict__ wrow, con
     }
 }
 template <bool H16, int LANES>
-__device__ __forceinline__ void nx_row_dots(const uint8_t* __restrict__ wrow, const uint4* const* xr, int cnt, int lane,
+__device__ __forceinline__ void nx_row_dots(nx_bytes wrow, const uint4* const* xr, int cnt, int lane,
                                             int n_blocks, float* acc) {
     if (cnt == 1) nx_row_dot<H16, 1, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
     else if (cnt == 2) nx_row_dot<H16, 2, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
@@ -163,7 +166,7 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
     const int row = blockIdx.x * 16 + sub_wid;
     if (row >= n_ff) return;   // whole groups of 8 lanes: no block barrier below
     const int n_blocks = n_in >> 5;
-    const uint8_t* wrow = reinterpret_cast<const uint8_t*>(grp_up[g]) + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
+    const nx_bytes wrow = (nx_bytes) grp_up[g] + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
         const uint4* xr[8];
@@ -200,9 +203,8 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
     const int row = blockIdx.x * 4 + wid;
     if (row >= n_out) return;   // whole warps: no block barrier below
     const int n_blocks = n_ff >> 5;
-    const uint8_t* base = grp_down ? reinterpret_cast<const uint8_t*>(grp_down[g])
-                                   : reinterpret_cast<const uint8_t*>(grp_up[g]) + down_off;
-    const uint8_t* wrow = base + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
+    const nx_bytes base = grp_down ? (nx_bytes) grp_down[g] : (nx_bytes) grp_up[g] + down_off;
+    const nx_bytes wrow = base + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
         const uint4* xr[8];
@@ -334,7 +336,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
         for (int j = 1; j < GT && g + j < ng && wptr(g + j) == wp; ++j) last = g + j;
     }
     const int e0 = grp_start[g], e1 = grp_start[last + 1];
-    const uint8_t* wbase = reinterpret_cast<const uint8_t*>(wp);
+    const nx_bytes wbase = (nx_bytes) wp;
     const size_t row_bytes = (size_t) (K >> 5) * 17;
     const bool al8 = (wp & 7ull) == 0;
 
@@ -347,9 +349,10 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
             const int i = threadIdx.x + u * NT;
             if (i < NR * 17) {
                 const int r = i / 17, c = i - r * 17;
-                const uint8_t* src = wbase + (size_t) (row0 + r) * row_bytes + (size_t) (ks >> 5) * 17 + c * 8;
+                const nx_bytes src = wbase + (size_t) (row0 + r) * row_bytes + (size_t) (ks >> 5) * 17 + c * 8;
                 if (al8) {
-                    wreg[u] = *reinterpret_cast<const uint2*>(src);
+                    const unsigned long long v = *(const STRATA_GLOBAL_MEM unsigned long long*) src;
+                    wreg[u] = make_uint2((uint32_t) v, (uint32_t) (v >> 32));
                 } else {
                     wreg[u].x = (uint32_t) src[0] | ((uint32_t) src[1] << 8) | ((uint32_t) src[2] << 16) | ((uint32_t) src[3] << 24);
                     wreg[u].y = (uint32_t) src[4] | ((uint32_t) src[5] << 8) | ((uint32_t) src[6] << 16) | ((uint32_t) src[7] << 24);
@@ -435,9 +438,9 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
         for (int stp = 0; stp < n_steps; ++stp) {
             const int row0 = (blockIdx.x * RC + stp / nks) * NR;
             const bool chunk_end = (stp % nks) == nks - 1;
-            __syncthreads();   // the previous slice (or pass) is read
+            lanes::lds_barrier();   // the previous slice (or pass) is read
             store_slice();
-            __syncthreads();
+            lanes::lds_barrier();
             if (stp + 1 < n_steps) load_slice(((stp + 1) % nks) * kKs, (blockIdx.x * RC + (stp + 1) / nks) * NR);
 #pragma unroll 2
             for (int kb = 0; kb < kKs / 32; ++kb) {
@@ -535,7 +538,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                 }
             }
             if (MODE == 0 && UP) {
-                __syncthreads();
+                lanes::lds_barrier();
                 for (int i = threadIdx.x; i < MR * (NR / 8); i += NT) {
                     const int r = i / (NR / 8), c = i - r * (NR / 8);
                     if (r < cnt)
@@ -561,13 +564,13 @@ __global__ void __launch_bounds__(kPlanThreads) nano_plan_kernel(const int32_t* 
                                                                  int32_t* __restrict__ ent_tok, int32_t* __restrict__ ent_dst) {
     __shared__ int s_cnt[kPlanMaxExperts], s_ebase[kPlanMaxExperts], s_gbase[kPlanMaxExperts];
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) s_cnt[e] = 0;
-    __syncthreads();
+    lanes::lds_barrier();
     for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
         int e = ids[i];
         e = e < 0 ? 0 : (e >= n_expert ? n_expert - 1 : e);
         atomicAdd(&s_cnt[e], 1);
     }
-    __syncthreads();
+    lanes::lds_barrier();
     if (threadIdx.x == 0) {   // 512 adds: serial is cheaper than a tree here
         int eb = 0, gb = 0;
         for (int e = 0; e < n_expert; ++e) {
@@ -579,7 +582,7 @@ __global__ void __launch_bounds__(kPlanThreads) nano_plan_kernel(const int32_t* 
         grp_start[gb] = n_ent;
         *n_groups = gb;
     }
-    __syncthreads();
+    lanes::lds_barrier();
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         const int c = s_cnt[e];
         const unsigned long long up = (unsigned long long) (uintptr_t) (up_base + (size_t) e * up_stride);
@@ -591,7 +594,7 @@ __global__ void __launch_bounds__(kPlanThreads) nano_plan_kernel(const int32_t* 
             grp_start[g] = s_ebase[e] + 8 * j;
         }
     }
-    __syncthreads();
+    lanes::lds_barrier();
     // s_ebase becomes each expert's cursor
     for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
         int e = ids[i];

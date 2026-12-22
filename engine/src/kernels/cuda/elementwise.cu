@@ -4,6 +4,7 @@
 
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -530,7 +531,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        *lanes::global_mem((volatile uint32_t*) seq) = *lanes::global_mem((volatile uint32_t*) seq) + 1u;
         if (fence_after) __threadfence_system();   // after the ring: HIP always (#697), CUDA only for STRATA_PEER_AUTONOMOUS
     }
 }
@@ -600,7 +601,7 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (int64_t) gridDim.x * blockDim.x)
-        dst[i] = src[i];
+        dst[i] = lanes::global_mem(src)[i];
 }
 
 struct MappedCopies {
@@ -615,7 +616,7 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
         for (int64_t i = i0; i < c.words / 4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
     } else {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
-        for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
+        for (int64_t i = i0; i < c.words; i += st) lanes::global_mem((int32_t*) c.dst)[i] = lanes::global_mem(s)[i];
     }
 }
 

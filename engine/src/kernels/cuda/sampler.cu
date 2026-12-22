@@ -24,6 +24,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
 #include "strata/core/emulate.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -715,13 +716,13 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     const bool use_bits = hrow != nullptr && hlen > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
-        __syncthreads();
+        lanes::lds_barrier();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
             const int h = hrow[i];
             if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
-        __syncthreads();
+        lanes::lds_barrier();
     }
 
     // This warp's logits, penalised: `apply_penalties` with a zero count returns the logit unchanged, so only the
@@ -766,7 +767,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         prev_i = i0;
     }
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
-    __syncthreads();
+    lanes::lds_barrier();
     if (warp == 0) {
         int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
         warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
