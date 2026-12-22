@@ -231,6 +231,7 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    uint64_t worth = 0;   // set when parked: ConversationCache::make_room's rule for what leaves first
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -498,9 +499,16 @@ public:
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
-    bool make_room(size_t incoming, size_t held = 0) {
+    // Which parked conversation leaves is decided by what reading it again would cost, not by age alone (GreedyDual): each one
+    // is worth its tokens on top of `age_` at its park, the cheapest goes first, and age_ rises to the worth of what left.  So
+    // a client's short side requests (an agent's web pages) no longer push out the long conversation they interrupt, and a long
+    // one nobody comes back to still goes once enough others were parked after it.  `tokens`: the incoming conversation's; it
+    // is not parked at the price of one more than kCheaper times its length (false, and nothing leaves): a page does not cost
+    // the long conversation its place, a shorter one in use still replaces a long one left behind.  0: any may leave.
+    bool make_room(size_t incoming, size_t held = 0, size_t tokens = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        const uint64_t worth = worth_of(tokens);
+        auto stays = [&](size_t i) { return !may_go(i, UINT64_MAX); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -515,23 +523,26 @@ public:
             // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
+                if (!may_go(i, worth)) { ++kept; kept_bytes += entries_[i].bytes(); }
+            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
+                not_parked(tokens);
+                return false;
+            }
         }
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
+            // the cheapest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!drop_oldest()) return false;
+            if (!drop_cheapest(worth)) return false;
         }
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
         return true;
     }
 
-    // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
+    // The parked conversation that is the cheapest to read again (make_room's rule), for the callers that free RAM one entry at a time
     // and read MemAvailable after each (the physical-RAM admission gate in generate.cpp, session_save_reclaim).
     // #5697: a ConversationBuffer's segments are plain allocations of up to 16 MiB; once glibc's dynamic mmap
     // threshold has risen (the first freed segment raises it), they come from the heap, and free() hands back only
@@ -539,24 +550,28 @@ public:
     // is handed back here (release_free_heap).  make_room() drops entries without it: its room is for the image
     // that is allocated right after, which reuses that memory.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
-    bool evict_oldest() {
-        if (!drop_oldest()) return false;
+    bool evict_cheapest(uint64_t worth = UINT64_MAX) {
+        if (!drop_cheapest(worth)) return false;
         release_free_heap();
         return true;
     }
-    /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
-    size_t oldest_evictable_bytes() const {
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
-        return 0;
+    /// The bytes the next evict_cheapest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
+    size_t cheapest_evictable_bytes(uint64_t worth = UINT64_MAX) const {
+        const size_t i = cheapest(worth);
+        return i == SIZE_MAX ? 0 : entries_[i].bytes();
     }
-    /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
-    /// that may go (the same rule as oldest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
+    /// The most a parked conversation may be worth to leave for one of `tokens` (make_room; 0: any).  Taken once per park: evictions raise it.
+    static constexpr uint64_t kCheaper = 4;
+    uint64_t worth_of(size_t tokens) const { return tokens == 0 ? UINT64_MAX : age_ + kCheaper * tokens; }
+    /// The incoming conversation was not parked, others being worth far more: age_ rises by its tokens, so they do not stay for ever.
+    void not_parked(size_t tokens) { age_ += tokens; }
+    /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_cheapest() could give back in all - every parked entry
+    /// that may go (the same rule as cheapest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
     /// evicts nothing when even all of it would leave the park short.
-    size_t evictable_bytes() const {
+    size_t evictable_bytes(uint64_t worth = UINT64_MAX) const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (may_go(i, worth)) n += entries_[i].bytes();
         return n;
     }
 
@@ -711,7 +726,9 @@ public:
 #else
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
-        if (!make_room(n, held)) return false;
+        const size_t tokens = image.live.ids.size();
+        if (!make_room(n, held, tokens)) return false;
+        image.worth = age_ + tokens;
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;
@@ -742,6 +759,7 @@ public:
 #else
         drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
 #endif
+        staged.worth = age_ + staged.live.ids.size();
         entries_.back() = std::move(staged);
         ++next_serial_;
         bytes_ += n;
@@ -756,19 +774,28 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
-    // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
-            erase(i);
-            ++evictions_;
-            if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
-            return true;
-        }
-        return false;
+    /// holds no pinned shared prefix, is not the guarded (borrowed) donor, and is worth no more than `worth`
+    bool may_go(size_t i, uint64_t worth) const {
+        return !entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_) && entries_[i].worth <= worth;
+    }
+    /// the entry that may go and is worth the least, the oldest of equals (SIZE_MAX: none)
+    size_t cheapest(uint64_t worth) const {
+        size_t at = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (may_go(i, worth) && (at == SIZE_MAX || entries_[i].worth < entries_[at].worth)) at = i;
+        return at;
+    }
+    // evict_cheapest() without handing the memory back (make_room's loop)
+    bool drop_cheapest(uint64_t worth) {
+        const size_t i = cheapest(worth);
+        if (i == SIZE_MAX) return false;
+        age_ = std::max(age_, entries_[i].worth);
+        bytes_ -= entries_[i].bytes();
+        SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+        erase(i);
+        ++evictions_;
+        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+        return true;
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
@@ -776,6 +803,7 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    uint64_t age_ = 0;         // what a conversation parked now is worth before its own tokens (make_room)
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;

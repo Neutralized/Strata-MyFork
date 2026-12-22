@@ -321,6 +321,28 @@ class Chat(unittest.TestCase):
     def render(self, messages, effort="high", **req):
         return self.text(ND.encode_request(self.Tok(), {"messages": messages, "reasoning_effort": effort, **req}))
 
+    def test_json_schema_setting(self):
+        """A reply's schema is a setting before the effort, as mistral_common writes it: json.dumps of the settings, its top-level
+        names sorted, the schema's own keys in the order given."""
+        schema = {"type": "object", "properties": {"z\u00e1": {"type": "string"}, "a": {"enum": [1, 2.5, None, True]}}, "required": ["a"]}
+        msgs, tools = ND.messages_from_internal([{"role": "user", "content": "x"}], None)
+        for effort, written in (("high", "high"), ("xhigh", "max"), ("none", None)):
+            settings = {"json_schema": schema, **({"reasoning_effort": written} if written else {})}
+            want = "<s>[SET]" + json.dumps(settings, ensure_ascii=False) + "[/SET][INST]x[/INST]" + ("" if written else "[THINK][/THINK]")
+            self.assertEqual(self.text(ND.encode(self.Tok(), msgs, effort, tools, schema)), want)
+
+    def test_format_goes_to_the_settings(self):
+        from serve.structured import prepare_format
+        messages = [{"role": "user", "content": "x"}]
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        kw = {}
+        out, validator = prepare_format({"type": "json_schema", "json_schema": {"name": "n", "schema": schema}}, messages, settings=kw)
+        self.assertEqual((out, kw), (messages, {"json_schema": schema}))
+        self.assertIsNotNone(validator)
+        for fmt in (None, {"type": "text"}):
+            kw = {}
+            self.assertEqual((prepare_format(fmt, messages, settings=kw), kw), ((messages, None), {}))
+
     def test_default_effort(self):
         # tekken.json of NemoChonk-Nano: model_settings_builder.reasoning_effort default "high" (values low | high | max)
         self.assertEqual(ND.DEFAULT_EFFORT, "high")

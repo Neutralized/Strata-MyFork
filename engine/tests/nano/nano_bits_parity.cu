@@ -211,14 +211,14 @@ int main(int argc, char** argv) {
     }
     {   // the indexer's scores on fp16 keys: speed next to bf16, and the error of both against the exact scores of the unrounded floats
         const int cap = 200064, T = 3; std::normal_distribution<float> nd(0.0f, 0.6f); std::vector<float> fk((size_t) cap * 128), fq((size_t) T * 512); for (auto& y : fk) y = nd(rng); for (auto& y : fq) y = nd(rng);
-        std::vector<uint16_t> hw((size_t) T * 4, 0x3F00); bf* w = (bf*) up(hw.data(), hw.size() * 2); float* sc; int32_t *o, *pd; CK(cudaMalloc(&sc, (size_t) T * cap * 4)); CK(cudaMalloc(&o, (size_t) T * 8192)); CK(cudaMalloc(&pd, 64));
+        std::vector<float> fw((size_t) T * 4); for (auto& y : fw) y = 0.5f + nd(rng); float* sc; int32_t *o, *pd; CK(cudaMalloc(&sc, (size_t) T * cap * 4)); CK(cudaMalloc(&o, (size_t) T * 8192)); CK(cudaMalloc(&pd, 64));
         const int32_t pos = 200000; CK(cudaMemcpy(pd, &pos, 4, cudaMemcpyHostToDevice)); double e[2] = {}, t[2];
         for (int f = 0; f < 2; ++f) {
             auto cv = [&](const std::vector<float>& a) { std::vector<uint16_t> r(a.size()); for (size_t i = 0; i < a.size(); ++i) { if (f) { _Float16 h = (_Float16) a[i]; std::memcpy(&r[i], &h, 2); } else { uint32_t b; std::memcpy(&b, &a[i], 4); r[i] = (uint16_t) ((b + ((b >> 16) & 1u) + 0x7FFFu) >> 16); } } return r; };
-            bf *k = (bf*) up(cv(fk).data(), fk.size() * 2), *q = (bf*) up(cv(fq).data(), fq.size() * 2); strata::nano::g_kv_f16 = f != 0;
+            bf *k = (bf*) up(cv(fk).data(), fk.size() * 2), *q = (bf*) up(cv(fq).data(), fq.size() * 2), *w = (bf*) up(cv(fw).data(), fw.size() * 2); strata::nano::g_kv_f16 = f != 0;
             auto go = [&] { bad += !nano_dsa_window(q, w, k, sc, o, pd, T, cap, 2048, st, 1); }; go(); const auto r = down(sc, (size_t) T * cap * 4); t[f] = us(go);
-            for (int i = 0; i < 3000; ++i) { const int m = i % T, j = (int) ((i * 6151ll) % 200000); double x = 0; for (int h = 0; h < 4; ++h) { double d = 0; for (int n = 0; n < 128; ++n) d += (double) fq[((size_t) m * 4 + h) * 128 + n] * fk[(size_t) j * 128 + n]; if (d > 0) x += 0.5 * d; } x /= std::sqrt(512.0); float y; std::memcpy(&y, &r[((size_t) m * cap + j) * 4], 4); e[f] += (y - x) * (y - x); }
-            strata::nano::g_kv_f16 = false; CK(cudaStreamSynchronize(st)); CK(cudaFree(k)); CK(cudaFree(q));
+            for (int i = 0; i < 3000; ++i) { const int m = i % T, j = (int) ((i * 6151ll) % 200000); double x = 0; for (int h = 0; h < 4; ++h) { double d = 0; for (int n = 0; n < 128; ++n) d += (double) fq[((size_t) m * 4 + h) * 128 + n] * fk[(size_t) j * 128 + n]; if (d > 0) x += (double) fw[(size_t) m * 4 + h] * d; } x /= std::sqrt(512.0); float y; std::memcpy(&y, &r[((size_t) m * cap + j) * 4], 4); e[f] += (y - x) * (y - x); }
+            strata::nano::g_kv_f16 = false; CK(cudaStreamSynchronize(st)); CK(cudaFree(k)); CK(cudaFree(q)); CK(cudaFree(w));
         }
         bad += !(e[1] <= e[0]);
         std::printf("idx  200K keys T 3: bf16 %.1f us, fp16 %.1f us; rms error with storage %.3e -> %.3e\n", t[0], t[1], std::sqrt(e[0] / 3000), std::sqrt(e[1] / 3000));

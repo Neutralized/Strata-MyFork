@@ -48,6 +48,15 @@ __device__ __forceinline__ uint16_t nd_h_bits(float x) {
     __builtin_memcpy(&r, &h, 2);
     return r;
 }
+/// a value of the attention's K/V side: fp16 or bf16
+template <bool F16>
+__device__ __forceinline__ float nd_kvf(__nv_bfloat16 x) {
+    if constexpr (F16) {
+        half h;
+        __builtin_memcpy(&h, &x, 2);
+        return __half2float(h);
+    } else return nd_bf(x);
+}
 __device__ __forceinline__ uint32_t nd_key(float f) {   // nano_kernels.cu float_to_ordered_u32
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -87,6 +96,7 @@ struct NdQueries {   // one lane's part of 16 query rows: the four heads' A frag
     nd_s8 a[4][8];
     float w[4][8];
 };
+template <bool F16>
 __device__ __forceinline__ void nd_load_queries(NdQueries& Q, const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, int rows, int lane, float w_scale) {
     const int n = lane & 15, hh = lane >> 4;
 #pragma unroll
@@ -95,7 +105,7 @@ __device__ __forceinline__ void nd_load_queries(NdQueries& Q, const __nv_bfloat1
 #pragma unroll
         for (int k = 0; k < 8; ++k) Q.a[h][k] = *reinterpret_cast<const nd_s8*>(q + k * 16);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) Q.w[h][i] = nd_bf(w_idx[(int64_t) min(8 * hh + i, rows - 1) * 4 + h]) * w_scale;
+        for (int i = 0; i < 8; ++i) Q.w[h][i] = nd_kvf<F16>(w_idx[(int64_t) min(8 * hh + i, rows - 1) * 4 + h]) * w_scale;
     }
 }
 /// Keys j0 .. j0 + 15 (past `last`: key `last` again, not stored) against the 16 rows: this lane's 8 rows at key j0 + lane % 16.
@@ -143,7 +153,7 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_wmma(const __nv_bfloat1
     const int tile0 = ((SIDE ? blockIdx.y : blockIdx.x) * 4 + (threadIdx.x >> 5)) * kScRun;
     if (tile0 * 16 > last) return;
     NdQueries Q;
-    nd_load_queries(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale);
+    nd_load_queries<F16>(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale);
     for (int tl = tile0; tl < tile0 + kScRun; ++tl) {
         if (tl * 16 > last) break;
         const int j = tl * 16 + n;
@@ -434,7 +444,7 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_win(const __nv_bfloat16
     int j0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 16;
     if (j0 > last) return;
     NdQueries Q;
-    nd_load_queries(Q, q_idx, w_idx, T, lane, w_scale);
+    nd_load_queries<F16>(Q, q_idx, w_idx, T, lane, w_scale);
     for (; j0 <= last; j0 += kDecBlocks * 4 * 16) {
         float tot[8];
         nd_score_tile<F16>(Q, idx_k, j0, last, lane, tot);
@@ -466,7 +476,7 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_win4(const __nv_bfloat1
 #pragma unroll
     for (int p = 0; p < 2; ++p)
 #pragma unroll
-        for (int h = 0; h < 4; ++h) w[p][h] = nd_bf(w_idx[(int64_t) min(2 * hh + p, T - 1) * 4 + h]) * w_scale;
+        for (int h = 0; h < 4; ++h) w[p][h] = nd_kvf<F16>(w_idx[(int64_t) min(2 * hh + p, T - 1) * 4 + h]) * w_scale;
     for (; j0 <= last; j0 += step * U) {
         nd_s8 kb[U][8];
 #pragma unroll

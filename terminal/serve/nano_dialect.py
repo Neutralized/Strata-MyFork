@@ -446,7 +446,7 @@ def written_ids(m: dict) -> list[int] | None:
         return got.tolist()
 
 
-def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: str = "") -> list[int]:
+def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: str = "", schema: dict | None = None) -> list[int]:
     """The prompt ids of InstructTokenizerV15.encode_instruct for a message list (messages_from_request / _internal):
 
     <s>, then per turn: system [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] where it stands; user [INST]..[/INST], the first one after
@@ -456,6 +456,9 @@ def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: 
     extension: the model's own settings have no such value) writes no [MODEL_SETTINGS] and ends a prompt whose last turn is
     not the assistant's with [THINK][/THINK].  An empty system turn writes nothing.
 
+    `schema`: the JSON schema the reply must follow, a setting of its own before the effort (mistral_common's ModelSettings:
+    `{"json_schema": {..}, "reasoning_effort": "E"}`, its keys in the order given).
+
     A turn's pictures come first in it, before its text (upstream puts them right after [INST]), each as one [IMG] here;
     expand_pictures writes their token grids once the picture reader has given their sizes."""
     enc = tok.encode_plain
@@ -463,9 +466,13 @@ def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: 
     head = []
     if tools_json:
         head += [ID_AVAIL_TOOLS, *enc(tools_json), ID_AVAIL_TOOLS_END]
+    settings = []
+    if schema is not None:
+        settings.append('"json_schema": ' + mistral_json(schema))
     if effort and effort != "none":
-        eff = "max" if effort == "xhigh" else effort
-        head += [ID_SETTINGS, *enc('{"reasoning_effort": ' + _dump_str(eff) + "}"), ID_SETTINGS_END]
+        settings.append('"reasoning_effort": ' + _dump_str("max" if effort == "xhigh" else effort))
+    if settings:
+        head += [ID_SETTINGS, *enc("{" + ", ".join(settings) + "}"), ID_SETTINGS_END]
     norm = normalize(messages)
     for m in norm:
         pics = [ID_IMG] * m.get("pictures", 0)

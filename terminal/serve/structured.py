@@ -120,7 +120,9 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
+def prepare_format(response_format, messages, with_tools=False, settings=None):
+    """-> (messages, validator).  The schema reaches the model as an instruction in the system message; a model with a place
+    of its own for it (NemoChonk-Nano's [MODEL_SETTINGS]) passes `settings`, a dict that gets it as "json_schema" instead."""
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -171,6 +173,11 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    if response_format.get("repair_latex_escapes") is True:
+        validator = _Repairing(validator)
+    if settings is not None:
+        settings["json_schema"] = schema
+        return messages, validator
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
                  "Use every required field, correct types, and only allowed fields. "
@@ -180,8 +187,6 @@ def prepare_format(response_format, messages, with_tools=False):
         # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
                       "what you write once you are done with the tools.")
-    if response_format.get("repair_latex_escapes") is True:
-        validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""

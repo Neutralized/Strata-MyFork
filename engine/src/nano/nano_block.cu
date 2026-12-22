@@ -327,7 +327,7 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
     const bf* p_iw = B(s.idx_w);
 
     const bool fused = (bool) d.in_fused;   // UP fused_in_mode 5, else 0
-    const bool f16 = nano_kv_f16();   // --kv fp16: q, K, V, the indexer's keys and queries; only nano_dsa.cu's kernels read them
+    const bool f16 = nano_kv_f16();   // --kv fp16: q, K, V, the indexer's keys, queries and head weights; only nano_dsa.cu's kernels read them
     const bool wmma = pos_d == nullptr && (T > strata::kernels::kVerifyNarrowT || f16 || nano_act_f16()) && nano_dsa_wmma_on();   // prompt rows (nano_dsa.cu)
     const bool a16 = nano_act_f16();
     if ((f16 || a16) && !wmma && pos_d == nullptr) kv_f16_unread("a prompt call without matrix cores");
@@ -343,7 +343,7 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
             p_ik = p_v + kv_dim;
             if (fused) p_iw = p_ik + idx_k_dim;
         } else if (split_in || !fused || f16 || a16) {   // the product's columns straight into the five buffers
-            const NanoSplit6 sp{{B(s.dsa_q), B(s.dsa_k), B(s.dsa_v), B(s.idx_k), B(s.idx_w), nullptr}, {q_dim, kv_dim, kv_dim, idx_k_dim, w_dim, 0}, f16 ? 15u : 0u};
+            const NanoSplit6 sp{{B(s.dsa_q), B(s.dsa_k), B(s.dsa_v), B(s.idx_k), B(s.idx_w), nullptr}, {q_dim, kv_dim, kv_dim, idx_k_dim, w_dim, 0}, f16 ? 31u : 0u};
             r.linear_split6(x_in, in, B(s.dsa_fused), sp);
         } else {
             r.linear(x_in, d.in_fused, B(s.dsa_fused));
@@ -390,7 +390,7 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
 
     const int32_t* sparse_ptr = nullptr;
     if (pos_d) {   // NANO
-        if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), false);
+        if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), f16);
         if (!pre) nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr, a16);
         idx_query();
         const bool sel = nano_dsa_window(B(s.idx_q), p_iw, B(c.idx_k), s.idx_scores, s.idx_topk, pos_d, T, (int) c.capacity, kIdxTopK, r.st);
@@ -400,7 +400,7 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
                                       kIdxDim, kIdxTopK, r.st);
         sparse_ptr = s.idx_topk;
     } else if (pos_start + T > kIdxTopK) {
-        if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), false);
+        if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), f16);
         nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr, a16);
         idx_query();
         const int idx_q_stride = kIdxHeads * kIdxDim;

@@ -5799,7 +5799,7 @@ bool nano_wmma_env() {   // Gemm::bf16's switch: STRATA_WMMA_GEMM on, STRATA_WMM
 }
 }  // namespace
 
-void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t st) { k_nano_bf16_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n); }
+void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t st) { if (n > 0) k_nano_bf16_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n); }
 bool nano_prompt_wmma() { return nano_wmma_env() && nano_dsa_wmma_on(); }
 void nano_linear_set_mode(int mode) { g_nano_lin_mode = mode; }
 bool nano_q8x_on() {   // STRATA_NANO_Q8X=0: decode's Q8_0 linears on int8 activations (native_mmvq) again

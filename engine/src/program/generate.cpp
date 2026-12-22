@@ -15354,9 +15354,9 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
-            if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
-                             estimate >> 20);
+            if (!conversations.make_room(estimate, held, src.ids.size())) {
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking %zu tokens (snapshot %zu MiB: no room in the budget, or only in place of a much longer conversation)\n",
+                             src.ids.size(), estimate >> 20);
                 return true;
             }
             const auto t0 = Clock::now();
@@ -15368,10 +15368,10 @@ int main(int argc, char** argv) {
                 // above only balanced the cache's own budget, so a full cache leaves this one short even
                 // though every parked conversation could give its RAM back - and refusing here throws
                 // away the whole prompt read that produced this snapshot (measured: 270k tokens, 96 s).
-                // Evict the least recently active parked conversations until it fits, or until none are
-                // left.  #5697: freed memory can stay in the C library's heap, which MemAvailable does not
+                // Evict the parked conversations that are the cheapest to read again until it fits, or until none
+                // that may leave for this one are left.  #5697: freed memory can stay in the C library's heap, which MemAvailable does not
                 // count (make_room's evictions above, dropped checkpoints): a failed check hands it back first
-                // (release_free_heap), and evict_oldest() hands back each entry it drops, so the next check
+                // (release_free_heap), and evict_cheapest() hands back each entry it drops, so the next check
                 // reads it from /proc/meminfo.  slots() bounds the loop, and the two lines
                 // below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
                 // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
@@ -15387,18 +15387,19 @@ int main(int argc, char** argv) {
                 bool fits = admit();
                 if (!fits && pools_budget.idle_bytes() > 0) { pools_budget.shrink((size_t) -1); fits = admit(); }
                 fits = fits || (strata::core::release_free_heap() && admit());
-                // #5697: oldest first until it fits, and no further than the memory that comes back: an eviction whose
+                // #5697: one at a time until it fits, and no further than the memory that comes back: an eviction whose
                 // bytes the reading does not show (the C library kept them) stops the loop, and the rest stay parked.
                 // An evicted image's segments go back to the segment pool as idle (resident) memory: given back to the
                 // OS at once, or the reading could never show them.
                 bool no_progress = false;
                 std::string cannot_help_note;   // #2253: the refusal line's note when no eviction could have made room
+                const uint64_t worth = conversations.worth_of(src.ids.size());   // the most one may be worth to leave for it
                 if (!fits) {
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
                         [&]() -> size_t {
-                            const size_t b = conversations.oldest_evictable_bytes();
-                            if (b == 0 || !conversations.evict_oldest()) return 0;
+                            const size_t b = conversations.cheapest_evictable_bytes(worth);
+                            if (b == 0 || !conversations.evict_cheapest(worth)) return 0;
                             if (spill_writer) {   // (2c: the victim went to the background writer: its memory is back once written)
                                 spill_writer->wait_idle();
                                 spill_reclaim();
@@ -15409,18 +15410,19 @@ int main(int argc, char** argv) {
                         conversations.slots(),
                         // #2253: short by more than every parked conversation that may go holds: none is evicted
                         (uint64_t) additional > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) additional + floor,
-                        (uint64_t) conversations.evictable_bytes());
+                        (uint64_t) conversations.evictable_bytes(worth));
                     fits = r.fits;
                     evicted = r.evicted;
                     no_progress = r.no_progress;
                     if (r.cannot_help) {
                         char note[160];
-                        std::snprintf(note, sizeof note, "; short by %llu MiB, more than the %zu parked hold (%zu MiB), so none was evicted",
-                                      (unsigned long long) (r.short_by >> 20), conversations.size(), conversations.evictable_bytes() >> 20);
+                        std::snprintf(note, sizeof note, "; short by %llu MiB, more than those of the %zu parked hold that may go for it (%zu MiB), so none was evicted",
+                                      (unsigned long long) (r.short_by >> 20), conversations.size(), conversations.evictable_bytes(worth) >> 20);
                         cannot_help_note = note;
                     }
                 }
                 if (!fits) {
+                    conversations.not_parked(src.ids.size());
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
@@ -23316,6 +23318,7 @@ int main(int argc, char** argv) {
                 int64_t pl_runs = 0;                   // windows taken from a lookup behind its continuation (no chain)
                 std::vector<int32_t> outp(8, 0);
                 bool ending = false;
+                int end_rows = 0;   // the reply's last window: the rows the drafter still has to read
                 A.T = 1;
                 A.p = p;
                 A.tok[0] = x;
@@ -23960,6 +23963,7 @@ int main(int argc, char** argv) {
                         // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
                         // would finish it, and the other would wait for it forever)
                         B = PW{};
+                        if (last && !nf) end_rows = a + 1;
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
@@ -24008,6 +24012,13 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 while (mtp.chain_live() && mtp.chain_poll(err) == 0) {}
+                // No chain follows the last window, and a chain is what reads a window's rows: without this the drafter's K/V kept
+                // that window's cells unwritten and the next request, which goes on right behind them, drafted from the hole.
+                // Here, not at the verdict: a window undone after it may still need this thread.  Waits: the rows are A's buffer.
+                if (end_rows > 0 && !mtp.prefill(V1(A).final_R(0), outp.data(), end_rows, A.p, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 mtp.set_source_R(ver.final_R_all());   // the serial loop's rows again
                 const double pl_ms = std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count();
                 dt_run += pl_ms;
@@ -24575,6 +24586,12 @@ int main(int argc, char** argv) {
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
+                // The same for the MTP drafter: its next draft is what reads this window's rows, and none follows.
+                if (draft_on && use_mtp && !req_df2 && (eos || produced_n >= cap_now())) {
+                    std::vector<int32_t> next(outv.data(), outv.data() + a + 1);
+                    for (int i = 0; merged && i < a; ++i) next[(size_t) i] = window[(size_t) i + 1];   // (its rows before the last are prompt tokens)
+                    if (!mtp.prefill(ver.final_R_all(), next.data(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                }
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,

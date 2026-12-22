@@ -14,7 +14,8 @@
 //     nc_dq::f32_to_bf16_rn).
 //   * GDP conv (ssm_conv1d F32 [4, 16896]): bf16 RNE, split into q / k / v by channel, each [channels][4] (tap fastest).
 //   * F32 vectors kept F32: ssm_a (already -exp(A)), ssm_dt.bias, exp_probs_b, hc_*_read / hc_*_write, hc_head_read.
-//   * hc_*_mix (F16 [3, 3]): only the diagonal, F32 [3] (UP gguf_upload_hc_mix_diag: mat[r * 3 + r]).
+//   * hc_*_mix (F16 [3, 3]): only the diagonal, F32 [3] (UP gguf_upload_hc_mix_diag: mat[r * 3 + r]),
+//     the official F32 value where the GGUF's fp16 is its rounding (retention.hpp).
 //   * token_embd (Q8_0): raw.  UP keeps it on the host and dequantizes the picked rows to bf16 (stage_token_embeddings);
 //     here the host rows are the mapped GGUF (`ModelWeights::embd.host`) and a raw device copy is on device 0.
 //   * routed experts (MXFP4 type 39): NOT here.  They stay in the GGUF; the expert table
@@ -171,6 +172,7 @@ struct ModelWeights {
     EmbedTable embd;
     bool has_mtp = false;
     LayerWeights mtp;                       ///< the MTP block (layer 40), on the head's device
+    int ret_exact = 0, ret_file = 0;        ///< retention constants taken from retention.hpp / as the GGUF has them
     int split_layer = kSplitLayer;
     int devices[2] = {0, 1};
     uint64_t device_bytes[2] = {0, 0};      ///< bytes allocated per slot

@@ -6056,7 +6056,11 @@ class Service:
             return nano_dialect.encode_request(self.tok, req, default), nano_dialect.request_effort(req, default)
         msgs, tools_json = nano_dialect.messages_from_internal(messages, tools)
         effort = "none" if kwargs.get("enable_thinking") is False else kwargs.get("reasoning_effort") or default
-        return nano_dialect.encode(self.tok, msgs, effort, tools_json), effort
+        return nano_dialect.encode(self.tok, msgs, effort, tools_json, kwargs.get("json_schema")), effort
+
+    def format_settings(self, kwargs: dict) -> dict | None:
+        """Where prepare_format puts a reply's JSON schema: the prompt's own settings (NemoChonk-Nano), None: the system message."""
+        return kwargs if self.family == nano_kind.FAMILY else None
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -8912,7 +8916,7 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools), settings=svc.format_settings(kw))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -9177,7 +9181,7 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools), settings=svc.format_settings(kw))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request

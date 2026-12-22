@@ -11128,10 +11128,12 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
 
 bool Prefill::nano_rows(int64_t rows, std::string& err) {
     NanoPf& p = *nano_;
-    (void) draft_fence(nullptr, true);   // FIX D2 (a prompt's start: its pass ended with the last prompt's drain_pipeline)
     const bool last = stage_le_ == strata::nano::kLayers;
     if (rows > p.rows_cap || p.streams == nullptr) {
-        (void) cudaDeviceSynchronize();   // (the drafter may still read the old h rows on its own stream)
+        // the drafter may still read the old h rows on its own stream.  Rows that stay need no wait here: every write of h_d orders on
+        // the drafter's pass itself (nano_stage: draft_fence before the two-half walk and before head_read)
+        (void) draft_fence(nullptr, true);
+        (void) cudaDeviceSynchronize();
         for (void** q : {(void**) &p.streams, (void**) &p.h_d}) {
             if (*q == nullptr) continue;
             auto it = std::find(p.dev_allocs.begin(), p.dev_allocs.end(), *q);

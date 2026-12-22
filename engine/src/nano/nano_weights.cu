@@ -4,6 +4,8 @@
 //   gguf_upload_bf16 (F32 -> bf16 RNE), gguf_upload_f32, gguf_upload_hc_mix_diag, gguf_load_gdp (conv -> bf16 split
 //   q / k / v), gguf_load_dsa, gguf_load_moe_dense_only, the trunk loop ~3600-3700 and the MTP block 3723+.
 #include "strata/nano/weights.hpp"
+#include "strata/nano/act16.hpp"
+#include "strata/nano/retention.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -222,20 +224,26 @@ struct Up {
         return true;
     }
     /// UP gguf_upload_hc_mix_diag: the diagonal mat[r * R + r] of the [R, R] mix.
-    bool mix_diag(const std::string& name, const float*& out) {
+    /// `exact` (retention.hpp, F32) for a value the GGUF's fp16 is the rounding of.
+    bool mix_diag(const std::string& name, const float* exact, const float*& out) {
         std::vector<float> v;
         if (!f32_values(name, (size_t) kStreams * kStreams, v)) return false;
         float diag[kStreams];
-        for (int r = 0; r < kStreams; ++r) diag[r] = v[(size_t) (r * kStreams + r)];
+        for (int r = 0; r < kStreams; ++r) {
+            diag[r] = v[(size_t) (r * kStreams + r)];
+            const bool same = fp16_to_f32(float_to_half(exact[r])) == diag[r];
+            if (same) diag[r] = exact[r];
+            ++(same ? w.ret_exact : w.ret_file);
+        }
         void* d = alloc(sizeof diag);
         if (d == nullptr || !h2d(d, diag, sizeof diag)) return false;
         out = (const float*) d;
         return true;
     }
-    bool conn(const std::string& bp, const char* kind, WideConn& c) {
-        const std::string p = bp + ".hc_" + kind;
+    bool conn(int layer, bool ffn, WideConn& c) {
+        const std::string p = "blk." + std::to_string(layer) + (ffn ? ".hc_ffn" : ".hc_attn");
         return f32(p + "_read.weight", kStreams, c.read) && f32(p + "_write.weight", kStreams, c.write) &&
-               mix_diag(p + "_mix.weight", c.mix_diag);
+               mix_diag(p + "_mix.weight", kRetention[layer][ffn ? 1 : 0], c.mix_diag);
     }
 
     /// UP gguf_load_gdp.
@@ -341,9 +349,9 @@ bool load_weights(const std::string& trunk_shard, const LoadOptions& opt, ModelW
         Up u{w, *w.trunk, L.device, err};
         if (!u.set_device()) return false;
         const std::string bp = "blk." + std::to_string(l);
-        if (!u.bf16(bp + ".attn_norm.weight", kHidden, L.attn_norm) || !u.conn(bp, "attn", L.attn)) return false;
+        if (!u.bf16(bp + ".attn_norm.weight", kHidden, L.attn_norm) || !u.conn(l, false, L.attn)) return false;
         if (L.row.mixer == Mixer::GDP ? !u.gdp(bp, L.gdp) : !u.dsa(bp, L.dsa)) return false;
-        if (L.row.ffn != Ffn::None && (!u.bf16(bp + ".ffn_norm.weight", kHidden, L.ffn_norm) || !u.conn(bp, "ffn", L.ffn))) return false;
+        if (L.row.ffn != Ffn::None && (!u.bf16(bp + ".ffn_norm.weight", kHidden, L.ffn_norm) || !u.conn(l, true, L.ffn))) return false;
         if (L.row.ffn == Ffn::Dense && (!u.raw(bp + ".ffn_up.weight", kDenseFF, kHidden, L.dense.up) ||
                                         !u.raw(bp + ".ffn_down.weight", kHidden, kDenseFF, L.dense.down)))
             return false;
@@ -352,6 +360,7 @@ bool load_weights(const std::string& trunk_shard, const LoadOptions& opt, ModelW
             L.moe.expert_row = l;
         }
     }
+    std::fprintf(stderr, "strata nano: retention constants: %d in F32 from the official release, %d as the GGUF has them (fp16)\n", w.ret_exact, w.ret_file);
     {   // the head on the last device (UP: gl = gpus[n_gpus - 1])
         Up u{w, *w.trunk, 1, err};
         if (!u.set_device()) return false;
