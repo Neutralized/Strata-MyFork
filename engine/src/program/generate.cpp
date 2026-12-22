@@ -14745,7 +14745,8 @@ int main(int argc, char** argv) {
         // (--adapt-async: the decode loop then settles the asynchronous tier's round, a_pl_settle, see its end.)
         auto pl_drain = [&]() {
             std::string e2;
-            for (int round = 0; round < 10000000; ++round) {
+            // until nothing is in flight: service() and done() give up on a window themselves (20 s without progress)
+            for (;;) {
                 bool any = false;
                 for (int st = 0; st < n_stages && pipe; ++st)
                     for (int par = 0; par < 2; ++par) {

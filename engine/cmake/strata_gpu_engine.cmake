@@ -570,6 +570,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # UP's HIP math flags (src-nemochonk-base src/nemochonk/CMakeLists.txt:168) on the ported Nano kernels, so denormals/errno match UP
     set(_strata_nano_hip_sources ${_strata_nano_sources} "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/nano_experts.cu")
     list(FILTER _strata_nano_hip_sources INCLUDE REGEX "\\.cu$")
+    list(APPEND _strata_nano_hip_sources "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_experts_before.cu")
     set_source_files_properties(${_strata_nano_hip_sources} PROPERTIES COMPILE_OPTIONS "-freciprocal-math;-ffp-contract=fast;-fno-math-errno;-fgpu-flush-denormals-to-zero")
     set_target_properties(strata PROPERTIES OUTPUT_NAME strata-nano)
     # WP3a: the routed experts + sigmoid router against UP's kernels (tests/nano/nano_experts_parity.cu), built on request
@@ -581,7 +582,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(nano_q8x_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nano ${_strata_gpu_include_directories})
     target_link_libraries(nano_q8x_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     # the kernels that must give the same bits as the ones they replace (tests/nano/nano_bits_parity.cu), on request
-    add_executable(nano_bits_parity EXCLUDE_FROM_ALL tests/nano/nano_bits_parity.cu src/nano/nano_kernels.cu src/nano/nano_q8x.cu src/nano/nano_dsa.cu)
+    add_executable(nano_bits_parity EXCLUDE_FROM_ALL tests/nano/nano_bits_parity.cu tests/nano/nano_experts_before.cu src/nano/nano_kernels.cu src/nano/nano_q8x.cu src/nano/nano_dsa.cu)
     target_include_directories(nano_bits_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nano ${_strata_gpu_include_directories})
     target_link_libraries(nano_bits_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     # WP3c: the VRAM tier's slot plan over Nano's expert table (no GPU; tests/nano/nano_expert_slots_test.cpp), built on request

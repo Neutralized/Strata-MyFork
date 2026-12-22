@@ -2,12 +2,19 @@
 // input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N.  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
+//   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
+//           over blocks against one block, and the end word: the host polls memory only and must never see the word before the data
 #include "nano_kernels.cuh"
 #include "strata/nano/state.hpp"
 #include "strata/nano/act16.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/nano_experts.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/nano/f32_mid.hpp"
+#include "strata/platform/cpu_relax.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +25,11 @@
 #include <vector>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
+namespace nano_experts_before {   // nano_experts_before.cu
+void grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start,
+             const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x,
+             uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s);
+}
 using namespace strata::nano::nk;
 using bf = __nv_bfloat16;
 static cudaStream_t st;
@@ -38,11 +50,155 @@ template <class F> static double us(F&& f) {
     }
     return best;
 }
+// A decode window's experts in the real shape (768 -> 4096 -> 768): `sizes` = the groups' entry counts, over `EX` different experts
+static int window_experts() {
+    namespace sk = strata::kernels;
+    const int IO = 768, FF = 4096, EX = 40, RT = 16; int bad = 0;
+    const size_t ub = (size_t) FF * sk::mxfp4_row_bytes(IO), db = (size_t) IO * sk::mxfp4_row_bytes(FF), eb = ub + db;
+    std::vector<uint8_t> w(eb * EX); for (size_t i = 0; i < w.size(); ++i) w[i] = i % 17 == 0 ? (uint8_t) (i % 1700 == 0 ? 0 : 114 + rng() % 8) : (uint8_t) rng();   // (eb is a multiple of 17)
+    uint8_t* dw = (uint8_t*) up(w.data(), w.size());
+    void *din, *dout, *dx; CK(cudaMalloc(&din, (size_t) 96 * FF * 2)); CK(cudaMalloc(&dout, (size_t) 96 * IO * 4));
+    const int save_mid = strata::nano::g_f32_mid; const bool save_16 = strata::nano::g_act_f16;
+    sk::nano_experts_force_path(sk::kNanoPathScalar);
+    const std::vector<std::vector<int>> cases = {{1}, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, {2, 1, 1, 2, 1, 1, 1, 2, 1, 1, 2, 1, 1, 1, 1, 1}, {3, 1, 2, 1, 3, 1, 1, 2, 1, 1, 1, 3, 1, 2, 2, 1, 2, 1, 1},
+                                                 {1, 2, 3, 4, 5, 6, 7, 8}, {8, 8, 8, 8, 8, 8, 8, 8, 8, 8}, {11, 1, 9, 2}, {}};
+    for (int f16 = 0; f16 < 2; ++f16) for (int mid = 0; mid < 2; ++mid) for (size_t cs = 0; cs < cases.size(); ++cs) {
+        strata::nano::g_act_f16 = f16 != 0; strata::nano::g_f32_mid = mid;
+        std::vector<float> xf((size_t) RT * IO); { std::normal_distribution<float> nd(0.0f, 1.0f); for (auto& v : xf) v = nd(rng); }
+        std::vector<uint16_t> xh(xf.size()); for (size_t i = 0; i < xf.size(); ++i) { if (f16) { _Float16 h = (_Float16) xf[i]; std::memcpy(&xh[i], &h, 2); } else { uint32_t b; std::memcpy(&b, &xf[i], 4); xh[i] = (uint16_t) (b >> 16); } }
+        dx = up(xh.data(), xh.size() * 2);
+        std::vector<unsigned long long> gu, gd; std::vector<int32_t> gs, tok, dst; int ne = 0;
+        for (size_t g = 0; g < cases[cs].size(); ++g) { const unsigned long long p = (unsigned long long) (uintptr_t) (dw + ((g * 7 + cs) % EX) * eb); gu.push_back(p); gd.push_back(p + ub); gs.push_back(ne); for (int e = 0; e < cases[cs][g]; ++e) { tok.push_back((int) (rng() % RT)); dst.push_back(ne++); } }
+        gs.push_back(ne); std::shuffle(dst.begin(), dst.end(), rng);
+        const int32_t ng = (int32_t) cases[cs].size(); const int64_t cap = std::max(ne, 1), wide = 96;
+        gu.resize((size_t) wide + 1); gd.resize((size_t) wide + 1); gs.resize((size_t) wide + 2); tok.resize((size_t) wide); dst.resize((size_t) wide);
+        auto *pu = (unsigned long long*) up(gu.data(), gu.size() * 8), *pd = (unsigned long long*) up(gd.data(), gd.size() * 8); auto *ps = (int32_t*) up(gs.data(), gs.size() * 4), *pn = (int32_t*) up(&ng, 4), *pt = (int32_t*) up(tok.data(), tok.size() * 4), *pe = (int32_t*) up(dst.data(), dst.size() * 4);
+        std::vector<uint8_t> res[3]; double t[3];   // before (the widest launch); now (the window's own size); now with `down` given on its own
+        for (int k = 0; k < 3; ++k) {
+            auto go = [&] {
+                if (k == 0) nano_experts_before::grouped(pu, nullptr, ub, ps, pn, pt, pe, wide, (uint16_t*) dx, (uint16_t*) din, (float*) dout, IO, FF, IO, 16.0f, st);
+                else sk::nano_mxfp4_grouped(pu, k == 2 ? pd : nullptr, k == 2 ? 0 : ub, ps, pn, pt, pe, cap, (uint16_t*) dx, (uint16_t*) din, (float*) dout, IO, FF, IO, 16.0f, st);
+            };
+            CK(cudaMemsetAsync(din, 0xAB, (size_t) 96 * FF * 2, st)); CK(cudaMemsetAsync(dout, 0xAB, (size_t) 96 * IO * 4, st)); go();
+            res[k] = down(din, (size_t) 96 * FF * 2); const auto o = down(dout, (size_t) 96 * IO * 4); res[k].insert(res[k].end(), o.begin(), o.end()); t[k] = us(go);
+        }
+        size_t n = 0, live = 0; for (size_t i = 0; i < res[0].size(); ++i) { n += res[0][i] != res[1][i]; n += res[0][i] != res[2][i]; live += res[0][i] != 0xAB; }
+        bad += n != 0 || (ne > 0 && live < (size_t) ne * IO);
+        std::printf("window experts %s mid %d, %2d groups %2d rows: %zu differing bytes, %.1f -> %.1f us\n", f16 ? "fp16" : "bf16", mid, ng, ne, n, t[0], t[1]);
+        for (void* p : {(void*) pu, (void*) pd, (void*) ps, (void*) pn, (void*) pt, (void*) pe, dx}) CK(cudaFree(p));
+    }
+    strata::nano::g_f32_mid = save_mid; strata::nano::g_act_f16 = save_16; sk::nano_experts_force_path(sk::kNanoPathAuto);
+    CK(cudaFree(dw)); CK(cudaFree(din)); CK(cudaFree(dout));
+    return bad;
+}
+static int draft_prob() {
+    namespace sk = strata::kernels; const int V = 262144; int bad = 0; double t[2] = {};
+    int32_t* id; float *p[2]; void *top, *amax; CK(cudaMalloc(&id, 16)); CK(cudaMalloc(&p[0], 16)); CK(cudaMalloc(&p[1], 16)); CK(cudaMalloc(&top, sk::row_top_prob_scratch_bytes(1))); CK(cudaMemset(top, 0, sk::row_top_prob_scratch_bytes(1)));
+    CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(1))); CK(cudaMemset(amax, 0, sk::argmax_rows_scratch_bytes(1)));
+    size_t n = 0; float lo = 2.0f, hi = -1.0f;
+    for (int r = 0; r < 24; ++r) {
+        std::normal_distribution<float> nd(0.0f, r % 3 == 0 ? 1.0f : r % 3 == 1 ? 3.0f : 12.0f); std::vector<float> l((size_t) V); for (auto& x : l) x = nd(rng); if (r & 1) l[rng() % V] += 10.0f + (float) r;
+        float* d = (float*) up(l.data(), l.size() * 4); sk::argmax_rows(d, 1, V, amax, id, st);
+        auto a = [&] { sk::row_top_prob(d, 1, V, id, p[0], st); }; auto b = [&] { sk::row_top_prob_split(d, 1, V, id, p[1], top, st); };
+        a(); b(); const auto x = down(p[0], 4), y = down(p[1], 4); n += std::memcmp(x.data(), y.data(), 4) != 0; float v; std::memcpy(&v, y.data(), 4); lo = std::min(lo, v); hi = std::max(hi, v);
+        if (r < 2) { t[0] = us(a); t[1] = us(b); } CK(cudaStreamSynchronize(st)); CK(cudaFree(d));
+    }
+    bad += n != 0 || !(lo > 0.0f) || !(hi <= 1.0f);
+    std::printf("draft probability: %zu of 24 rows differ (values %.3g .. %.3g), %.1f -> %.1f us\n", n, lo, hi, t[0], t[1]);
+    for (void* q : {(void*) id, (void*) p[0], (void*) p[1], top, amax}) CK(cudaFree(q));
+    return bad;
+}
+__global__ void bare_mark_kernel(uint32_t* word, uint32_t value) { *(volatile uint32_t*) word = value; }   // end_mark without its fences
+// A window's shape: the host writes mapped staging, launches ONE captured graph (staging -> device, a long kernel, device -> mapped
+// hand-off, picks), then the mark as a launch of its own; at the word it checks the hand-off and the picks and at once writes the
+// staging and launches the same graph again.  Sometimes the other card reads the hand-off, the driver copies the device buffer to the
+// host, or another stream of this card copies it (as the drafter takes the window's last h).  The graph starts by waiting for a flag the
+// host raises only when everything is enqueued behind it, as a window's expert layers do.
+static int end_word_graph(int dev, bool fenced) {
+    namespace sk = strata::kernels; const int N = 3 * 9216, V = 262144, R = 3, reps = fenced ? 20000 : 4000; int nd = 0; CK(cudaGetDeviceCount(&nd)); const int other = nd > 1 ? 1 - dev : -1;
+    float *hs, *ds, *ho, *dho, *buf; uint32_t *wh, *wd; int32_t *ph, *pd; const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
+    CK(cudaHostAlloc((void**) &hs, (size_t) N * 4, fl)); CK(cudaHostGetDevicePointer((void**) &ds, hs, 0)); CK(cudaHostAlloc((void**) &ho, (size_t) N * 4, fl)); CK(cudaHostGetDevicePointer((void**) &dho, ho, 0));
+    CK(cudaHostAlloc((void**) &wh, 256, fl)); CK(cudaHostGetDevicePointer((void**) &wd, wh, 0)); CK(cudaHostAlloc((void**) &ph, 256, fl)); CK(cudaHostGetDevicePointer((void**) &pd, ph, 0)); std::memset(wh, 0, 256); std::memset(ph, 0, 256);
+    CK(cudaMalloc(&buf, (size_t) N * 4)); std::vector<float> l((size_t) V, 0.0f); l[7] = 1.0f; float* dl = (float*) up(l.data(), l.size() * 4); const int32_t seven = 7; int32_t* id = (int32_t*) up(&seven, 4);
+    float* prob; void *top, *amax; CK(cudaMalloc(&prob, 16)); CK(cudaMalloc(&top, sk::row_top_prob_scratch_bytes(1))); CK(cudaMemset(top, 0, sk::row_top_prob_scratch_bytes(1))); CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(R))); CK(cudaMemset(amax, 0, sk::argmax_rows_scratch_bytes(R)));
+    cudaStream_t so = nullptr; float *obuf = nullptr, *odho = nullptr;
+    if (other >= 0) { CK(cudaSetDevice(other)); CK(cudaStreamCreateWithFlags(&so, cudaStreamNonBlocking)); CK(cudaMalloc(&obuf, (size_t) N * 4)); CK(cudaHostGetDevicePointer((void**) &odho, ho, 0)); CK(cudaSetDevice(dev)); }
+    cudaStream_t s2; float* buf2; CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking)); CK(cudaMalloc(&buf2, (size_t) N * 4)); uint32_t *fh, *fd, *eh, *ed; CK(cudaHostAlloc((void**) &fh, 256, fl)); CK(cudaHostGetDevicePointer((void**) &fd, fh, 0)); CK(cudaHostAlloc((void**) &eh, 256, fl)); CK(cudaHostGetDevicePointer((void**) &ed, eh, 0)); std::memset(fh, 0, 256); std::memset(eh, 0, 256);
+    cudaGraph_t g; cudaGraphExec_t ex; CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    sk::wait_handoff(fd, 1, ed, 0ull, st); sk::copy_from_mapped(buf, ds, N, st); sk::row_top_prob_split(dl, 1, V, id, prob, top, st); sk::argmax_rows(buf, R, N / R, amax, pd, st); sk::copy_from_mapped(dho, buf, N, st);
+    CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0)); CK(cudaGraphDestroy(g));
+    int lost = 0, wrong = 0, picks = 0, copies = 0, others = 0, n_other = 0, n_copy = 0, n_dev = 0, devs = 0; std::vector<float> back((size_t) N);
+    using C = std::chrono::steady_clock; auto secs = [](C::time_point a) { return std::chrono::duration<double>(C::now() - a).count(); };
+    for (int i = 0; i < reps && lost < 3; ++i) {
+        const int peak = (i * 37) % (N / R); auto val = [&](int j) { return j % (N / R) == peak ? 1e7f : (float) (j + i); };
+        for (int j = 0; j < N; ++j) hs[j] = val(j);
+        *(volatile uint32_t*) fh = 0; std::atomic_thread_fence(std::memory_order_seq_cst); strata_store_fence();
+        CK(cudaGraphLaunch(ex, st)); (void) cudaStreamQuery(st);
+        if (fenced) sk::end_mark(wd, (uint32_t) (i + 1), st); else bare_mark_kernel<<<1, 1, 0, st>>>(wd, (uint32_t) (i + 1));
+        (void) cudaStreamQuery(st); *(volatile uint32_t*) fh = 1; strata_store_fence();
+        const auto t = C::now(); bool in = true; while (*(volatile uint32_t*) wh != (uint32_t) (i + 1)) { strata_cpu_pause(); if (secs(t) > (fenced ? 1.0 : 0.05)) { in = false; break; } }
+        if (!in) { ++lost; CK(cudaStreamSynchronize(st)); continue; }
+        for (int r = 0; r < R; ++r) picks += ((volatile int32_t*) ph)[r] != peak;   // first: a late word would land during the long compare
+        if (fenced && i % 8 == 5) CK(cudaMemcpyAsync(buf2, buf, (size_t) N * 4, cudaMemcpyDeviceToDevice, s2));
+        int w = 0; for (int j = N; j-- > 0;) w += ho[j] != val(j); wrong += w != 0;
+        if (fenced && i % 8 == 5) { ++n_dev; CK(cudaStreamSynchronize(s2)); CK(cudaMemcpy(back.data(), buf2, (size_t) N * 4, cudaMemcpyDeviceToHost)); w = 0; for (int j = 0; j < N; ++j) w += back[(size_t) j] != val(j); devs += w != 0; }
+        if (fenced && i % 8 == 3 && other >= 0) { ++n_other; CK(cudaSetDevice(other)); sk::copy_from_mapped(obuf, odho, N, so); CK(cudaStreamSynchronize(so)); CK(cudaMemcpy(back.data(), obuf, (size_t) N * 4, cudaMemcpyDeviceToHost)); CK(cudaSetDevice(dev)); w = 0; for (int j = 0; j < N; ++j) w += back[(size_t) j] != val(j); others += w != 0; }
+        if (fenced && i % 8 == 7) { ++n_copy; CK(cudaMemcpy(back.data(), buf, (size_t) N * 4, cudaMemcpyDeviceToHost)); w = 0; for (int j = 0; j < N; ++j) w += back[(size_t) j] != val(j); copies += w != 0; }
+    }
+    CK(cudaStreamSynchronize(st));
+    if (fenced) std::printf("window graph + end word: %d windows, %d words never came, %d hand-offs and %d picks not there yet; read by the other card %d of %d wrong, copied by the driver %d of %d wrong, by another stream %d of %d wrong, waits given up %u\n", reps, lost, wrong, picks, others, n_other, copies, n_copy, devs, n_dev, eh[0]);
+    else std::printf("  the same without the fences (for comparison, no verdict): %d windows, %d words late or lost, %d hand-offs and %d picks not there yet\n", reps, lost, wrong, picks);
+    CK(cudaGraphExecDestroy(ex)); if (other >= 0) { CK(cudaSetDevice(other)); CK(cudaFree(obuf)); CK(cudaStreamDestroy(so)); CK(cudaSetDevice(dev)); }
+    for (void* p : {(void*) buf, (void*) dl, (void*) id, (void*) prob, top, amax, (void*) buf2}) CK(cudaFree(p)); CK(cudaStreamDestroy(s2));
+    const bool gave_up = eh[0] != 0; for (void* p : {(void*) hs, (void*) ho, (void*) wh, (void*) ph, (void*) fh, (void*) eh}) CK(cudaFreeHost(p));
+    return fenced && (lost || wrong || picks || others || copies || devs || gave_up);
+}
+// The host spins on the end word and reads the data at once, with no driver call after the launch, as Verifier::done and the
+// drafter's chain do.  Data: a hand-off's floats (copy_from_mapped's plain stores) and three picks; then mtp_select's own words.
+static int end_word() {
+    namespace sk = strata::kernels; const int N = 3 * 9216, K = 8, R = 3, V = 4096, reps = 20000; int bad = 0;
+    float *h, *hd; uint32_t *wh, *wd; int32_t *ph, *pd; void *amax;
+    CK(cudaHostAlloc((void**) &h, (size_t) N * 4, cudaHostAllocMapped | cudaHostAllocPortable)); CK(cudaHostGetDevicePointer((void**) &hd, h, 0));
+    CK(cudaHostAlloc((void**) &wh, 256, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**) &wd, wh, 0)); CK(cudaHostAlloc((void**) &ph, 256, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**) &pd, ph, 0));
+    CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(R))); CK(cudaMemset(amax, 0, sk::argmax_rows_scratch_bytes(R))); std::memset(h, 0, (size_t) N * 4); std::memset(wh, 0, 256); std::memset(ph, 0, 256);
+    std::vector<std::vector<float>> src; float *ds[8], *dl[8]; int32_t want[8][3];
+    for (int k = 0; k < K; ++k) {
+        std::vector<float> v((size_t) N); for (int i = 0; i < N; ++i) v[(size_t) i] = (float) (i + 1) * (k + 1); ds[k] = (float*) up(v.data(), v.size() * 4); src.push_back(v);
+        std::vector<float> l((size_t) R * V, 0.0f); for (int r = 0; r < R; ++r) { want[k][r] = (int32_t) (rng() % V); l[(size_t) r * V + want[k][r]] = 1.0f; } dl[k] = (float*) up(l.data(), l.size() * 4);
+    }
+    cudaEvent_t ev; CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); double late = 0; int lost = 0, wrong = 0, wrong_pick = 0;
+    using C = std::chrono::steady_clock; auto secs = [](C::time_point a) { return std::chrono::duration<double>(C::now() - a).count(); };
+    for (int i = 0; i < reps && lost < 3; ++i) {
+        const int k = i % K; sk::argmax_rows(dl[k], R, V, amax, pd, st); sk::copy_from_mapped(hd, ds[k], N, st); sk::end_mark(wd, (uint32_t) (i + 1), st); CK(cudaEventRecord(ev, st)); (void) cudaStreamQuery(st);
+        const auto t = C::now(); bool in = true; while (*(volatile uint32_t*) wh != (uint32_t) (i + 1)) { strata_cpu_pause(); if (secs(t) > 1.0) { in = false; break; } }
+        if (!in) { ++lost; CK(cudaStreamSynchronize(st)); continue; }
+        for (int r = 0; r < R; ++r) wrong_pick += ((volatile int32_t*) ph)[r] != want[k][r]; wrong += std::memcmp(h, src[(size_t) k].data(), (size_t) N * 4) != 0;
+        if (i < 2000) { const auto e = C::now(); while (cudaEventQuery(ev) == cudaErrorNotReady) {} late += secs(e); }
+    }
+    bad += lost || wrong || wrong_pick;
+    std::printf("end word: %d windows, %d words never came, %d hand-offs and %d picks not there yet; the driver's event came %.0f us after the word\n", reps, lost, wrong, wrong_pick, late / 2000 * 1e6);
+    // the drafter's words: probability first, then the token
+    float *phd, *hin, *ph2; int32_t *row, *tok; CK(cudaHostAlloc((void**) &ph2, 256, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**) &phd, ph2, 0));
+    CK(cudaMalloc(&row, 16)); CK(cudaMemset(row, 0, 16)); CK(cudaMalloc(&tok, 16)); CK(cudaMalloc(&hin, 1536 * 4)); int32_t* di[8]; float* dp[8];
+    for (int k = 0; k < K; ++k) { const int32_t a = 100 + k; const float b = 0.1f * (float) (k + 1); di[k] = (int32_t*) up(&a, 4); dp[k] = (float*) up(&b, 4); }
+    int lost2 = 0, wrong2 = 0; cudaGraphExec_t ex[8];   // each step a graph, relaunched as soon as its word is seen
+    for (int k = 0; k < K; ++k) { cudaGraph_t g; CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); sk::mtp_select(ds[k], 1536, di[k], row, hin, tok, pd, 1, st, dp[k], phd); CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ex[k], g, nullptr, nullptr, 0)); CK(cudaGraphDestroy(g)); }
+    for (int i = 0; i < reps && lost2 < 3; ++i) {
+        const int k = i / 2 % K; ((volatile int32_t*) ph)[1] = -1; ((volatile float*) ph2)[1] = -1.0f; std::atomic_thread_fence(std::memory_order_seq_cst);
+        CK(cudaGraphLaunch(ex[k], st)); (void) cudaStreamQuery(st);
+        const auto t = C::now(); bool in = true; while (((volatile int32_t*) ph)[1] < 0) { strata_cpu_pause(); if (secs(t) > 1.0) { in = false; break; } }
+        if (!in) { ++lost2; CK(cudaStreamSynchronize(st)); continue; }
+        wrong2 += ((volatile int32_t*) ph)[1] != 100 + k || ((volatile float*) ph2)[1] != 0.1f * (float) (k + 1);
+    }
+    bad += lost2 || wrong2; std::printf("draft words: %d steps, %d never came, %d with another token or probability\n", reps, lost2, wrong2);
+    CK(cudaStreamSynchronize(st)); return bad;
+}
 int main(int argc, char** argv) {
     int dev = 1, bad = 0;
     for (int i = 1; i + 1 < argc; i += 2) if (!std::strcmp(argv[i], "--dev")) dev = std::atoi(argv[i + 1]);
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    bad += window_experts(); bad += draft_prob(); bad += end_word(); bad += end_word_graph(dev, true); (void) end_word_graph(dev, false);
     {
         const int d[3] = {3072, 9216, 4608}, tot = 16896, TM = 4096;
         const auto hs = rnd((size_t) tot * 3, 1.0f);

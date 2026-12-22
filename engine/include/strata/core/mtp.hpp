@@ -226,11 +226,12 @@ public:
     bool prepare_chain(std::string& err);
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
-    /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
+    /// `n_early`: the first `n_early` outputs can be read as each lands (chain_outputs_ready; an event after each, on Nano the
+    /// mapped words themselves).
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
                       int n_early, std::string& err);
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
-    /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
+    /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event (Nano: none).  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched
     /// with n_early == n_out.  The pipelined decode asks for a step only once the outputs before it say it can be
     /// used: a chain that always ran to its last step spent more of the drafter's card than the windows it fed.
@@ -355,8 +356,9 @@ private:
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
-    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
+    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs (not Nano)
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
+    double chain_query_ms_ = 0;                         ///< Nano: when the driver was last asked about the chain (or the chain launched)
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;

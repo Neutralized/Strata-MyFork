@@ -764,6 +764,9 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
         if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
         __threadfence_system();
         if (out != nullptr) ((volatile int32_t*) out)[j] = tok;
+#if defined(__HIPCC__)
+        __threadfence_system();   // #697, as doorbell_publish_kernel: the store must not wait in the L2 for the stream's sync
+#endif
     }
 }
 
@@ -1511,6 +1514,18 @@ void count_nonfinite_rows(const float* x, int T, int64_t per, uint32_t* out, voi
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {
     wait_handoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err, timeout_ns);
     check("wait_handoff");
+}
+
+namespace {
+__global__ void end_mark_kernel(uint32_t* word, uint32_t value) {
+    __threadfence_system();
+    *(volatile uint32_t*) word = value;
+    __threadfence_system();
+}
+}  // namespace
+void end_mark(uint32_t* word, uint32_t value, void* stream) {
+    end_mark_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
+    check("end_mark");
 }
 
 void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,

@@ -1044,6 +1044,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     }
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
+    fl_sample_stale_ = true;
     return true;
 }
 
@@ -5252,6 +5253,9 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     }
     ensure_full_logits(T, true);
     // run() synchronized cs_ before returning, so the head of this window is complete
+#if defined(STRATA_NANO)
+    (void) cudaStreamSynchronize(cs_);   // (a Nano window ends with its end word)
+#endif
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
     if (cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
         err = "window_logprobs: the head logits copy failed";
@@ -6718,6 +6722,9 @@ bool Verifier::copy_logits(int t, float* host) const {
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+#if defined(STRATA_NANO)
+    (void) cudaStreamSynchronize(cs_);   // a window ends with its end word: the driver's copy of device memory waits for the stream
+#endif
     ensure_full_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -7006,6 +7013,24 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
 
 bool Verifier::done(std::string& err) {
     if (!fl_active_ || fl_k_ < fl_total_) return false;
+#if defined(STRATA_NANO)
+    if (nano_ != nullptr && !nano_ended()) {   // the window's end word is not there: the driver is asked every 2 ms only
+        const double now = now_ms();
+        if (now - fl_flush_ms_ <= 2.0) return false;
+    } else if (nano_ != nullptr) {
+        if (nano_window_wait_failed(err)) return false;
+        if (win_stamps_pos() >= 0) { const OnDevice on_stamps(device_); nano_wstamps_print(true); }
+        if (copy_used_) {
+            const OnDevice on_copy(device_);
+            if (cudaStreamQuery(copy_) == cudaErrorNotReady) {
+                if (now_ms() - fl_since_ms_ > 20000.0) err = "verify: the window's copies never finished";
+                return false;
+            }
+            copy_used_ = false;
+        }
+        return true;
+    }
+#endif
     const OnDevice on_device(device_);
     const cudaError_t q = cudaEventQuery(ev_done_);
     if (q == cudaErrorNotReady) {
@@ -7022,7 +7047,10 @@ bool Verifier::done(std::string& err) {
     if (nano_ != nullptr) nano_wstamps_print();
 #endif
     if (copy_used_) {   // no host function of this window may raise flag B in the next one
-        if (cudaStreamQuery(copy_) == cudaErrorNotReady) return false;
+        if (cudaStreamQuery(copy_) == cudaErrorNotReady) {
+            if (now_ms() - fl_since_ms_ > 20000.0) err = "verify: the window's copies never finished";
+            return false;
+        }
         copy_used_ = false;
     }
     return true;
@@ -7050,7 +7078,15 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    bool in_window = false;
+#if defined(STRATA_NANO)
+    if (nano_ != nullptr) {
+        std::string re;
+        in_window = !nano_resample(re);
+        if (!re.empty()) { err = re; return false; }
+    }
+#endif
+    if (!in_window && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
@@ -7281,6 +7317,8 @@ struct Verifier::NanoWin {
     std::vector<float> x_h;                        ///< host F32 [max_t][768]: the latent widened for the pool
     std::vector<int32_t> ids_c;                    ///< [max_t][10]: the ids the pool works from (ids_h belongs to the next ring once the plan is out)
     float *y_h = nullptr, *y_m = nullptr;          ///< mapped F32 [max_t * 10][768]: the pool's rows
+    uint32_t *end_h = nullptr, *end_m = nullptr;   ///< mapped: the number of the last window whose GPU work has finished
+    uint32_t end_want = 0;                         ///< the number of the last window launched (never 0)
     uint32_t *werr_h = nullptr, *werr_m = nullptr; ///< mapped: [0..2] = flag A / B / rows wait timed out (wait_handoff)
     uint32_t *nf_h = nullptr, *nf_m = nullptr;     ///< STRATA_NANO_TRACE_PL: [block][16] non-finite counts per row after each block
     int cap = 0;                        ///< plan entries / groups (max_t * 10)
@@ -7345,7 +7383,8 @@ struct Verifier::NanoWin {
         const uint32_t ring = (uint32_t) n.cur_ring;
         const int64_t ne = (int64_t) c.T * kNanoK;
         const size_t ub = (size_t) strata::core::kNanoUpBytes;
-        // 1. the VRAM cache hits the pool published (groups [0, counts[0]), one expert blob [up | down] each)
+        // 1. the VRAM cache hits the pool published (groups [0, counts[0]), one expert blob [up | down] each); at most one group a
+        // routed entry, so the launch covers this window's ne entries, not the widest window's
         wstamp_tag(110, (cudaStream_t) st);
         const bool fuse = nano_fuse_handoff();
         if (fuse) {
@@ -7355,7 +7394,7 @@ struct Verifier::NanoWin {
             copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
         }
         wstamp_tag(111, (cudaStream_t) st);
-        nano_mxfp4_grouped(n.ptr_d, nullptr, ub, n.start_d, n.counts_d, n.tok_d, n.dst_d, n.cap, c.latent_in, n.inter,
+        nano_mxfp4_grouped(n.ptr_d, nullptr, ub, n.start_d, n.counts_d, n.tok_d, n.dst_d, ne, c.latent_in, n.inter,
                            n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         // 2. the PCIe share (groups [0, counts[2]) of ptr2/start2): DMA'd into staging (mode 0), read in place from the
         // mapped arena (mode 1), or staged by a copy kernel here (mode 2)
@@ -7370,7 +7409,7 @@ struct Verifier::NanoWin {
                 fetch_blobs(n.ptr2_d, n.counts_d + 2, n.staging, bb, (int) kStagingBlobs, st);
                 rebase_ptrs(n.ptr2_d, n.counts_d + 2, n.staging, bb, st);
             }
-            nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, n.cap, c.latent_in,
+            nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, ne, c.latent_in,
                                n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         }
         // 3. the CPU's rows (the GPU's own rows dst[0, counts[1]) zeroed), then the GPU's rows added (0 + hit: exact)
@@ -7394,7 +7433,7 @@ struct Verifier::NanoWin {
 };
 
 void Verifier::nano_wstamps_print(bool sync) {
-    if (sync && nano_->sd != nullptr && nano_->s_cal) (void) cudaStreamSynchronize(cs_);
+    if (sync && nano_->sd != nullptr && nano_->s_cal) (void) cudaEventSynchronize(ev_done_);   // this window only (see nano_trace_finish)
     // (buffered: printing between windows held the host thread that serves the rings, see wout; written at the N-th window)
     if (nano_->sd != nullptr && nano_->s_cal && last_pos0_ >= win_stamps_pos() && nano_->s_printed < win_stamps_n()) {
         NanoWin* n = nano_;
@@ -7573,7 +7612,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
               host(T * kHidden * 2, (void**) &n->emb_h, (void**) &n->emb_m) && host(T * 4 + 16, (void**) &n->pos_h, (void**) &n->pos_m) &&
               host(ne * 4, (void**) &n->ids_h, (void**) &n->ids_m) && host(ne * 4, (void**) &n->wt_h, (void**) &n->wt_m) &&
               host(T * kNanoIo * 2, (void**) &n->lat_h, (void**) &n->lat_m) && host(ne * kNanoIo * 4, (void**) &n->y_h, (void**) &n->y_m) &&
-              host(64, (void**) &n->werr_h, (void**) &n->werr_m) &&
+              host(64, (void**) &n->werr_h, (void**) &n->werr_m) && host(64, (void**) &n->end_h, (void**) &n->end_m) &&
               host(128 * 16 * 4, (void**) &n->nf_h, (void**) &n->nf_m);
     {   // the plan: one mapped block and its device copy, the Qwen window's layout
         const int64_t cap = n->cap;
@@ -7596,6 +7635,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         if (ok && h_out_ == nullptr) ok = mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_);
     }
     if (!ok) { err = "verify (nano): out of memory for the window's buffers"; nano_free(); return false; }
+    *(volatile uint32_t*) n->end_h = 0;
     n->x_h.assign(T * kNanoIo, 0.0f);
     n->ids_c.assign(T * kNanoK, 0);
     if (!scratch_create(n->scratch, max_t, ss.nano.cells, err)) { nano_free(); return false; }
@@ -7643,6 +7683,19 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
     }
     if (win_stamps_pos() >= 0 && cudaMalloc((void**) &n->sd, 1816 * 8) == cudaSuccess) n->dev_allocs.push_back(n->sd);
     else { n->sd = nullptr; (void) cudaGetLastError(); }
+    // The kernels nano_launch enqueues behind a window whose waits only the host's next steps end: their code is loaded and the
+    // sampler's scratch allocated now, with nothing in flight, not behind the first such window.
+    if (head_here) {
+        strata::kernels::SamplerParams sp;
+        if (cudaMemset(n->logits, 0, (size_t) kVocab * 4) != cudaSuccess) { err = "verify (nano): clearing the logits failed"; nano_free(); return false; }
+        strata::kernels::sample_tokens(n->logits, 1, (int) n_vocab_, nullptr, 0, sp, m_out_, cs_);
+    }
+    strata::kernels::end_mark(n->end_m, 0, cs_);
+    if (const cudaError_t we = cudaStreamSynchronize(cs_); we != cudaSuccess) {
+        err = std::string("verify (nano): the first sampler launch: ") + cudaGetErrorString(we);
+        nano_free();
+        return false;
+    }
     return true;
 }
 
@@ -7866,6 +7919,19 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
     } else if (!nano_record(T, err)) {
         return false;
     }
+    // The request's sampler right behind the head (not inside the graph: its parameters change per request), so the picks are
+    // there when the window ends.  Penalties, a bias and the draft judge keep their own path after the window.
+    fl_sampled_ = fl_sample_stale_ = false;
+    if (le_ == kLayers && head_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && hist_d_ == nullptr &&
+        sampling_.penalty_last_n <= 0 && sampling_.logit_bias == nullptr && !spec_measure_ && (spec_q_ == nullptr || spec_nq_ <= 0)) {
+        (void) cudaStreamQuery(cs_);   // WDDM: the window starts now, the launches below do not hold it
+        strata::kernels::SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;   // row t draws Philox(seed, pos0 + t), as run()
+        strata::kernels::sample_tokens(n->logits, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs_);
+        fl_sampled_ = true;
+    }
+    if (++n->end_want == 0) n->end_want = 1;
+    strata::kernels::end_mark(n->end_m, n->end_want, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     if (nano_dbg())
@@ -7879,6 +7945,26 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
     fl_active_ = true;
     ms_host += ms_since(t0);
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
+    return true;
+}
+
+// Everything the window in flight does on the GPU has finished (end_mark's word; no driver call).
+bool Verifier::nano_ended() const {
+    if (*(volatile uint32_t*) nano_->end_h != nano_->end_want) return false;
+    strata_load_fence();
+    return true;
+}
+
+// After the window: true when its picks are the graph's argmax and a sampled request still has to draw them; false when the
+// sampler enqueued with the window drew them with this very request.
+bool Verifier::nano_resample(std::string& err) {
+    if (!fl_sampled_) return true;
+    fl_sampled_ = false;
+    if (!fl_sample_stale_) return false;
+    if (head_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f) return true;
+    // the picks are to be greedy now: the graph's argmax was overwritten, so it is written again
+    strata::kernels::argmax_rows(nano_->logits, fl_T_, (int) n_vocab_, nano_->amax, m_out_, cs_);
+    if (const cudaError_t e = cudaStreamSynchronize(cs_); e != cudaSuccess) err = std::string("verify: the greedy picks: ") + cudaGetErrorString(e);
     return true;
 }
 
@@ -7988,7 +8074,10 @@ bool Verifier::nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* ou
     const bool measure = spec_measure_;
     head_logits_ = n->logits;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    std::string re;
+    const bool in_window = !nano_resample(re);
+    if (!re.empty()) { err = re; return false; }
+    if (!in_window && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;   // row t draws Philox(seed, pos0 + t), as run()
         bool judged = false;
@@ -8021,8 +8110,8 @@ bool Verifier::nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* ou
     } else if (measure) {
         err = "verify: proposal requires sampled head";
         return false;
-    }   // (greedy: the window's argmax already wrote the picks)
-    const cudaError_t se = cudaStreamSynchronize(st);
+    }   // (greedy: the window's argmax already wrote the picks; in_window: the end word came after the sampler's)
+    const cudaError_t se = in_window ? cudaSuccess : cudaStreamSynchronize(st);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (measure)
         for (int t = 0; t < T; ++t)
@@ -8080,11 +8169,12 @@ bool Verifier::nano_capture_all(std::string& err) {
     return true;
 }
 
-// STRATA_NANO_TRACE_PL=1: host-side trace with NO stream sync (the window's event is done; plain copies only)
+// STRATA_NANO_TRACE_PL=1: host-side trace of a finished window
 void Verifier::nano_trace_finish() {
     const ModelGeometry& g = *g_;
         static const bool tr = [] { const char* v = std::getenv("STRATA_NANO_TRACE_PL"); return v != nullptr && v[0] == '1'; }();
         if (tr && nano_ != nullptr) {
+            (void) cudaEventSynchronize(ev_done_);   // this window only: the next one may already wait on the same stream for this thread
             const int T = fl_T_;
             const size_t nf = (size_t) T * strata::nano::kHandoffFloatsPerToken;
             std::vector<float> a(nf), h(lb_ > 0 ? nf : 0);

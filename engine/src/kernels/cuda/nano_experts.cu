@@ -103,45 +103,74 @@ __device__ __forceinline__ uint16_t nx_16(float x, bool h16) {
               fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, acc))))))));                    \
     }
 
+// Lane `lane`'s part of one weight row times R activation rows (acc[m] += w . xr[m]): the row's blocks lane, lane + LANES, ..
+// The number format and R are template arguments: neither is tested in the inner loop, and for R <= 2 (nearly every group of a
+// decode window) a block's weights and all its activations are requested before the first of them is waited for.  R = 8 takes
+// the first `cnt` rows.  The products and the order of the fused adds are the same for every R.
+template <bool H16, int R, int LANES>
+__device__ __forceinline__ void nx_row_dot(const uint8_t* __restrict__ wrow, const uint4* const* xr, int cnt, int lane,
+                                           int n_blocks, float* acc) {
+    constexpr bool h16 = H16;
+    constexpr bool ahead = R <= 2;
+    for (int blk = lane; blk < n_blocks; blk += LANES) {
+        uint4 xs[ahead ? R : 1][4];
+        if constexpr (ahead) {
+#pragma unroll
+            for (int m = 0; m < R; ++m)
+#pragma unroll
+                for (int u = 0; u < 4; ++u) xs[m][u] = xr[m][(blk << 2) + u];
+        }
+        uint32_t wd[4];
+        float sc_half;
+        nx_load_block(wrow + (size_t) blk * kMxfp4BlockBytes, wd, sc_half);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t p = wd[u];
+            NX_DECODE8(p, sc_half)
+#pragma unroll
+            for (int m = 0; m < R; ++m) {
+                uint4 xv;
+                if constexpr (ahead) xv = xs[m][u];
+                else {
+                    if (m >= cnt) break;
+                    xv = xr[m][(blk << 2) + u];
+                }
+                NX_FMA8(acc[m], xv)
+            }
+        }
+    }
+}
+template <bool H16, int LANES>
+__device__ __forceinline__ void nx_row_dots(const uint8_t* __restrict__ wrow, const uint4* const* xr, int cnt, int lane,
+                                            int n_blocks, float* acc) {
+    if (cnt == 1) nx_row_dot<H16, 1, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
+    else if (cnt == 2) nx_row_dot<H16, 2, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
+    else nx_row_dot<H16, 8, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
+}
+
 // up: 16 rows a 128-thread block, 8 lanes a row (UP k_mxfp4_w1_act_grouped); a group's entries in chunks of 8
+template <bool H16>
 __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* __restrict__ grp_up,
                                                       const int32_t* __restrict__ grp_start,
                                                       const int32_t* __restrict__ n_groups,
                                                       const int32_t* __restrict__ ent_tok, const uint16_t* __restrict__ x,
                                                       uint16_t* __restrict__ inter, int n_in, int n_ff, float clamp,
-                                                      float inv_clamp, bool h16) {
+                                                      float inv_clamp) {
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int sub_wid = threadIdx.x >> 3, sub_lane = threadIdx.x & 7;
     const int row = blockIdx.x * 16 + sub_wid;
+    if (row >= n_ff) return;   // whole groups of 8 lanes: no block barrier below
     const int n_blocks = n_in >> 5;
     const uint8_t* wrow = reinterpret_cast<const uint8_t*>(grp_up[g]) + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
-    __shared__ int32_t s_toks[8];
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
-        __syncthreads();
-        if ((int) threadIdx.x < cnt) s_toks[threadIdx.x] = ent_tok[m0 + threadIdx.x];
-        __syncthreads();
-        if (row >= n_ff) continue;
+        const uint4* xr[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) xr[m] = reinterpret_cast<const uint4*>(m < cnt ? x + (int64_t) ent_tok[m0 + m] * n_in : x);
         float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int blk = sub_lane; blk < n_blocks; blk += 8) {
-            uint32_t wd[4];
-            float sc_half;
-            nx_load_block(wrow + (size_t) blk * kMxfp4BlockBytes, wd, sc_half);
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const uint32_t p = wd[u];
-                NX_DECODE8(p, sc_half)
-                const int xoff = (blk << 2) + u;
-#pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    if (m >= cnt) break;
-                    const uint4 xv = reinterpret_cast<const uint4*>(x + (int64_t) s_toks[m] * n_in)[xoff];
-                    NX_FMA8(acc[m], xv)
-                }
-            }
-        }
+        nx_row_dots<H16, 8>(wrow, xr, cnt, sub_lane, n_blocks, acc);
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
             if (m >= cnt) break;
@@ -150,19 +179,20 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
             if (sub_lane == 0)
-                inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), h16);
+                inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), H16);
         }
     }
 }
 
 // down: 4 rows a 128-thread block, 32 lanes a row (UP k_mxfp4_w2_accum_grouped), unweighted rows out
+template <bool H16>
 __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long* __restrict__ grp_up,
                                                         const unsigned long long* __restrict__ grp_down, size_t down_off,
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_dst,
                                                         const uint16_t* __restrict__ inter, float* __restrict__ out,
-                                                        int n_ff, int n_out, bool h16) {
+                                                        int n_ff, int n_out) {
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -175,24 +205,11 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
     const uint8_t* wrow = base + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
+        const uint4* xr[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) xr[m] = reinterpret_cast<const uint4*>(inter + (int64_t) (m < cnt ? m0 + m : m0) * n_ff);
         float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int blk = lane; blk < n_blocks; blk += 32) {
-            uint32_t wd[4];
-            float sc_half;
-            nx_load_block(wrow + (size_t) blk * kMxfp4BlockBytes, wd, sc_half);
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const uint32_t p = wd[u];
-                NX_DECODE8(p, sc_half)
-                const int xoff = (blk << 2) + u;
-#pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    if (m >= cnt) break;
-                    const uint4 xv = reinterpret_cast<const uint4*>(inter + (int64_t) (m0 + m) * n_ff)[xoff];
-                    NX_FMA8(acc[m], xv)
-                }
-            }
-        }
+        nx_row_dots<H16, 32>(wrow, xr, cnt, lane, n_blocks, acc);
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
             if (m >= cnt) break;
@@ -617,6 +634,17 @@ bool fail(const char* what) {
 }  // namespace
 
 namespace {
+template <bool H16>
+void exact_launch(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start,
+                  const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x,
+                  uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s) {
+    const dim3 g1((unsigned) ((n_ff + 15) / 16), (unsigned) cap_groups);
+    nano_up_kernel<H16><<<g1, 128, 0, s>>>(grp_up, grp_start, n_groups, ent_tok, x, inter, n_in, n_ff, clamp, nx_inv_clamp(clamp));
+    if (fail("up")) return;
+    const dim3 g2((unsigned) ((n_out + 3) / 4), (unsigned) cap_groups);
+    nano_down_kernel<H16><<<g2, 128, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+    fail("down");
+}
 int g_debug_only = 0;
 #if defined(NX_FAST_PATHS)
 // up: NW warps x NTN tiles of 16 rows; down: NWD warps x NTND tiles
@@ -706,12 +734,8 @@ void nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long lo
     default: break;
     }
 #endif
-    const dim3 g1((unsigned) ((n_ff + 15) / 16), (unsigned) cap_groups);
-    nano_up_kernel<<<g1, 128, 0, s>>>(grp_up, grp_start, n_groups, ent_tok, x, inter, n_in, n_ff, clamp, nx_inv_clamp(clamp), strata::nano::g_act_f16);
-    if (fail("up")) return;
-    const dim3 g2((unsigned) ((n_out + 3) / 4), (unsigned) cap_groups);
-    nano_down_kernel<<<g2, 128, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out, strata::nano::g_act_f16);
-    fail("down");
+    if (strata::nano::g_act_f16) exact_launch<true>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, s);
+    else exact_launch<false>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, s);
 }
 
 int64_t nano_plan_cap_groups(int64_t n_entries, int n_expert) {

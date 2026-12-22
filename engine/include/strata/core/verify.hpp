@@ -164,6 +164,7 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
+        fl_sample_stale_ = true;
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
     }
@@ -179,6 +180,7 @@ public:
     void set_history(const int32_t* history, int history_len) {
         hist_d_ = history;
         hist_len_ = history_len;
+        fl_sample_stale_ = true;
         if (next_) next_->set_history(history, history_len);
     }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): for the NEXT run() only, judge the
@@ -209,7 +211,7 @@ public:
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
-    void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+    void set_head_sampling(bool on) { head_sampling_ = on; fl_sample_stale_ = true; if (next_) next_->set_head_sampling(on); }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -635,6 +637,9 @@ private:
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
     int fl_T_ = 0;
+    /// Nano: the window in flight had its sampler enqueued behind it at the launch (its picks need no second pass through the
+    /// driver); stale: the request's sampling was set after that launch, so the picks are drawn again.
+    bool fl_sampled_ = false, fl_sample_stale_ = false;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
@@ -687,6 +692,8 @@ private:
     bool nano_capture_all(std::string& err);
     bool nano_pl_commit_async(int n_keep, std::string& err);
     bool nano_window_wait_failed(std::string& err) const;
+    bool nano_ended() const;    ///< the window in flight has finished on the GPU (its end word, no driver call)
+    bool nano_resample(std::string& err);       ///< the finished window's picks still have to be drawn with the request's sampling
     void nano_trace_finish();
     int nano_replay_slot_ = 0;
 #endif

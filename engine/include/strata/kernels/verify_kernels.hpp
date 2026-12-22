@@ -116,6 +116,10 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
 /// The reading stage's hand-off wait, bounded: spin until *flag >= value, or after timeout_ns (0: no bound) set
 /// *err = 1 (mapped) and return, so the window's graph completes and the host fails the window cleanly.
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream);
+/// The end of the work enqueued so far, for a host that polls memory instead of the driver: `*word` (mapped host memory) =
+/// value once everything before it on `stream` has finished, with that work's plain stores to mapped memory written back
+/// before the word (a system-scope fence, which on RDNA4 writes back the L2).
+void end_mark(uint32_t* word, uint32_t value, void* stream);
 /// wait_handoff and the copy that follows it in one launch (the bounded wait_copy_i32_from_mapped): same values.
 void wait_handoff_copy_i32(const uint32_t* flag, uint32_t value, uint32_t* err, int32_t* dst, const int32_t* src, int64_t n,
                            void* stream);
@@ -216,7 +220,8 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 /// Every routed expert is resident (slot = expert id): slot[i] = ids[i], dst[i] = i, *count = n.
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream);
 /// The draft chain's next input: R_dst[:] = R_src[row], tok_dst[0] = ids[row], out[j] = ids[row], with
-/// row = *row_dev (device memory).  `out` may be mapped host memory.
+/// row = *row_dev (device memory).  `out` may be mapped host memory: out[j] lands after out_p[j], and the host sees both
+/// without a driver call.
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs = nullptr,
                 float* out_p = nullptr);

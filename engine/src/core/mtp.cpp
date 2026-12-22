@@ -52,6 +52,7 @@ namespace strata::core {
 namespace {
 using NClock = std::chrono::steady_clock;
 double nms_since(NClock::time_point t) { return std::chrono::duration<double, std::milli>(NClock::now() - t).count(); }
+double nms_now() { return std::chrono::duration<double, std::milli>(NClock::now().time_since_epoch()).count(); }
 
 constexpr int kNanoQ8_0 = 8;                       // GGML Q8_0 (token_embd)
 // rows per prompt chunk of the drafter's own prefill (STRATA_NANO_MTP_PF_T, 8..2048; its scratch is sized at load, before
@@ -159,6 +160,7 @@ struct MtpDrafter::NanoMtp {
     const void* dhead = nullptr;
     int dhead_type = 0;
     void* amax = nullptr;       ///< argmax_rows scratch
+    void* top = nullptr;        ///< row_top_prob_split scratch
     int32_t* pf_tok = nullptr;  ///< device tokens of a prefill call
     int64_t pf_cap = 0;
     // mapped: [0] the round's p, [j] step j's cell (1..max_t-2)
@@ -402,12 +404,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     n->scratch_ok = true;
     vram_ += n->scratch.bytes;
     const size_t R = (size_t) n->max_rows, MT = (size_t) max_t_;
-    const uint64_t ab = strata::kernels::argmax_rows_scratch_bytes(1);
+    const uint64_t ab = strata::kernels::argmax_rows_scratch_bytes(1), tb = std::max<uint64_t>(strata::kernels::row_top_prob_scratch_bytes(1), 16);
     bool ok = dev(R * 4, (void**) &n->tok) && dev(16, (void**) &n->pos) && dev(16, (void**) &n->row) && dev(16, (void**) &n->ids) &&
               dev(16, (void**) &n->prob) && dev(R * kNanoH * 4, (void**) &n->emb_f) && dev(R * kNanoRowBytes, (void**) &n->emb) &&
               dev(MT * kNanoRowBytes, (void**) &n->hwin) && dev(kNanoRowBytes, (void**) &n->hin) &&
-              dev(MT * kNanoRowBytes, (void**) &n->hout) && dev((size_t) kVocab * 4, (void**) &n->logits) && dev(ab, &n->amax);
-    if (ok) ok = cudaMemset(n->amax, 0, ab) == cudaSuccess && cudaMemset(n->hwin, 0, MT * kNanoRowBytes) == cudaSuccess &&
+              dev(MT * kNanoRowBytes, (void**) &n->hout) && dev((size_t) kVocab * 4, (void**) &n->logits) && dev(ab, &n->amax) && dev(tb, &n->top);
+    if (ok) ok = cudaMemset(n->amax, 0, ab) == cudaSuccess && cudaMemset(n->top, 0, tb) == cudaSuccess && cudaMemset(n->hwin, 0, MT * kNanoRowBytes) == cudaSuccess &&
                  cudaMemset(n->tok, 0, R * 4) == cudaSuccess;
     if (!ok) return fail("mtp (nano): out of memory for the drafter's buffers");
     head_logits_ = n->logits;
@@ -610,7 +612,7 @@ bool MtpDrafter::nano_enqueue_round(int T, std::string& err) {
     if (T > 1) copy_row_to_first(n->row, reinterpret_cast<float*>(n->hout), (int64_t) kNanoRowBytes / 4, nullptr, 0, nullptr, 0, cs_);
     if (!nano_head(err)) return false;
     argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
-    row_top_prob(n->logits, 1, (int) n_vocab_, n->ids, n->prob, cs_);
+    row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
     // draft 0 out; its h and token stay for step 1 (row_ + 1 holds 0: row 0 of hout / ids)
     mtp_select(reinterpret_cast<const float*>(n->hout), (int64_t) kNanoRowBytes / 4, n->ids, n->row + 1,
                reinterpret_cast<float*>(n->hin), n->tok, m_out_, 0, cs_, n->prob, m_prob_);
@@ -638,7 +640,7 @@ bool MtpDrafter::nano_enqueue_step(int j, std::string& err) {
     if (!strata::nano::mtp_block(c, 1, 0, n->pos, err)) return false;
     if (!nano_head(err)) return false;
     argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
-    row_top_prob(n->logits, 1, (int) n_vocab_, n->ids, n->prob, cs_);
+    row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
     mtp_select(reinterpret_cast<const float*>(n->hout), (int64_t) kNanoRowBytes / 4, n->ids, n->row + 1,
                reinterpret_cast<float*>(n->hin), n->tok, m_out_, j, cs_, n->prob, m_prob_);
     if (force_on_) force_token(n->tok, m_force_, j, cs_);   // chain_launch: step j+1's input
@@ -973,11 +975,6 @@ bool MtpDrafter::prepare_chain(std::string& err) {
         err = "mtp: event creation failed";
         return false;
     }
-    for (cudaEvent_t& e : ev_step_)
-        if (e == nullptr && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "mtp: event creation failed";
-            return false;
-        }
     return true;
 }
 
@@ -1005,17 +1002,14 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = nano_launch_round(T, err);
-    if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
-    for (int j = 1; ok && j < n_out; ++j) {
-        ok = nano_launch_step(j, err);
-        if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
-    }
+    for (int j = 1; ok && j < n_out; ++j) ok = nano_launch_step(j, err);
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     steps_seen_ = 0;
+    chain_query_ms_ = nms_now();
     chain_live_ = true;
     chain_n_ = n_out;
     ms_draft += nms_since(t0);
@@ -1032,26 +1026,27 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     if (!chain_live_) steps_seen_ = chain_n_;
     bool ok = true;
     for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = nano_launch_step(j, err) && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        ok = nano_launch_step(j, err);
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     (void) cudaStreamQuery(cs_);
     chain_early_ = n_out;
+    chain_query_ms_ = nms_now();
     chain_live_ = true;
     chain_n_ = n_out;
     ms_draft += nms_since(t0);
     return true;
 }
 
+// A chain's outputs arrive in the mapped words mtp_select stores behind its own fence (each -1 until its step has run, see
+// chain_launch), so the host reads memory; the driver is asked only when nothing has come for 2 ms (a failed or lost chain).
 int MtpDrafter::chain_outputs_ready(std::string& err) {
+    (void) err;   // a failed chain is reported by chain_poll
     if (!chain_live_) return chain_n_;
-    const OnDevice on_device(device_);
-    while (steps_seen_ < chain_early_) {
-        const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
-        if (q == cudaErrorNotReady) break;
-        if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    while (steps_seen_ < chain_early_ && ((volatile int32_t*) h_out_)[steps_seen_] >= 0) {
+        strata_load_fence();
         chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
         chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
         ++steps_seen_;
@@ -1061,14 +1056,23 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 
 int MtpDrafter::chain_poll(std::string& err) {
     if (!chain_live_) return 1;
-    const OnDevice on_device(device_);
-    const cudaError_t q = cudaEventQuery(ev_chain_);
-    if (q == cudaErrorNotReady) return 0;
+    // the steps run in order, so the last output says that every step's block, cache cell and head are done.  What may still be
+    // running behind it (the rest of that mtp_select, force_token) writes only the next step's inputs on this same stream.
+    if (((volatile int32_t*) h_out_)[chain_n_ - 1] < 0) {
+        const double now = nms_now();
+        if (now - chain_query_ms_ < 2.0) return 0;
+        chain_query_ms_ = now;
+        const OnDevice on_device(device_);
+        const cudaError_t q = cudaEventQuery(ev_chain_);
+        if (q == cudaErrorNotReady) { (void) cudaStreamQuery(cs_); return 0; }
+        if (q != cudaSuccess) { chain_live_ = false; err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    }
+    strata_load_fence();
     chain_live_ = false;
-    if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
+        if (chain_tok_[j] < 0) { err = "mtp chain: the GPU gave no draft"; return -1; }
     }
     for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; }
     return 1;
