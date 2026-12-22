@@ -229,16 +229,26 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         return false;
     }
     std::fclose(f);
+    // every pair checked and widened in one pass; the first one out of range is looked for only when there is one
+    const uint16_t* const pairs = raw.data();
+    std::pair<int32_t, int32_t>* const to = ranked.data();
+    const uint32_t top_l = (uint32_t) std::clamp<int64_t>(n_layers, 0, 65536), top_e = (uint32_t) std::clamp<int64_t>(n_expert, 0, 65536);
+    uint32_t outside = 0;
     for (uint32_t i = 0; i < n_ranked; ++i) {
-        const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
+        const uint32_t l = pairs[(size_t) i * 2], e = pairs[(size_t) i * 2 + 1];
+        outside |= (uint32_t) (l >= top_l) | (uint32_t) (e >= top_e);
+        to[i].first = (int32_t) l;
+        to[i].second = (int32_t) e;
+    }
+    for (uint32_t i = 0; outside != 0 && i < n_ranked; ++i) {
+        const int32_t l = ranked[(size_t) i].first, e = ranked[(size_t) i].second;
+        if (l >= n_layers || e >= n_expert) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range",
                           i, l, e);
             err = buf;
             return false;
         }
-        ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
     return true;
@@ -853,13 +863,22 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     }
 #if defined(STRATA_USE_HIP)
     // Bound HIP's pageable-source staging to one expert instead of repeatedly
-    // registering regions of the mmap. The blocking copy completes before reuse.
+    // registering regions of the mmap. The copies complete before this returns.
     if (!blocking_staging_ || n > blocking_staging_bytes_) {
         err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
         return false;
     }
-    std::memcpy(blocking_staging_, host_blob, n);
-    cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
+    // In quarters, each to its own part of the buffer: the card fetches one while the next is copied here.
+    const size_t piece = std::max<size_t>((n / 4 + 4095) & ~(size_t) 4095, (size_t) 256 << 10);
+    cudaError_t e = cudaSuccess;
+    for (size_t at = 0; at < n && e == cudaSuccess; at += piece) {
+        const size_t m = std::min(piece, n - at);
+        std::memcpy(blocking_staging_ + at, host_blob + at, m);
+        e = cudaMemcpyAsync(dst + at, blocking_staging_ + at, m, cudaMemcpyHostToDevice, (cudaStream_t) 0);
+        if (at + m < n && cudaStreamQuery((cudaStream_t) 0) == cudaErrorNotReady) (void) cudaGetLastError();   // WDDM: submit now
+    }
+    const cudaError_t done = cudaStreamSynchronize((cudaStream_t) 0);   // after an error too: the buffer is free again
+    if (e == cudaSuccess) e = done;
 #else
     cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
 #endif
