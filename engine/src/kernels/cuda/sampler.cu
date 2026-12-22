@@ -495,7 +495,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         double sum = 0.0;
         if (lane == 0)
             for (int i = 0; i < k; ++i) sum += ex[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = lanes::lane_read(sum, 0);
         __syncwarp();                            // lane 0 has read every `ex` before it is overwritten
         for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
         __syncwarp();
@@ -507,7 +507,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
                 if (cum >= (double) p.top_p) { cut = i + 1; break; }
             }
         }
-        cut = __shfl_sync(kFullMask, cut, 0);
+        cut = lanes::lane_read(cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
         __syncwarp();                            // `ex` is written again below
@@ -526,7 +526,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     double sum = 0.0;
     if (lane == 0)
         for (int i = 0; i < n_keep; ++i) sum += ex[i];
-    sum = __shfl_sync(kFullMask, sum, 0);
+    sum = lanes::lane_read(sum, 0);
     __syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();

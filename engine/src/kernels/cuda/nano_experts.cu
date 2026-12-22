@@ -151,6 +151,22 @@ __device__ __forceinline__ void nx_row_dots(nx_bytes wrow, const uint4* const* x
     else nx_row_dot<H16, 8, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
 }
 
+// The sums of acc[0 .. cnt) over the 2 O lanes of a row (cnt <= 8, the rest 0; `lane` within them), as many at once as there are entries:
+// store(m, sum) in one lane for each m.
+template <int P, int O, typename Store>
+__device__ __forceinline__ void nx_sums(float* acc, int cnt, int lane, Store&& store) {
+    constexpr int SH = lanes::tshift<P, 2 * O>();
+    const float s = lanes::tsum<P, O>(acc, lane);
+    if ((lane & ((1 << SH) - 1)) == 0 && (lane >> SH) < cnt) store(lane >> SH, s);
+}
+template <int O, typename Store>
+__device__ __forceinline__ void nx_row_sums(float* acc, int cnt, int lane, Store&& store) {
+    if (cnt == 1) nx_sums<1, O>(acc, cnt, lane, store);
+    else if (cnt == 2) nx_sums<2, O>(acc, cnt, lane, store);
+    else if (cnt <= 4) nx_sums<4, O>(acc, cnt, lane, store);
+    else nx_sums<8, O>(acc, cnt, lane, store);
+}
+
 // up: 16 rows a 128-thread block, 8 lanes a row (UP k_mxfp4_w1_act_grouped); a group's entries in chunks of 8
 template <bool H16>
 __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* __restrict__ grp_up,
@@ -174,16 +190,9 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
         for (int m = 0; m < 8; ++m) xr[m] = reinterpret_cast<const uint4*>(m < cnt ? x + (int64_t) ent_tok[m0 + m] * n_in : x);
         float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         nx_row_dots<H16, 8>(wrow, xr, cnt, sub_lane, n_blocks, acc);
-#pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m >= cnt) break;
-            float s = acc[m];
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
-            if (sub_lane == 0)
-                inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), H16);
-        }
+        nx_row_sums<4>(acc, cnt, sub_lane, [&](int m, float s) {
+            inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), H16);
+        });
     }
 }
 
@@ -212,14 +221,7 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
         for (int m = 0; m < 8; ++m) xr[m] = reinterpret_cast<const uint4*>(inter + (int64_t) (m < cnt ? m0 + m : m0) * n_ff);
         float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         nx_row_dots<H16, 32>(wrow, xr, cnt, lane, n_blocks, acc);
-#pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m >= cnt) break;
-            float s = acc[m];
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-            if (lane == 0) out[(int64_t) ent_dst[m0 + m] * n_out + row] = s;
-        }
+        nx_row_sums<16>(acc, cnt, lane, [&](int m, float s) { out[(int64_t) ent_dst[m0 + m] * n_out + row] = s; });
     }
 }
 #undef NX_DECODE8
@@ -395,8 +397,8 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                 float mx = 0.0f;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(f[j]));
-                mx = fmaxf(mx, __shfl_xor(mx, 1));
-                mx = fmaxf(mx, __shfl_xor(mx, 2));
+                mx = fmaxf(mx, lanes::lane_xor<1>(mx));
+                mx = fmaxf(mx, lanes::lane_xor<2>(mx));
                 const float inv = mx > 0.0f ? 32512.0f / mx : 0.0f;
                 uint32_t hi[2] = {0, 0}, lo[2] = {0, 0};
 #pragma unroll
@@ -528,7 +530,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                 } else {
 #pragma unroll
                     for (int m = 0; m < (MODE == 0 ? 1 : MR); ++m) {
-                        const float v = dacc[m][j] + __shfl_xor(dacc[m][j], 16);
+                        const float v = dacc[m][j] + lanes::lane_xor<16>(dacc[m][j]);
                         if (m < cnt && h == 0) {
                             if (UP) inter_out[(int64_t) (m0 + m) * N + row] = nx_16(nx_clamped_relu2(v, clamp, inv_clamp), H16);
                             else out[(int64_t) ent_idx[m0 + m] * N + row] = v;

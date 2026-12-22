@@ -47,6 +47,13 @@ __device__ __forceinline__ T lane_sum(T v) {
     if constexpr (O > 1) return lane_sum<O / 2>(v);
     else return v;
 }
+/// the same with fmaxf
+template <int O = 16>
+__device__ __forceinline__ float lane_fmax(float v) {
+    v = fmaxf(v, lane_xor<O>(v));
+    if constexpr (O > 1) return lane_fmax<O / 2>(v);
+    else return v;
+}
 /// the largest value of the wave
 __device__ __forceinline__ uint64_t lane_max(uint64_t v) {
 #pragma unroll
@@ -68,6 +75,15 @@ __device__ __forceinline__ uint32_t lane_read(uint32_t v, int L) {
 #endif
 }
 __device__ __forceinline__ float lane_read(float v, int L) { return __uint_as_float(lane_read(__float_as_uint(v), L)); }
+__device__ __forceinline__ int lane_read(int v, int L) { return (int) lane_read((uint32_t) v, L); }
+__device__ __forceinline__ double lane_read(double v, int L) {
+    uint32_t w[2];
+    __builtin_memcpy(w, &v, 8);
+    w[0] = lane_read(w[0], L);
+    w[1] = lane_read(w[1], L);
+    __builtin_memcpy(&v, w, 8);
+    return v;
+}
 
 /// the sum of v over the lanes 0 .. lane
 __device__ __forceinline__ uint32_t lane_scan(uint32_t v, int lane) {
@@ -85,6 +101,20 @@ __device__ __forceinline__ uint32_t lane_scan(uint32_t v, int lane) {
         if (lane >= o) v += x;
     }
     return v;
+#endif
+}
+
+/// how many of the lanes 0 .. lane - 1 have v set; `all`: how many of the wave's have
+__device__ __forceinline__ int lane_count(bool v, int lane, int& all) {
+#if STRATA_LANE_OPS_AMD
+    const uint32_t m = __builtin_amdgcn_ballot_w32(v);
+    all = __builtin_popcount(m);
+    (void) lane;
+    return (int) __builtin_amdgcn_mbcnt_lo(m, 0u);
+#else
+    const uint32_t x = lane_scan(v ? 1u : 0u, lane);
+    all = (int) lane_read(x, 31);
+    return (int) x - (v ? 1 : 0);
 #endif
 }
 

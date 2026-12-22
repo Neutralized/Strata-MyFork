@@ -742,7 +742,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
 #pragma unroll 8
 #endif
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    s = lanes::lane_sum(s);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -997,7 +997,7 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 #pragma unroll 8
 #endif
     for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    s = lanes::lane_sum(s);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
     __threadfence();
     if (blockDim.x > 32) __syncthreads();

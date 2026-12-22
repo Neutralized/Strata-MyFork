@@ -194,17 +194,9 @@ __device__ __forceinline__ float d_e2m1_2x_reg(uint32_t nib) {
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    return v;
-}
+__device__ __forceinline__ float warp_reduce_sum(float v) { return lanes::lane_sum(v); }
 
-__device__ __forceinline__ float warp_reduce_max(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-    return v;
-}
+__device__ __forceinline__ float warp_reduce_max(float v) { return lanes::lane_fmax(v); }
 
 // ============================================================================
 // 1. Wide Residual (3 FP32 streams) - Single-Pass float4 Vectorized Roofline
@@ -216,9 +208,7 @@ __device__ __forceinline__ void d_store_q8_block_8x4(
     float y0, float y1, float y2, float y3,
     int blk, int sub8, uint8_t* __restrict__ act_q8, int K, size_t dsz) {
     float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = lanes::lane_fmax<4>(amax);
     const bool live = (amax >= 1e-30f);
     const float d  = live ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float id = live ? (127.0f / amax) : 0.0f;
@@ -232,9 +222,7 @@ __device__ __forceinline__ void d_store_q8_block_8x4(
                           | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
     reinterpret_cast<uint32_t*>(act_q8)[blk * 8 + sub8] = packed;
     int sq = q0 + q1 + q2 + q3;
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+    sq = lanes::lane_sum<4>(sq);
     if (sub8 == 0) {
         reinterpret_cast<float*>(act_q8 + K)[blk] = d;
         reinterpret_cast<float*>(act_q8 + K + dsz)[blk] = d * (float)sq;
@@ -244,17 +232,13 @@ __device__ __forceinline__ void d_store_q8_block_8x4(
 // Full warp (32 lanes), each holding 1 BF16-rounded float -> 1 Q8_1 block (32 elems)
 __device__ __forceinline__ void d_store_q8_block_32x1(
     float y, int blk, int lane, uint8_t* __restrict__ act_q8, int K, size_t dsz) {
-    float amax = fabsf(y);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float amax = lanes::lane_fmax(fabsf(y));
     const bool live = (amax >= 1e-30f);
     const float d  = live ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float id = live ? (127.0f / amax) : 0.0f;
     const int q = max(-127, min(127, __float2int_rn(y * id)));
     reinterpret_cast<int8_t*>(act_q8)[blk * 32 + lane] = (int8_t)q;
-    int sq = q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    const int sq = lanes::lane_sum(q);
     if (lane == 0) {
         reinterpret_cast<float*>(act_q8 + K)[blk] = d;
         reinterpret_cast<float*>(act_q8 + K + dsz)[blk] = d * (float)sq;
@@ -494,18 +478,8 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
 // are read once instead of twice.  tests/nano/nano_parity.cu mode `hc` checks both bit for bit against the two-kernel order.
 // - read2: the MoE side's read (router input) and the mixer's read of the same pre-mixer streams
 // - write_read: a block's write (update [+ extra]) and the next read of the streams it wrote
-__device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq, const uint2 (&wreg)[6], __nv_bfloat16* out,
-                                              int t, int H, int H4, float eps, float* s_warp, int tid, unsigned mid) {
-    sumsq = warp_reduce_sum(sumsq);
-    const int lane = tid & 31;
-    const int wid  = tid >> 5;
-    if (lane == 0) s_warp[wid] = sumsq;
-    lanes::lds_barrier();
-    float total = (tid < 8) ? s_warp[tid] : 0.0f;
-    if (wid == 0) total = warp_reduce_sum(total);
-    if (tid == 0) s_warp[8] = rsqrtf(total / (float)H + eps);
-    lanes::lds_barrier();
-    const float inv_rms = s_warp[8];
+__device__ __forceinline__ void hc_scale_store(const float4 (&xr)[6], float inv_rms, const uint2 (&wreg)[6], __nv_bfloat16* out,
+                                               int t, int H, int H4, int tid, unsigned mid) {
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
@@ -521,6 +495,19 @@ __device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq
             out4[i] = ob;
         }
     }
+}
+__device__ __forceinline__ void hc_norm_store(const float4 (&xr)[6], float sumsq, const uint2 (&wreg)[6], __nv_bfloat16* out,
+                                              int t, int H, int H4, float eps, float* s_warp, int tid, unsigned mid) {
+    sumsq = warp_reduce_sum(sumsq);
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    lanes::lds_barrier();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[8] = rsqrtf(total / (float)H + eps);
+    lanes::lds_barrier();
+    hc_scale_store(xr, s_warp[8], wreg, out, t, H, H4, tid, mid);
 }
 
 // NANO f32_mid: `mid` - the mix goes on as F32, not rounded to bf16 first
@@ -572,8 +559,21 @@ __global__ void __launch_bounds__(256) k_wide_read2_rmsnorm_v4(const float* __re
             xb[k] = hc_mix(a, b, c, b0, b1, b2, sb, mid);
         }
     }
-    hc_norm_store(xa, sa, wa, out_a, t, H, H4, eps, s_warp[0], tid, mid);
-    hc_norm_store(xb, sb, wb, out_b, t, H, H4, eps, s_warp[1], tid, mid);
+    // hc_norm_store's steps for the two sums together
+    const int lane = tid & 31, wid = tid >> 5;
+    float two[2] = {sa, sb};
+    const float part = lanes::tsum<2>(two, lane);
+    if ((lane & 15) == 0) s_warp[lane >> 4][wid] = part;
+    lanes::lds_barrier();
+    if (wid == 0) {
+#pragma clang fp reciprocal(off)   // each a full division as in hc_norm_store: two by the same H would become products with 1 / H
+        float v[2] = {(tid < 8) ? s_warp[0][tid] : 0.0f, (tid < 8) ? s_warp[1][tid] : 0.0f};
+        const float total = lanes::tsum<2>(v, lane);
+        if ((lane & 15) == 0) s_warp[lane >> 4][8] = rsqrtf(total / (float)H + eps);
+    }
+    lanes::lds_barrier();
+    hc_scale_store(xa, s_warp[0][8], wa, out_a, t, H, H4, tid, mid);
+    hc_scale_store(xb, s_warp[1][8], wb, out_b, t, H, H4, tid, mid);
 }
 
 __global__ void __launch_bounds__(256) k_wide_write_read_v4(float* __restrict__ streams,
@@ -781,15 +781,19 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
         sum += x;
         sumsq = fmaf(x, x, sumsq);
     }
-    sum = warp_reduce_sum(sum);
-    sumsq = warp_reduce_sum(sumsq);
     int lane = tid & 31;
     int wid  = tid >> 5;
-    if (lane == 0) { s_sum[wid] = sum; s_sq[wid] = sumsq; }
+    float two[2] = {sum, sumsq};
+    const float part = lanes::tsum<2>(two, lane);
+    if (lane == 0) s_sum[wid] = part;
+    if (lane == 16) s_sq[wid] = part;
     lanes::lds_barrier();
-    float ts = (tid < 8) ? s_sum[tid] : 0.0f;
-    float tq = (tid < 8) ? s_sq[tid] : 0.0f;
-    if (wid == 0) { ts = warp_reduce_sum(ts); tq = warp_reduce_sum(tq); }
+    float ts = 0.0f, tq = 0.0f;
+    if (wid == 0) {
+        float v[2] = {(tid < 8) ? s_sum[tid] : 0.0f, (tid < 8) ? s_sq[tid] : 0.0f};
+        ts = lanes::tsum<2>(v, lane);
+        tq = lanes::lane_read(ts, 16);
+    }
     if (tid == 0) {
         float mean = ts / (float)H;
         float var = fmaxf(0.0f, tq / (float)H - mean * mean);
@@ -1335,32 +1339,11 @@ __device__ __forceinline__ float kq_clamped_relu2(float x, float clamp_scale) {
     return (c > 0.0f) ? (c * c) : 0.0f;
 }
 
-__device__ __forceinline__ float kq_warp_sum(float v) {
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-    return v;
-}
+__device__ __forceinline__ float kq_warp_sum(float v) { return lanes::lane_sum(v); }
 
-__device__ __forceinline__ int kq_warp_sum_i32(int v) {
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-    return v;
-}
+__device__ __forceinline__ int kq_warp_sum_i32(int v) { return lanes::lane_sum(v); }
 
-__device__ __forceinline__ float kq_warp_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
-    return v;
-}
+__device__ __forceinline__ float kq_warp_max(float v) { return lanes::lane_fmax(v); }
 
 __device__ __forceinline__ uint16_t ld_u16(const uint8_t* p) {
     return __ldg(reinterpret_cast<const uint16_t*>(p));
@@ -1630,11 +1613,13 @@ __global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* 
             }
         }
     }
+    constexpr int P = lanes::pow2_ceil(M), SH = lanes::tshift<P>();
+    float v[P] = {};
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-        const float s = kq_warp_sum(acc[m]);
-        if (lane == 0) C[(int64_t) m * N + row] = s;
-    }
+    for (int m = 0; m < M; ++m) v[m] = acc[m];
+    const float s = lanes::tsum<P>(v, lane);
+    const int m = lane >> SH;
+    if ((lane & ((1 << SH) - 1)) == 0 && m < M) C[(int64_t) m * N + row] = s;
 }
 template <bool H16>
 static void f32_gemv_b16(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
@@ -2588,32 +2573,31 @@ __global__ void k_gdp_recurrence_128x8(
 __device__ __forceinline__ float gdp_gate(const __nv_bfloat16* p, int64_t i, unsigned f32) {
     return (f32 & 1u) ? reinterpret_cast<const float*>(p)[i] : nc_bf16_to_f32_dev(p[i]);
 }
-// Zero-barrier, zero-shared-mem, float4/uint2 vectorized 1-warp-per-2-dv-rows GDP recurrence
-// (same 192/320-block grid as k_gdp_recurrence_128x8, eliminates 12 __syncthreads()/token).
+// The GDP recurrence without a barrier or local memory: a warp owns kGdpRows of a head's dv value rows, a lane 4 consecutive dk elements of
+// each.  A step's norms (three reflectors, q) and a reflector's kGdpRows products are summed over the warp together.
+constexpr int kGdpRows = 4;   // 2 or 4 (a power of two that divides 8: a block has 8 rows)
 template <bool OUT>   // false (a commit): the state only, neither q nor out is touched
-__global__ void k_gdp_recurrence_warp128x8(
+__global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
     const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
-    const __nv_bfloat16* __restrict__ k,          // [T, H, n_hh, 128] or [T, n_hh, H, 128]
-    const __nv_bfloat16* __restrict__ v,          // [T, H, n_hh, dv] or [T, n_hh, H, dv]
+    const __nv_bfloat16* __restrict__ k,          // [T, H, 3, 128] or [T, 3, H, 128]
+    const __nv_bfloat16* __restrict__ v,          // [T, H, 3, dv] or [T, 3, H, dv]
     const __nv_bfloat16* __restrict__ decay_raw,  // [T, H]
-    const __nv_bfloat16* __restrict__ beta_raw,   // [T, H, n_hh] or [T, n_hh, H]
+    const __nv_bfloat16* __restrict__ beta_raw,   // [T, H, 3] or [T, 3, H]
     const float* __restrict__ A_log,              // [H]
     const float* __restrict__ dt_bias,            // [H]
     float* __restrict__ ssm_state,                // [H, dv, 128]
     __nv_bfloat16* __restrict__ out,              // [T, H, dv]
-    int T, int H, int dv, int n_hh, float decay_lower_bound,
-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32) {   // NANO: ro = state not written; f32: 1 = decay / beta are F32, 2 = out is F32
-
+    int T, int H, int dv, float decay_lower_bound,
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32) {   // NANO: ro = state not written; f32: 1 = decay / beta are F32, 2 = out is F32, 4 = q / k / v are fp16
+    constexpr int R = kGdpRows, HH = 3, SH = lanes::tshift<4>(), SR = lanes::tshift<R>();
     const int h    = blockIdx.x;
-    const int wid  = threadIdx.x >> 5;   // 0..3: 4 warps/block x 2 dv rows = 8 dv rows/block
-    ncpdl::trigger();
-    ncpdl::wait();
     const int lane = threadIdx.x & 31;   // 0..31: each lane owns 4 consecutive dk elems
-    const int dv0  = blockIdx.y * 8 + wid * 2;
+    const int dv0  = blockIdx.y * 8 + (threadIdx.x >> 5) * R;
 
     float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * dv * 128);
-    float4 s0 = head_state4[(int64_t)dv0 * 32 + lane];
-    float4 s1 = head_state4[(int64_t)(dv0 + 1) * 32 + lane];
+    float4 s[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) s[r] = head_state4[(int64_t)(dv0 + r) * 32 + lane];
 
     const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
     const float bias_h    = dt_bias[h];
@@ -2622,57 +2606,78 @@ __global__ void k_gdp_recurrence_warp128x8(
     for (int t = 0; t < T; ++t) {
         const float d_in = gdp_gate(decay_raw, (int64_t)t * H + h, f32) + bias_h;
         const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
-        s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
-        s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) { s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f; }
 
-        for (int hh = 0; hh < n_hh; ++hh) {
-            const int64_t kh_idx = hh_outer
-                ? (((int64_t)t * n_hh + hh) * H + h)
-                : ((((int64_t)t * H + h) * n_hh) + hh);
-            const uint2 kb = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
-            const float2 k01 = nano_ld162(kb.x, (f32 & 4u) != 0);
-            const float2 k23 = nano_ld162(kb.y, (f32 & 4u) != 0);
-            const float ksq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
-            const float kinv = rsqrtf(ksq + 1e-6f);
-            const float kx = k01.x * kinv, ky = k01.y * kinv, kz = k23.x * kinv, kw = k23.y * kinv;
+        // the step's vectors: reflectors 0 .. 2, then q
+        int64_t kh_idx[HH];
+        float4 x[HH + 1];
+        float nsq[HH + 1];
+        #pragma unroll
+        for (int hh = 0; hh <= HH; ++hh) {
+            const __nv_bfloat16* row = q;
+            if (hh < HH) {
+                kh_idx[hh] = hh_outer ? (((int64_t)t * HH + hh) * H + h) : ((((int64_t)t * H + h) * HH) + hh);
+                row = k + kh_idx[hh] * 128;
+            } else if constexpr (OUT) {
+                row = q + ((int64_t)t * H + h) * 128;
+            } else {
+                nsq[HH] = 0.0f;
+                break;
+            }
+            const uint2 b = reinterpret_cast<const uint2*>(row)[lane];
+            const float2 x01 = nano_ld162(b.x, (f32 & 4u) != 0);
+            const float2 x23 = nano_ld162(b.y, (f32 & 4u) != 0);
+            x[hh] = make_float4(x01.x, x01.y, x23.x, x23.y);
+            nsq[hh] = x01.x * x01.x + x01.y * x01.y + x23.x * x23.x + x23.y * x23.y;
+        }
+        const float inv = rsqrtf(lanes::tsum<4>(nsq, lane) + 1e-6f);   // vector lane >> SH's
 
-            const float kv0 = warp_reduce_sum(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw);
-            const float kv1 = warp_reduce_sum(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw);
-            const float beta_f = d_sigmoid(gdp_gate(beta_raw, kh_idx, f32));
-            const float2 vf = nano_ld162(*reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0), (f32 & 4u) != 0);
-            const float d0 = (vf.x - kv0) * beta_f;
-            const float d1 = (vf.y - kv1) * beta_f;
-
-            s0.x = fmaf(d0, kx, s0.x); s0.y = fmaf(d0, ky, s0.y); s0.z = fmaf(d0, kz, s0.z); s0.w = fmaf(d0, kw, s0.w);
-            s1.x = fmaf(d1, kx, s1.x); s1.y = fmaf(d1, ky, s1.y); s1.z = fmaf(d1, kz, s1.z); s1.w = fmaf(d1, kw, s1.w);
+        #pragma unroll
+        for (int hh = 0; hh < HH; ++hh) {
+            const float kinv = lanes::lane_read(inv, hh << SH);
+            const float kx = x[hh].x * kinv, ky = x[hh].y * kinv, kz = x[hh].z * kinv, kw = x[hh].w * kinv;
+            float kv[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) kv[r] = s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw;
+            const float kvs = lanes::tsum<R>(kv, lane);
+            const float beta_f = d_sigmoid(gdp_gate(beta_raw, kh_idx[hh], f32));
+            const uint32_t* vp = reinterpret_cast<const uint32_t*>(v + kh_idx[hh] * dv + dv0);
+            #pragma unroll
+            for (int r = 0; r < R; r += 2) {
+                const float2 vf = nano_ld162(vp[r >> 1], (f32 & 4u) != 0);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const float d = ((i ? vf.y : vf.x) - lanes::lane_read(kvs, (r + i) << SR)) * beta_f;
+                    float4& y = s[r + i];
+                    y.x = fmaf(d, kx, y.x); y.y = fmaf(d, ky, y.y); y.z = fmaf(d, kz, y.z); y.w = fmaf(d, kw, y.w);
+                }
+            }
         }
 
         if constexpr (OUT) {
-        const uint2 qb = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
-        const float2 q01 = nano_ld162(qb.x, (f32 & 4u) != 0);
-        const float2 q23 = nano_ld162(qb.y, (f32 & 4u) != 0);
-        const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
-        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
-        const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
-
-        const float o0 = warp_reduce_sum(s0.x * qx + s0.y * qy + s0.z * qz + s0.w * qw);
-        const float o1 = warp_reduce_sum(s1.x * qx + s1.y * qy + s1.z * qz + s1.w * qw);
-        if (lane == 0 && (f32 & 2u)) {
-            *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + ((int64_t)t * H + h) * dv + dv0) = make_float2(o0, o1);
-        } else if (lane == 0) {
-            *reinterpret_cast<uint32_t*>(out + ((int64_t)t * H + h) * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
-        }
+            const float qinv = lanes::lane_read(inv, HH << SH) * q_scale;
+            const float qx = x[HH].x * qinv, qy = x[HH].y * qinv, qz = x[HH].z * qinv, qw = x[HH].w * qinv;
+            float o[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) o[r] = s[r].x * qx + s[r].y * qy + s[r].z * qz + s[r].w * qw;
+            const float ov = lanes::tsum<R>(o, lane);
+            if ((lane & ((1 << SR) - 1)) == 0) {
+                const int64_t at = ((int64_t)t * H + h) * dv + dv0 + (lane >> SR);
+                if (f32 & 2u) reinterpret_cast<float*>(out)[at] = ov;
+                else out[at] = nc_f32_to_bf16_dev(ov);
+            }
         }
         if (ssm_hist != nullptr) {
             float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
-            hist4[(int64_t)dv0 * 32 + lane] = s0;
-            hist4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) hist4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
         }
     }
 
     if (ro) return;   // NANO
-    head_state4[(int64_t)dv0 * 32 + lane] = s0;
-    head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) head_state4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
 }
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
@@ -2687,9 +2692,9 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
-    if (dk == 128 && (dv & 7) == 0 && aligned) {
-        ncpdl::launch(out != nullptr ? k_gdp_recurrence_warp128x8<true> : k_gdp_recurrence_warp128x8<false>, grid, dim3(128), 0, stream,
-            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
+    if (dk == 128 && (dv & 7) == 0 && n_hh == 3 && aligned) {
+        ncpdl::launch(out != nullptr ? k_gdp_recurrence_warp128x8<true> : k_gdp_recurrence_warp128x8<false>, grid, dim3(256 / kGdpRows), 0, stream,
+            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
             decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32);
         return;
     }
@@ -2901,17 +2906,7 @@ __global__ void k_gdp_wy_store(float* __restrict__ ssm_state,
 // FP32 throughout; only the order of the sums differs from the cuBLAS path.
 __device__ __forceinline__ void wy_reduce8(float (&v)[8], int lane) {
     // 8 values per lane, summed over the 32 lanes; afterwards lane l (any l with the same bits 4..2) holds value index ((l>>4)&1)*4 + ((l>>3)&1)*2 + ((l>>2)&1)
-    const bool b4 = (lane & 16) != 0, b3 = (lane & 8) != 0, b2 = (lane & 4) != 0;
-    float w[4];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) w[k] = (b4 ? v[k + 4] : v[k]) + __shfl_xor_sync(0xffffffffu, b4 ? v[k] : v[k + 4], 16);
-    float x[2];
-    #pragma unroll
-    for (int k = 0; k < 2; ++k) x[k] = (b3 ? w[k + 2] : w[k]) + __shfl_xor_sync(0xffffffffu, b3 ? w[k] : w[k + 2], 8);
-    float y = (b2 ? x[1] : x[0]) + __shfl_xor_sync(0xffffffffu, b2 ? x[0] : x[1], 4);
-    y += __shfl_xor_sync(0xffffffffu, y, 2);
-    y += __shfl_xor_sync(0xffffffffu, y, 1);
-    v[0] = y;
+    v[0] = lanes::tsum<8>(v, lane);
 }
 
 template <int JW, int NW>
@@ -3529,14 +3524,18 @@ __global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __rest
         sum += y;
         sumsq = fmaf(y, y, sumsq);
     }
-    sum = warp_reduce_sum(sum);
-    sumsq = warp_reduce_sum(sumsq);
     const int lane = tid & 31, wid = tid >> 5;
-    if (lane == 0) { s_sum[wid] = sum; s_sq[wid] = sumsq; }
+    float two[2] = {sum, sumsq};
+    const float part = lanes::tsum<2>(two, lane);
+    if (lane == 0) s_sum[wid] = part;
+    if (lane == 16) s_sq[wid] = part;
     lanes::lds_barrier();
-    float ts = (tid < 8) ? s_sum[tid] : 0.0f;
-    float tq = (tid < 8) ? s_sq[tid] : 0.0f;
-    if (wid == 0) { ts = warp_reduce_sum(ts); tq = warp_reduce_sum(tq); }
+    float ts = 0.0f, tq = 0.0f;
+    if (wid == 0) {
+        float v[2] = {(tid < 8) ? s_sum[tid] : 0.0f, (tid < 8) ? s_sq[tid] : 0.0f};
+        ts = lanes::tsum<2>(v, lane);
+        tq = lanes::lane_read(ts, 16);
+    }
     if (tid == 0) {
         const float mean = ts / (float) H;
         const float var = fmaxf(0.0f, tq / (float) H - mean * mean);

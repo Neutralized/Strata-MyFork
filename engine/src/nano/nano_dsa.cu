@@ -207,12 +207,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
         const int per = bins / NT, top = bins - 1 - tid * per;   // thread tid owns `per` bins, highest first
         uint32_t own = 0;
         for (int i = 0; i < per; ++i) own += hist[top - i];
-        uint32_t incl = own;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const uint32_t x = __shfl_up(incl, o);
-            if (lane >= o) incl += x;
-        }
+        const uint32_t incl = lanes::lane_scan(own, lane);
         if (lane == 31) s_a[wave] = incl;
         if (tid == 0) s_rem = 0;
         lanes::lds_barrier();
@@ -300,7 +295,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                     uint32_t off = 0;
                     if (all != 0) {
                         if (lane == 0) off = __atomic_fetch_add(&c_n, all, __ATOMIC_RELAXED);
-                        off = __shfl(off, 0);
+                        off = lanes::lane_read(off, 0);
                     }
                     if (lane == 0) { g_cnt[g] = (uint8_t) all; g_off[g] = (uint16_t) min(off, 65535u); }
                     if (all == 0 || off + all > (uint32_t) CAP) continue;
@@ -332,8 +327,8 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                     const int c = g_cnt[g], o = g_off[g];
                     for (int i = lane; i < c; i += 32) { gt += c_key[o + i] > pref; eq += c_key[o + i] == pref; }
                 }
-#pragma unroll
-                for (int o = 1; o < 32; o <<= 1) { gt += __shfl_xor(gt, o); eq += __shfl_xor(eq, o); }
+                gt = lanes::lane_sum(gt);
+                eq = lanes::lane_sum(eq);
                 if (lane == 0) { s_a[wave] = gt; s_b[wave] = eq; }
                 lanes::lds_barrier();
                 gt = eq = 0;
@@ -382,8 +377,8 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
             }
         }
     }
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) { gt += __shfl_xor(gt, o); eq += __shfl_xor(eq, o); }
+    gt = lanes::lane_sum(gt);
+    eq = lanes::lane_sum(eq);
     if (lane == 0) { s_a[wave] = gt; s_b[wave] = eq; }
     lanes::lds_barrier();
     gt = eq = 0;
@@ -673,9 +668,10 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
 #pragma unroll
             for (int j = 0; j < 4; ++j) { v[j] = src[j]; v2[j] = src[j + 4]; }
             nd_s8 kx[2][4];
+            const int other = lanes::lane_xor<16>(row);
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const int rr = __shfl(row, nt * 16 + col);
+                const int rr = nt == half ? row : other;   // lane nt * 16 + col's
                 const __nv_bfloat16* kp = k_cache + (size_t) (rr >= 0 ? rr : 0) * HD + dim0 + 8 * half;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) kx[nt][k] = *reinterpret_cast<const nd_s8*>(kp + k * 16);
@@ -703,8 +699,9 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
                 x[j] = S.valid[c] ? ((S.part[0][r][c] + S.part[1][r][c]) + (S.part[2][r][c] + S.part[3][r][c])) * scale_log2 : -INFINITY;
                 mx = fmaxf(mx, x[j]);
             }
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
+            mx = fmaxf(mx, lanes::lane_xor<1>(mx));   // (1, 2, 4: a sum's order is part of its bits)
+            mx = fmaxf(mx, lanes::lane_xor<2>(mx));
+            mx = fmaxf(mx, lanes::lane_xor<4>(mx));
             const float m_old = S.mrow[r], m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
 #pragma unroll
@@ -713,8 +710,9 @@ __global__ void __launch_bounds__(128) k_nano_mqa_wmma(const __nv_bfloat16* __re
                 S.p[r][sub * 4 + j] = e;
                 sum += e;
             }
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor(sum, o);
+            sum += lanes::lane_xor<1>(sum);
+            sum += lanes::lane_xor<2>(sum);
+            sum += lanes::lane_xor<4>(sum);
             if (sub == 0) {
                 const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
                 S.alpha[r] = a;

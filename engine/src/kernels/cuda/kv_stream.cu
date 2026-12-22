@@ -62,27 +62,17 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     return r;
 }
 
-// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
-__device__ int block_scan(int v, int* warp_sums, int& total) {
+// How many threads before this one have v set, over the block (RT threads); `total`: how many of all.
+__device__ int block_scan(bool v, int* warp_sums, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    int x = v;
-    for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
-        if (lane >= o) x += y;
-    }
-    if (lane == 31) warp_sums[w] = x;
+    int all;
+    const int before = lanes::lane_count(v, lane, all);
+    if (lane == 0) warp_sums[w] = all;
     lanes::lds_barrier();
-    if (w == 0) {
-        int t = warp_sums[lane];
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
-            if (lane >= o) t += y;
-        }
-        warp_sums[lane] = t;
-    }
+    if (w == 0) warp_sums[lane] = (int) lanes::lane_scan((uint32_t) warp_sums[lane], lane);
     lanes::lds_barrier();   // (the caller's next barrier comes before the next scan)
     total = warp_sums[31];
-    return x - v + (w > 0 ? warp_sums[w - 1] : 0);
+    return before + (w > 0 ? warp_sums[w - 1] : 0);
 }
 
 // Step 1 of a resolve for one block id `b`: a hit takes this epoch and its reference bit; a missing block is claimed
@@ -138,7 +128,7 @@ __device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const in
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         if (threadIdx.x == 0) s_cut = RT;   // (read in the step before, in front of its last barrier)
-        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int rank = block_scan(cand, warp_sums, total);
         const int want = need - got;
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
         lanes::lds_barrier();
