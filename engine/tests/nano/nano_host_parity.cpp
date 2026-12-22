@@ -1,12 +1,17 @@
 // tests/nano/nano_host_parity.cpp - the host's loops against the code they replaced (kept here as it was), bit for bit, on
 // random and hostile inputs.  Needs no card:
-//   g++ -std=c++20 -O2 -Iinclude tests/nano/nano_host_parity.cpp -o nano_host_parity -lpthread   (from engine/)
+//   g++ -std=c++20 -O2 -Iinclude tests/nano/nano_host_parity.cpp src/spec/suffix_drafter.cpp -o nano_host_parity -lpthread   (from engine/)
+#include "strata/core/conversation_cache.hpp"
 #include "strata/core/host_scan.hpp"
+#include "strata/core/profile_rank.hpp"
+#include "strata/core/token_list.hpp"
 #include "strata/core/window_groups.hpp"
 #include "strata/nano/act16.hpp"
 #include "strata/platform/tick.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -257,6 +262,338 @@ void test_prompt_groups() {
     }
 }
 
+// ---- a request's token line (token_list.hpp); the parser it replaces, verbatim
+bool old_parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
+    out.clear();
+    if (s == nullptr) { err = "token list was empty"; return false; }
+    const size_t slen = std::strlen(s);
+    if (slen >= 64) out.reserve(slen / 5);
+    const char* p = s;
+    const char* const end = s + slen;
+    auto is_delim = [](unsigned char c) {
+        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    while (p < end) {
+        while (p < end && is_delim((unsigned char) *p)) ++p;
+        if (p >= end) break;
+        const char* tok_start = p;
+        while (p < end && !is_delim((unsigned char) *p)) ++p;
+        int32_t id = 0;
+        const auto parsed = std::from_chars(tok_start, p, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != p || id < 0) {
+            err = "invalid token id: expected an integer in [0, 2147483647]";
+            out.clear();
+            return false;
+        }
+        out.push_back(id);
+    }
+    if (out.empty()) { err = "token list was empty"; return false; }
+    return true;
+}
+void parse_both(const std::string& s) {
+    // an exact heap copy, so that a read past the end is seen by the address sanitizer
+    std::vector<char> text(s.begin(), s.end());
+    text.push_back('\0');
+    std::vector<int64_t> a{5}, b{6};
+    std::string ea = "-", eb = "-";
+    const bool ra = old_parse_i64_list(text.data(), a, ea), rb = strata::core::parse_i64_list(text.data(), b, eb);
+    check(ra == rb && a == b && ea == eb, "the token line's parser");
+}
+void test_parse() {
+    for (const char* s : {"", ",", "0", "00000001", "0000001,", "12345678,1", "2147483647", "2147483648", "-1", "-0", "+1", "1-", "1,,2", "1.5", "9999999 ", "99999999 ",
+                          "2147483647,00000000000000000002,3", "1234567\x80", "1234567,\x80", "12345/67", "12345:67,1", "123\x01""456,", "\v1\f2\r3\t4\n5 6"}) parse_both(s);
+    for (int v = 0; v < 10'000'000; v += g_full ? 1 : 97) {
+        char t[32];
+        const int k = std::snprintf(t, sizeof t, "%d,1234567", v);
+        int d = 0;
+        check(strata::core::short_digits(t, d) == v && d == k - 8, "short_digits");
+    }
+    const std::string odd = std::string(",, \t\n\r\v\f0123456789/:-+.xe") + "\x80\xff\x01\xb0\xb9";
+    for (int it = 0; it < 200'000; ++it) {
+        std::string s;
+        const int kind = (int) pick(0, 3), toks = (int) pick(0, 24);
+        for (int i = 0; i < toks; ++i) {
+            s += std::to_string(kind == 3 ? pick(0, 3'000'000'000ll) : pick(0, 1) ? pick(0, 262143) : pick(0, 20));
+            s += kind == 1 ? odd[(size_t) pick(0, 7)] : ',';
+        }
+        if (kind == 2) for (int c = (int) pick(1, 3); c > 0 && !s.empty(); --c) s[(size_t) pick(0, (int64_t) s.size() - 1)] = odd[(size_t) pick(0, (int64_t) odd.size() - 1)];
+        if (pick(0, 1) && !s.empty()) s.pop_back();
+        parse_both(s);
+    }
+}
+
+// ---- the suffix drafter; the one it replaces, verbatim
+class OldSuffixDrafter {
+public:
+    static constexpr int WAYS = 4;
+    explicit OldSuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19)
+        : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+        size_t cap = 1;
+        while (cap < capacity_tokens * 2) cap <<= 1;
+        table_.assign(cap, Slot{});
+        mask_ = cap - 1;
+        hist_.reserve(capacity_tokens);
+    }
+    void reset() {
+        hist_.clear();
+        std::fill(table_.begin(), table_.end(), Slot{});
+        last_match_ = 0;
+    }
+    void append(const int32_t* tokens, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            hist_.push_back(tokens[i]);
+            const size_t end = hist_.size() - 1;
+            if (end < 2) continue;
+            Slot* s = find_slot(key_at(end), true);
+            if (s == nullptr) continue;
+            for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+            s->pos[0] = (uint32_t) end;
+            if (s->n < WAYS) ++s->n;
+        }
+    }
+    int propose(int max_k, int32_t* out) {
+        last_match_ = 0;
+        const size_t n = hist_.size();
+        if (n < 4 || max_k <= 0) return 0;
+        const size_t cur = n - 1;
+        const Slot* s = find_slot(key_at(cur), false);
+        if (s == nullptr) return 0;
+        size_t best_end = 0;
+        int best_len = 0;
+        for (int w = 0; w < s->n; ++w) {
+            const size_t p = s->pos[w];
+            if (p >= cur) continue;
+            int len = 0;
+            while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+            if (len > best_len) { best_len = len; best_end = p; }
+        }
+        if (best_len < min_match_) return 0;
+        last_match_ = best_len;
+        int k = 0;
+        for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+        return k;
+    }
+    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
+        if (n_extra <= 0) return propose(max_k, out);
+        const size_t n0 = hist_.size();
+        hist_.insert(hist_.end(), extra, extra + n_extra);
+        const int k = propose(max_k, out);
+        hist_.resize(n0);
+        return k;
+    }
+    int last_match() const { return last_match_; }
+    const std::vector<int32_t>& history() const { return hist_; }
+
+private:
+    struct Slot { uint64_t key = 0; uint32_t pos[WAYS] = {}; uint8_t n = 0; };
+    static uint64_t mix(uint64_t x) {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ull;
+        return x ^ (x >> 33);
+    }
+    uint64_t key_at(size_t end) const {
+        const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
+        return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
+    }
+    Slot* find_slot(uint64_t key, bool insert) {
+        for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+            Slot& s = table_[i];
+            if (s.key == key) return &s;
+            if (s.key == 0) {
+                if (!insert) return nullptr;
+                s.key = key;
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+    int min_match_, max_match_;
+    std::vector<int32_t> hist_;
+    std::vector<Slot> table_;
+    size_t mask_ = 0;
+    int last_match_ = 0;
+};
+void test_suffix() {
+    for (int run = 0; run < 60; ++run) {
+        const int mn = (int) pick(1, 5), mx = (int) pick(1, 70);
+        const size_t cap = run % 3 == 0 ? (size_t) pick(4, 40) : 2000;   // a table that fills up, too
+        OldSuffixDrafter a(mn, mx, cap);
+        strata::spec::SuffixDrafter b(mn, mx, cap);
+        for (int req = 0; req < 6; ++req) {
+            a.reset();
+            b.reset();
+            const int64_t vocab = pick(0, 2) == 0 ? 2 : pick(2, 400);
+            std::vector<int32_t> prompt((size_t) pick(0, 700));
+            for (size_t i = 0; i < prompt.size(); ++i)
+                prompt[i] = i > 40 && pick(0, 9) != 0 ? prompt[i - 37] : (int32_t) pick(0, vocab);
+            a.append(prompt.data(), prompt.size());
+            if (req % 2) {
+                const std::vector<int64_t> wide(prompt.begin(), prompt.end());
+                b.append(wide.data(), wide.size());
+            } else b.append(prompt.data(), prompt.size());
+            for (int step = 0; step < 150; ++step) {
+                std::vector<int32_t> oa(24, -7), ob(24, -7), extra((size_t) pick(0, 5));
+                for (auto& t : extra) t = (int32_t) pick(0, vocab);
+                const int k = (int) pick(0, 24);
+                const int ka = extra.empty() ? a.propose(k, oa.data()) : a.propose_after(extra.data(), (int) extra.size(), k, oa.data());
+                const int kb = extra.empty() ? b.propose(k, ob.data()) : b.propose_after(extra.data(), (int) extra.size(), k, ob.data());
+                check(ka == kb && oa == ob && a.last_match() == b.last_match() && a.history() == b.history(), "the suffix drafter's proposal");
+                std::vector<int32_t> next((size_t) pick(1, 4));
+                for (size_t i = 0; i < next.size(); ++i) next[i] = i < (size_t) ka && pick(0, 3) ? oa[i] : (int32_t) pick(0, vocab);
+                a.append(next.data(), next.size());
+                b.append(next.data(), next.size());
+            }
+            if (pick(0, 4) == 0) { strata::spec::SuffixDrafter c(mn, mx, cap); std::swap(b, c); std::swap(c, b); }   // the slots' histories change places
+        }
+    }
+}
+
+// ---- the learned profile's order; the ranking it replaces, verbatim
+std::vector<std::pair<int32_t, int32_t>> old_rank(int64_t n_layers, int64_t n_expert, const std::vector<uint8_t>& resident,
+                                                  const std::vector<double>& heat, const std::vector<std::pair<int32_t, int32_t>>& prior) {
+    const size_t n = (size_t) (n_layers * n_expert);
+    std::vector<int64_t> prior_rank(n, INT64_MAX);
+    for (size_t r = 0; r < prior.size(); ++r) {
+        const auto [l, e] = prior[r];
+        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
+            int64_t& pr = prior_rank[(size_t) (l * n_expert + e)];
+            if (pr == INT64_MAX) pr = (int64_t) r;
+        }
+    }
+    std::vector<int64_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
+    auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
+    auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
+    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+        if (res(a) != res(b)) return res(a);
+        if (ht(a) != ht(b)) return ht(a) > ht(b);
+        if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
+        return a < b;
+    });
+    std::vector<std::pair<int32_t, int32_t>> ranked(n);
+    for (size_t r = 0; r < n; ++r)
+        ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
+    return ranked;
+}
+void test_ranking() {
+    const double odd[] = {0.0, -0.0, 1.0, std::nextafter(1.0, 2.0), 5e-324, -5e-324, -1.0, 1e308, INFINITY, -INFINITY, 0.1, 0.1f};
+    for (int it = 0; it < 60; ++it) {
+        const int64_t nl = it < 4 ? 40 : pick(1, 7), ne = it < 4 ? 512 : pick(1, 90);
+        std::vector<uint8_t> resident((size_t) pick(0, 1) ? (size_t) (nl * ne) : (size_t) pick(0, nl * ne));
+        for (auto& r : resident) r = (uint8_t) (pick(0, 2) == 0 ? pick(1, 255) : 0);
+        std::vector<double> heat(it % 5 == 0 ? 0 : it % 5 == 1 ? (size_t) pick(0, nl * ne) : (size_t) (nl * ne));
+        for (auto& h : heat) h = it % 3 == 0 ? odd[pick(0, 11)] : it % 3 == 1 ? (double) pick(0, 30) : (double) (rng() % 100000) * 0.37;
+        std::vector<std::pair<int32_t, int32_t>> prior((size_t) pick(0, nl * ne));
+        for (auto& p : prior) p = {(int32_t) pick(-1, nl), (int32_t) pick(-1, ne)};   // doubles and pairs outside, too
+        check(old_rank(nl, ne, resident, heat, prior) == strata::core::rank_profile(nl, ne, resident, heat, prior), "the learned profile's order");
+    }
+}
+
+// ---- which parked conversation a prompt continues; the comparisons they replace, verbatim
+template<class Token>
+int64_t old_prefix(const strata::core::ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                   const std::vector<strata::core::ConversationImageKey>& images) {
+    const size_t n = c.ids.size();
+    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    size_t j = 0;
+    for (const auto& image : images) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
+    }
+    if (j != c.imgs.size()) return 0;
+    return (int64_t) n;
+}
+template<class Token>
+bool old_covers(const strata::core::ConversationCheckpoint& c, const std::vector<Token>& ids,
+                const std::vector<strata::core::ConversationImageKey>& images) {
+    const size_t n = ids.size();
+    if (n == 0 || c.ids.size() < n) return false;
+    for (size_t i = 0; i < n; ++i)
+        if ((int64_t) c.ids[i] != (int64_t) ids[i]) return false;
+    size_t j = 0;
+    for (const auto& image : c.imgs) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == images.size() || !(images[j++] == image)) return false;
+    }
+    return j == images.size();
+}
+void test_cache() {
+    using namespace strata::core;
+    const int64_t wide = 1ll << 32;   // an id that only the high half tells from a stored one
+    for (int run = 0; run < 400; ++run) {
+        std::vector<int32_t> root((size_t) pick(1, 60));
+        for (auto& t : root) t = (int32_t) pick(0, 3);
+        const auto grow = [&](size_t keep, int64_t more) {
+            std::vector<int32_t> v(root.begin(), root.begin() + (std::ptrdiff_t) std::min(keep, root.size()));
+            for (int64_t i = 0; i < more; ++i) v.push_back((int32_t) pick(0, 1));
+            return v;
+        };
+        const auto pictures = [&](size_t n) {
+            std::vector<ConversationImageKey> v;
+            if (run % 3 == 0) for (int64_t at = 5; at < (int64_t) n; at += 9) v.push_back({at, (uint64_t) pick(0, 7) == 0 ? 2u : 1u});
+            return v;
+        };
+        ConversationCache cache(1u << 30, 8);
+        std::vector<SavedConversation> kept;   // a copy of what the cache holds, in its order
+        for (int k = 0; k < 6; ++k) {
+            SavedConversation s;
+            s.live.ids = grow((size_t) pick(1, 60), pick(0, 30));
+            s.live.imgs = pictures(s.live.ids.size());
+            s.cvec = pick(0, 5) != 0;
+            for (int c = (int) pick(0, 4); c > 0; --c) {
+                ConversationCheckpoint cp;
+                cp.ids = s.live.ids;
+                cp.ids.resize((size_t) pick(0, (int64_t) cp.ids.size()));
+                if (pick(0, 5) == 0) cp.ids.push_back(9);                     // no start of `live`
+                else if (pick(0, 9) == 0 && !cp.ids.empty()) cp.ids[(size_t) pick(0, (int64_t) cp.ids.size() - 1)] ^= 1;
+                cp.imgs = pictures(cp.ids.size());
+                s.checkpoints.push_back(cp);
+            }
+            cache.put(SavedConversation(s));
+        }
+        for (size_t i = 0; i < cache.size(); ++i) {   // (put drops what the new one supersedes)
+            for (uint64_t serial = 1; serial < 20; ++serial)
+                if (cache.index_of(serial) == i) kept.push_back(*cache.find(serial));
+        }
+        check(kept.size() == cache.size(), "the test's copy of the cache");
+        for (int q = 0; q < 40; ++q) {
+            std::vector<int32_t> p32 = pick(0, 1) && !kept.empty() ? kept[(size_t) pick(0, (int64_t) kept.size() - 1)].live.ids : grow((size_t) pick(0, 60), pick(0, 40));
+            for (int64_t i = pick(0, 3); i > 0; --i) p32.push_back((int32_t) pick(0, 1));
+            std::vector<int64_t> p64(p32.begin(), p32.end());
+            if (pick(0, 5) == 0 && !p64.empty()) p64[(size_t) pick(0, (int64_t) p64.size() - 1)] += wide;
+            const auto images = pictures(p32.size());
+            const bool cvec = pick(0, 4) != 0;
+            const auto both = [&](const auto& prompt) {
+                size_t index = 0;
+                int64_t tokens = 0;
+                bool live = false, held = false;
+                for (size_t i = kept.size(); i-- > 0;) {
+                    if (kept[i].cvec != cvec) continue;
+                    const auto consider = [&](const ConversationCheckpoint& c, bool l) {
+                        const int64_t n = old_prefix(c, prompt, images);
+                        if (n > tokens) { index = i; tokens = n; live = l; }
+                        held = held || old_covers(c, prompt, images);
+                    };
+                    consider(kept[i].live, true);
+                    for (const auto& c : kept[i].checkpoints) consider(c, false);
+                }
+                const auto m = cache.best(prompt, images, cvec);
+                check(m.tokens == tokens && m.index == index && m.live == live, "the parked conversation a prompt continues");
+                check(cache.holds(prompt, images, cvec) == held, "a parked conversation holds the state");
+                for (const auto& e : kept) {
+                    size_t same = 0;
+                    while (same < std::min(e.live.ids.size(), prompt.size()) && (int64_t) e.live.ids[same] == (int64_t) prompt[same]) ++same;
+                    check(shared_prefix(e.live.ids, prompt) == same, "shared_prefix");
+                }
+            };
+            both(p32);
+            both(p64);
+        }
+    }
+}
+
 void test_tick() {
     const int64_t s0 = strata::platform::steady_ns(), t0 = strata::platform::tick_ns();
     int64_t last = t0;
@@ -278,6 +615,7 @@ int main(int argc, char** argv) {
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
         {"q8row", test_q8_row}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
+        {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking},
     };
     for (const auto& p : parts) {
         if (!only.empty() && only != p.name) continue;

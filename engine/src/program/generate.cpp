@@ -28,6 +28,7 @@
 #include "strata/platform/memory.hpp"
 #include "strata/platform/tick.hpp"
 #include "strata/core/host_scan.hpp"
+#include "strata/core/token_list.hpp"
 #include "strata/core/one_worker.hpp"
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
@@ -1683,35 +1684,7 @@ void extra_sources_append(const int32_t* t, size_t n) {
     for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
 }
 
-bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
-    out.clear();
-    if (s == nullptr) { err = "token list was empty"; return false; }
-    // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
-    // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
-    const size_t slen = std::strlen(s);
-    if (slen >= 64) out.reserve(slen / 5);
-    const char* p = s;
-    const char* const end = s + slen;
-    auto is_delim = [](unsigned char c) {
-        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    while (p < end) {
-        while (p < end && is_delim((unsigned char) *p)) ++p;
-        if (p >= end) break;
-        const char* tok_start = p;
-        while (p < end && !is_delim((unsigned char) *p)) ++p;
-        int32_t id = 0;
-        const auto parsed = std::from_chars(tok_start, p, id);
-        if (parsed.ec != std::errc{} || parsed.ptr != p || id < 0) {
-            err = "invalid token id: expected an integer in [0, 2147483647]";
-            out.clear();
-            return false;
-        }
-        out.push_back(id);
-    }
-    if (out.empty()) { err = "token list was empty"; return false; }
-    return true;
-}
+using strata::core::parse_i64_list;
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
@@ -20260,8 +20233,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_NANO)
             if (use_mtp) mtp.set_embd_rows(sp.embd_rows, geni ? n : 0);   // the drafter embeds the prompt's tokens itself
 #endif
-            bool bad = false;
-            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
+            const bool bad = strata::core::scan::first_outside(ids.data(), ids.size(), n_vocab) < ids.size();
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
@@ -20288,9 +20260,7 @@ int main(int argc, char** argv) {
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
                 const int64_t L = (int64_t) pre.size();
-                if (L < 1 || L > n - 1) return false;
-                for (int64_t i = 0; i < L; ++i)
-                    if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
+                if (L < 1 || L > n - 1 || strata::core::shared_prefix(pre, ids) < (size_t) L) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
@@ -20509,10 +20479,7 @@ int main(int argc, char** argv) {
                 const std::vector<ImgKey>* deep_imgs = nullptr;
                 auto tokens_match = [&](const std::vector<int32_t>& pre) {
                     const int64_t L = (int64_t) pre.size();
-                    if (L < 1 || L > n - 1) return false;
-                    for (int64_t i = 0; i < L; ++i)
-                        if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
-                    return true;
+                    return L >= 1 && L <= n - 1 && strata::core::shared_prefix(pre, ids) == (size_t) L;
                 };
                 auto consider = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
                     if ((int64_t) pre.size() > std::max(deep, resume) && tokens_match(pre) &&
@@ -22398,8 +22365,7 @@ int main(int argc, char** argv) {
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
-                            if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                    [](int32_t x, int64_t y) { return (int64_t) x == y; }))
+                            if ((int64_t) c.ids.size() <= q && strata::core::shared_prefix(c.ids, ids) == c.ids.size())
                                 sl.checks.push_back(c);
                         yielded_at = q;
                         yielded_slot = ys;
@@ -23111,7 +23077,7 @@ int main(int argc, char** argv) {
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
                 sfx.reset();
-                for (int64_t t : ids) sfx.append((int32_t) t);
+                sfx.append(ids.data(), ids.size());
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -23211,7 +23177,11 @@ int main(int argc, char** argv) {
                 return true;
             };
             const int64_t rounds_at_start = rounds;
-            for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
+            {
+                const size_t at = consumed.size();
+                consumed.resize(at + (size_t) p);
+                strata::core::scan::narrow(ids.data(), (size_t) p, consumed.data() + at);
+            }
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);

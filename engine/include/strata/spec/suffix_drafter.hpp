@@ -25,6 +25,7 @@ public:
     void reset();
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
+    void append(const int64_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
@@ -45,7 +46,9 @@ private:
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
+        uint32_t round = 0;           // the slot is empty unless this is the drafter's round_
     };
+    void index_from(size_t first);
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
 
@@ -53,6 +56,7 @@ private:
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    uint32_t round_ = 1;              // reset() moves on to the next one instead of clearing the table
     int last_match_ = 0;
 };
 

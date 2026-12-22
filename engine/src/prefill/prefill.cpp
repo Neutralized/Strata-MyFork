@@ -10824,7 +10824,7 @@ bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, s
     p.slot_e.assign((size_t) p.n_slots, -1);
     p.slot_tick.assign((size_t) p.n_slots, 0);
     p.e_slot.assign((size_t) kNExp, -1);
-    p.order.assign(ent, 0);
+    p.order.resize(ent);   // (each layer writes its own)
     p.map_layer = -1;
     p.pre_layer = -1;
     p.chunk = chunk;
