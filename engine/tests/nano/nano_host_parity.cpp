@@ -601,6 +601,22 @@ void test_tick() {
     while (strata::platform::steady_ns() - s0 < 50'000'000) { const int64_t t = strata::platform::tick_ns(); up = up && t >= last; last = t; }
     const double s = (double) (strata::platform::steady_ns() - s0), t = (double) (strata::platform::tick_ns() - t0);
     check(up, "tick_ns goes forward on one thread");
+#if defined(STRATA_X86)
+    for (double ns : {0.2, 0.31, 0.5, 0.7, 1.0, 1.9})   // a counter that starts again from 0, slow and fast ones, after a second to a year
+        for (double s : {1.0, 3600.0, 1e5, 3e7}) {
+            const uint64_t at = (uint64_t) (s * 1e9 / ns);
+            const strata::platform::TickScale k(at, ns);
+            const int64_t before = k.to_ns(at + 1'000'000);
+            check(k.to_ns(0) == 0 && std::llabs(before - (int64_t) (s * 1e9 + 1e6 * ns)) < 64, "a tick's time");
+            int64_t prev = -1;
+            for (uint64_t t = 0; t < 4'000'000'000ull; t += 400'000'000ull) {
+                const int64_t v = k.to_ns(t);
+                check(v >= 0 && v > prev, "the time goes on after a restart, and is not negative");
+                check(v >= before || (uint64_t) (v - before) > 1ull << 62, "a moment before the restart is long ago");
+                prev = v;
+            }
+        }
+#endif
     check(std::fabs(t / s - 1.0) < 2e-3, "tick_ns runs at steady_clock's rate");
     check(strata::platform::elapsed_ns(strata::platform::tick_ns() + 1'000'000'000) > 1ull << 62, "a counter that went back reads as long ago");
 }

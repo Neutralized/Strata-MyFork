@@ -23,8 +23,13 @@ inline int64_t steady_ns() {
 #if defined(STRATA_X86)
 struct TickScale {
     uint64_t t0 = 0;
+    int64_t base = 0;  ///< t0 in ns
     double ns = 0.0;   ///< per tick; 0: no constant-rate counter
-    TickScale() {
+    TickScale() = default;
+    TickScale(uint64_t at, double per_tick) : t0(at), base((int64_t) ((double) at * per_tick)), ns(per_tick) {}
+    /// Signed against t0: a counter that started again from 0 (the machine slept) goes on from there, below t0.
+    int64_t to_ns(uint64_t t) const { return base + (int64_t) ((double) (int64_t) (t - t0) * ns); }
+    static TickScale measured() {
         unsigned r[4] = {0, 0, 0, 0};
         const auto id = [&r](unsigned leaf) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -34,17 +39,16 @@ struct TickScale {
 #endif
         };
         id(0x80000000u);
-        if (r[0] < 0x80000007u) return;
+        if (r[0] < 0x80000007u) return {};
         id(0x80000007u);
-        if ((r[3] & (1u << 8)) == 0) return;   // the invariant counter
+        if ((r[3] & (1u << 8)) == 0) return {};   // the invariant counter
         uint64_t ta = 0, tb = 0;
         int64_t ca = 0, cb = 0;
         pair(ta, ca);
         while (steady_ns() - ca < 4'000'000) strata_cpu_pause();
         pair(tb, cb);
-        if (tb <= ta || cb <= ca) return;
-        t0 = ta;
-        ns = (double) (cb - ca) / (double) (tb - ta);
+        if (tb <= ta || cb <= ca) return {};
+        return {ta, (double) (cb - ca) / (double) (tb - ta)};
     }
     /// The two clocks at one moment: the tightest of a few reads.
     static void pair(uint64_t& t, int64_t& c) {
@@ -57,12 +61,12 @@ struct TickScale {
         }
     }
 };
-inline const TickScale g_tick_scale;   // set before main: no guard at the reads
+inline const TickScale g_tick_scale = TickScale::measured();   // set before main: no guard at the reads
 
-/// ns since the program's start (steady_clock's own epoch where there is no constant counter)
+/// ns since the counter's own zero (steady_clock's epoch where there is no constant counter), never negative
 inline int64_t tick_ns() {
     if (g_tick_scale.ns == 0.0) return steady_ns();
-    return (int64_t) ((double) (__rdtsc() - g_tick_scale.t0) * g_tick_scale.ns);
+    return g_tick_scale.to_ns(__rdtsc());
 }
 #else
 inline int64_t tick_ns() { return steady_ns(); }
