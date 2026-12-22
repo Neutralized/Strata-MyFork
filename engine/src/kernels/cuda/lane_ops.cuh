@@ -146,7 +146,7 @@ __device__ __forceinline__ float clamp_half(float x) {
 #endif
 }
 /// x / H for a constant H, the same bits as the division: the quotient from 1 / H corrected once with its exact remainder.  Holds for
-/// H = 48, 96, 127, 192, 768 and 3072 (every mantissa) while neither x nor the quotient is denormal; an infinity stays one.
+/// H = 48, 96, 127, 192, 768 and 3072 (every mantissa) for x at least 1e-30 (far below, the remainder is denormal); an infinity stays one.
 template <int H>
 __device__ __forceinline__ float div_const(float x) {
     constexpr float r = 1.0f / (float) H;
