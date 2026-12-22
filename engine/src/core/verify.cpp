@@ -119,6 +119,7 @@
 #include "strata/nano/program_hooks.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
+#include "../nano/nano_joined.hpp"
 #include <condition_variable>
 #endif
 #if defined(STRATA_NANO)
@@ -7729,9 +7730,12 @@ bool Verifier::nano_record(int T, std::string& err) {
         strata::kernels::copy_from_mapped(n->streams, hand_in_, (int64_t) T * kNanoHand, st);
     }
     NanoWin::wstamp_tag(101, st);
+    StreamWrite carry;   // a block's last write of the streams, done by the next one's first read; the stage's last block writes its own
     for (int64_t l = lb_; l < le_; ++l) {
         const NanoLayer& row = kLayerTable[(int) l];
         BlockCtx c;
+        c.carry = &carry;
+        c.carry_out = l + 1 < le_ && !nano_trace_on();
         if (n->sd != nullptr) c.mark = [](void*, int kind, void* s) { NanoWin::wstamp_tag(kind, (cudaStream_t) s); };
         c.stream = st;
         c.w = &(*n->w)[(int) l];
@@ -7758,9 +7762,9 @@ bool Verifier::nano_record(int T, std::string& err) {
         uint8_t* act = T <= 6 ? n->scratch.act_q8 : nullptr;   // UP head_q8: the act image for short windows
         head_read(st, n->w->head, n->streams, T, n->h_d, act);
         if (!head_logits(st, n->scratch, n->w->head, n->h_d, act, T, n->logits, err)) return false;
-        if (nan_guard_on() && m_nf_ != nullptr)   // #879: a row with a NaN or an infinity is reported by note_nonfinite
-            strata::kernels::logits_nonfinite_rows(n->logits, T, (int) kVocab, m_nf_, st);
-        strata::kernels::argmax_rows(n->logits, T, (int) n_vocab_, n->amax, m_out_, st);
+        // the picks, and #879: a row with a NaN or an infinity is reported by note_nonfinite (n_vocab_ is kVocab)
+        if (nan_guard_on() && m_nf_ != nullptr) strata::nano::nk::nano_argmax_finite_rows(n->logits, T, (int) n_vocab_, m_nf_, n->amax, m_out_, st);
+        else strata::kernels::argmax_rows(n->logits, T, (int) n_vocab_, n->amax, m_out_, st);
         NanoWin::wstamp_tag(121, st);
     }
     const cudaError_t le = cudaGetLastError();
