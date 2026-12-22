@@ -35,6 +35,7 @@
 #include "strata/nano/program_hooks.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
+#include "../nano/nano_joined.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/platform/cpu_relax.hpp"
 
@@ -54,7 +55,6 @@ using NClock = std::chrono::steady_clock;
 double nms_since(NClock::time_point t) { return std::chrono::duration<double, std::milli>(NClock::now() - t).count(); }
 double nms_now() { return std::chrono::duration<double, std::milli>(NClock::now().time_since_epoch()).count(); }
 
-constexpr int kNanoQ8_0 = 8;                       // GGML Q8_0 (token_embd)
 // rows per prompt chunk of the drafter's own prefill (STRATA_NANO_MTP_PF_T, 8..2048; its scratch is sized at load, before
 // the expert cache plan, so a larger value takes cache slots, not the reserve)
 int nano_pf_t() {
@@ -150,11 +150,9 @@ struct MtpDrafter::NanoMtp {
     int32_t* row = nullptr;     ///< [2] {a, 0}
     int32_t* ids = nullptr;     ///< [1] the head's argmax
     float* prob = nullptr;      ///< [1] its probability
-    float* emb_f = nullptr;     ///< [kNanoPfT][3072] F32 dequantized rows
     uint16_t* emb = nullptr;    ///< [kNanoPfT][3072] bf16
     uint16_t* hwin = nullptr;   ///< [max_t][3072] the round's input rows (staged from the verifier's h)
-    uint16_t* hin = nullptr;    ///< [1][3072] a step's input h (the previous step's output)
-    uint16_t* hout = nullptr;   ///< [max_t][3072] the block's normed output h
+    uint16_t* hout = nullptr;   ///< [max_t][3072] row 0: the block's normed output h (a round's: of its row a), the next step's input
     float* logits = nullptr;    ///< [1][kVocab]
     // HQ (STRATA_NANO_DRAFT_HEAD): the drafts' own lower-bit head copy on this card (nullptr: the trunk's Q8_0 head)
     const void* dhead = nullptr;
@@ -409,8 +407,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const size_t R = (size_t) n->max_rows, MT = (size_t) max_t_;
     const uint64_t ab = strata::kernels::argmax_rows_scratch_bytes(1), tb = std::max<uint64_t>(strata::kernels::row_top_prob_scratch_bytes(1), 16);
     bool ok = dev(R * 4, (void**) &n->tok) && dev(16, (void**) &n->pos) && dev(16, (void**) &n->row) && dev(16, (void**) &n->ids) &&
-              dev(16, (void**) &n->prob) && dev(R * kNanoH * 4, (void**) &n->emb_f) && dev(R * kNanoRowBytes, (void**) &n->emb) &&
-              dev(MT * kNanoRowBytes, (void**) &n->hwin) && dev(kNanoRowBytes, (void**) &n->hin) &&
+              dev(16, (void**) &n->prob) && dev(R * kNanoRowBytes, (void**) &n->emb) &&
+              dev(MT * kNanoRowBytes, (void**) &n->hwin) &&
               dev(MT * kNanoRowBytes, (void**) &n->hout) && dev((size_t) kVocab * 4, (void**) &n->logits) && dev(ab, &n->amax) && dev(tb, &n->top);
     if (ok) ok = cudaMemsetAsync(n->amax, 0, ab, cs_) == cudaSuccess && cudaMemsetAsync(n->top, 0, tb, cs_) == cudaSuccess && cudaMemsetAsync(n->hwin, 0, MT * kNanoRowBytes, cs_) == cudaSuccess &&
                  cudaMemsetAsync(n->tok, 0, R * 4, cs_) == cudaSuccess;
@@ -583,9 +581,7 @@ void MtpDrafter::kv_restore(int64_t) {}   // the drafter's DSA cache is all in V
 
 bool MtpDrafter::nano_embed(const int32_t* tok_d, int T, std::string& err) {
     NanoMtp* n = nano_;
-    strata::kernels::iq_embed_rows(kNanoQ8_0, n->embd, n->embd_row, tok_d, T, kNanoH, n->emb_f, cs_);
-    if (strata::nano::g_act_f16) strata::nano::act16_rows(n->emb_f, n->emb, (int64_t) T * kNanoH, cs_);
-    else strata::kernels::f32_to_bf16_bulk(n->emb_f, n->emb, (int64_t) T * kNanoH, cs_);
+    strata::nano::nk::nano_embed_rows16(n->embd, n->embd_row, tok_d, T, (int) kNanoH, n->emb, cs_);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("mtp (nano): embedding: ") + cudaGetErrorString(e); return false; }
     return true;
@@ -613,23 +609,22 @@ bool MtpDrafter::nano_enqueue_round(int T, std::string& err) {
     c.emb = n->emb;
     c.h_in = n->hwin;
     c.h_out = n->hout;
+    if (T > 1) c.h_row = n->row;   // row a only, as row 0 (T 1: a is 0)
     c.dsa = n->dsa;
     c.experts = n->er;
     if (!strata::nano::mtp_block(c, T, 0, n->pos, err)) return false;
-    if (T > 1) copy_row_to_first(n->row, reinterpret_cast<float*>(n->hout), (int64_t) kNanoRowBytes / 4, nullptr, 0, nullptr, 0, cs_);
     if (!nano_head(err)) return false;
     argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
     row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
-    // draft 0 out; its h and token stay for step 1 (row_ + 1 holds 0: row 0 of hout / ids)
-    mtp_select(reinterpret_cast<const float*>(n->hout), (int64_t) kNanoRowBytes / 4, n->ids, n->row + 1,
-               reinterpret_cast<float*>(n->hin), n->tok, m_out_, 0, cs_, n->prob, m_prob_);
+    // draft 0 out; its token stays for step 1 (row_ + 1 holds 0: row 0 of ids), its h where it is (0 floats to copy)
+    mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, 0, cs_, n->prob, m_prob_);
     if (force_on_) force_token(n->tok, m_force_, 0, cs_);   // chain_launch: step 1's input
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("mtp (nano): round: ") + cudaGetErrorString(e); return false; }
     return true;
 }
 
-// Draft step j: the previous step's h (hin) and token (tok[0]) at the cell staged in h_pos[j] -> draft j.
+// Draft step j: the previous step's h (hout, read by the block's first launch, written by its last) and token (tok[0]) at the cell staged in h_pos[j] -> draft j.
 bool MtpDrafter::nano_enqueue_step(int j, std::string& err) {
     using namespace strata::kernels;
     NanoMtp* n = nano_;
@@ -640,7 +635,7 @@ bool MtpDrafter::nano_enqueue_step(int j, std::string& err) {
     c.w = n->lw;
     c.scratch = &n->scratch;
     c.emb = n->emb;
-    c.h_in = n->hin;
+    c.h_in = n->hout;
     c.h_out = n->hout;
     c.dsa = n->dsa;
     c.experts = n->er;
@@ -648,8 +643,7 @@ bool MtpDrafter::nano_enqueue_step(int j, std::string& err) {
     if (!nano_head(err)) return false;
     argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
     row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
-    mtp_select(reinterpret_cast<const float*>(n->hout), (int64_t) kNanoRowBytes / 4, n->ids, n->row + 1,
-               reinterpret_cast<float*>(n->hin), n->tok, m_out_, j, cs_, n->prob, m_prob_);
+    mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, j, cs_, n->prob, m_prob_);
     if (force_on_) force_token(n->tok, m_force_, j, cs_);   // chain_launch: step j+1's input
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("mtp (nano): step: ") + cudaGetErrorString(e); return false; }
