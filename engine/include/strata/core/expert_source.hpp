@@ -21,6 +21,7 @@
 //      the end into the next expert's bytes without faulting.
 #pragma once
 
+#include "strata/core/window_groups.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
@@ -215,6 +216,10 @@ public:
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
+    /// `blob` for an expert the source holds in RAM, uncounted (null: ask `blob`); the caller reports how many it took this
+    /// way with `note_ram_reads`, once a layer instead of a locked addition per expert.
+    virtual const uint8_t* ram_blob(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    virtual void note_ram_reads(int64_t n) { (void) n; }
     /// A blob pointer that stays valid (not recycled) for as long as the source is open: for a copy that runs
     /// asynchronously long after the call (the adaptive tier's swap-ins).  Defaults to `blob`.
     virtual const uint8_t* blob_stable(int64_t layer, int64_t expert) { return blob(layer, expert); }
@@ -427,6 +432,12 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    /// The window's activation rows as the card published them (fp16 [T][H], mapped), for a dispatch called with no F32 rows
+    /// (x_f null): it widens the rows its CPU experts read once the plan is out.  The card writes the next layer's rows here as
+    /// soon as it needs nothing more of this one, so they are read only while the layer still owes it a CPU row.
+    /// `lat32`: room for the F32 rows, for a consumer that takes them before the plan.
+    const uint16_t* lat16 = nullptr;
+    float* lat32 = nullptr;
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -642,6 +653,8 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    SeenExperts seen;       ///< the layer's distinct experts
+    bool x_first = false;   ///< the caller reads the F32 activations after the dispatch (GpuPlanSink::lat32)
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
@@ -872,6 +885,7 @@ public:
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
     /// After the GPU copies of every staged swap have landed.  Returns how many exchanges were applied.
     int64_t commit_exchanges();
+    bool exchanges_staged() const { return !staged_.empty(); }
     /// 0.1.43 (STRATA_ADAPT_OVERLAP): BEFORE the GPU copies of the staged swaps have landed, make each staged `out` look to the
     /// planner as it will after `commit_exchanges` (pinned, with a device alias into its exchange buffer, so the PCIe share
     /// treats it exactly as a committed one) without touching `in`'s place, which the copy still reads.  `commit_exchanges`
@@ -926,6 +940,8 @@ public:
     int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
     /// CS-T per-tier counters: blobs served from the RAM copy, and the bytes read from the mapped files (the blobs
     /// `file_reads` counts, plus the prompt path's copies of them).
+    const uint8_t* ram_blob(int64_t layer, int64_t expert) const override;
+    void note_ram_reads(int64_t n) override;
     int64_t ram_reads() const { return ram_reads_.load(std::memory_order_relaxed); }
     uint64_t file_read_bytes() const { return file_read_bytes_.load(std::memory_order_relaxed); }
     /// Of those, the bytes `blob` read (decode windows, adaptive swaps; the rest are the prompt path's copies), and
@@ -1330,6 +1346,8 @@ private:
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
     std::vector<Exchange> staged_;
+    std::vector<uint8_t> staged_in_, staged_q_;   ///< an expert / a buffer that is part of `staged_` (stage_exchange, clear_staged)
+    void clear_staged();
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     void fs_hold_staged(bool hold);
     std::vector<size_t> soft_in_;             ///< soft_commit_exchanges: per `out` index, the `in` whose place it will take (SIZE_MAX: none)

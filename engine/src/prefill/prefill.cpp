@@ -1,4 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
+#include "strata/core/host_scan.hpp"
+#include "strata/platform/tick.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -1170,15 +1172,17 @@ struct Stager {
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
     std::vector<cudaEvent_t> dma_done;
     std::vector<Job> jobs;
-    std::unique_ptr<std::atomic<int>[]> ready;
-    // layer-major prefill: a job the routing turned out not to need (`skip`) is not read once nobody has claimed it
-    std::unique_ptr<std::atomic<char>[]> skipped;
+    // A line per job: one thread sets `ready` while the launching thread polls its neighbour.  Layer-major prefill: a job the
+    // routing turned out not to need (`skip`) is not read once nobody has claimed it
+    struct alignas(64) JobState { std::atomic<int> ready{0}; std::atomic<char> skipped{0}; };
+    std::unique_ptr<JobState[]> state;
     size_t ready_cap = 0;
     // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
     // previous layer can never take a job of this one - the expert pool's issue #29 lesson)
-    std::atomic<uint64_t> head{0};
-    std::atomic<int> issued{0}, active{0};
-    uint32_t gen = 0;
+    alignas(64) std::atomic<uint64_t> head{0};
+    alignas(64) std::atomic<int> issued{0};
+    alignas(64) std::atomic<int> active{0};   ///< threads between a wake and their last claim's end
+    alignas(64) uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -1234,13 +1238,13 @@ struct Stager {
                 if (quit) return;
                 seen = gen;
             }
+            active.fetch_add(1, std::memory_order_acq_rel);
             for (;;) {
-                active.fetch_add(1, std::memory_order_acq_rel);
                 // pp-opt: a run of up to `batch` consecutive jobs (batch <= kRing, so the earliest unfinished run
                 // never waits for a buffer of its own)
                 int k = 1;
                 const int j = claim(seen, batch, k);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
+                if (j < 0) break;
                 for (int i = j; i < j + k; ++i) {
                     // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here: sleep
                     // (atomic wait, and a blocking-sync event below), not a yield spin - 32 spinners took every core
@@ -1255,7 +1259,7 @@ struct Stager {
                         // ...and its own copy into the buffer is done: `issued` is a watermark, so a job nobody waits for
                         // (the layer-major prefetch reads experts the routing may skip) can be passed while its thread still
                         // writes the buffer this job is about to fill
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+                        while (!state[(size_t) (i - kRing)].ready.load(std::memory_order_acquire)) std::this_thread::yield();
                     }
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
@@ -1267,7 +1271,7 @@ struct Stager {
                 size_t nr = 0;
                 core::ExpertSource* from = nullptr;
                 for (int i = j; i < j + k; ++i) {
-                    if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
+                    if (state[(size_t) i].skipped.load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
                     const Job& jb = jobs[(size_t) i];
                     if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
                     from = jb.from;
@@ -1277,9 +1281,9 @@ struct Stager {
                     std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
                     std::abort();
                 }
-                for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
-                active.fetch_sub(1, std::memory_order_acq_rel);
+                for (int i = j; i < j + k; ++i) state[(size_t) i].ready.store(1, std::memory_order_release);
             }
+            active.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
     int claim(uint32_t g, int want, int& k) {
@@ -1300,12 +1304,11 @@ struct Stager {
         jobs = std::move(js);
         if (ready_cap < jobs.size()) {
             ready_cap = jobs.size() * 2;
-            ready.reset(new std::atomic<int>[ready_cap]);
-            skipped.reset(new std::atomic<char>[ready_cap]);
+            state.reset(new JobState[ready_cap]);
         }
         for (size_t i = 0; i < jobs.size(); ++i) {
-            ready[i].store(0, std::memory_order_relaxed);
-            skipped[i].store(0, std::memory_order_relaxed);
+            state[i].ready.store(0, std::memory_order_relaxed);
+            state[i].skipped.store(0, std::memory_order_relaxed);
         }
         issued.store(0);
         ++gen;
@@ -1314,7 +1317,7 @@ struct Stager {
     }
     /// Layer-major prefill: job j's bytes are not needed after all (the routing skipped the expert) - a thread that has not
     /// started it yet marks it ready without reading.  Never waited for, so its buffer's content does not matter.
-    void skip(int j) { skipped[(size_t) j].store(1, std::memory_order_release); }
+    void skip(int j) { state[(size_t) j].skipped.store(1, std::memory_order_release); }
     /// Layer-major prefill, before wait(j): the launching thread stages its jobs in increasing order, so a job below j
     /// it has not issued was skipped and never gets a DMA - the watermark moves to j.  A skipped job is never issued,
     /// so without this a routed job after about a ring's depth of skipped ones waits for `issued` forever.
@@ -1328,7 +1331,7 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        while (!state[(size_t) j].ready.load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -1858,7 +1861,6 @@ struct Prefill::NanoPf {
     uint16_t* inter = nullptr;           ///< device bf16 [ent_cap][4096]
     int32_t* ids_h = nullptr;            ///< pinned [ent_cap]
     uint16_t* lat_h = nullptr;           ///< pinned bf16 [chunk][768]
-    float* x_h = nullptr;                ///< pinned F32 [chunk][768]: the CPU share's activation (the latent widened)
     float* y_h = nullptr;                ///< pinned F32 [ent_cap][768]: the CPU share's rows (at their entry rows)
     unsigned long long *gptr_h = nullptr, *gptr_d = nullptr;   ///< [grp_cap]
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
@@ -1885,7 +1887,9 @@ struct Prefill::NanoPf {
     std::vector<int8_t> kind;               ///< per expert: 0 none, 1 cache, 2 staged earlier, 3 streamed now, 4 CPU
     std::vector<int32_t> rnd;               ///< per expert of kind 3: its round
     std::vector<const uint8_t*> eptr;       ///< per expert of kind 1-3: its device blob
-    std::vector<std::vector<int32_t>> round_e;   ///< per round: the experts it streams
+    std::vector<int32_t> used;              ///< the experts with entries, ascending
+    std::vector<int32_t> at, miss, few, free_s;   ///< begin_cb's lists: the next place in `order`, the streamed experts, those the CPU may take, the slots
+    std::vector<std::vector<int32_t>> round_e;   ///< per round (n_rounds; more may be kept): the experts it streams
     std::vector<int32_t> round_g0;          ///< per round: its first group (round_g0[n_rounds] = the groups)
     int n_rounds = 0;
     int64_t n_cpu_e = 0, n_cpu_ent = 0;
@@ -10820,7 +10824,7 @@ bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, s
     p.slot_e.assign((size_t) p.n_slots, -1);
     p.slot_tick.assign((size_t) p.n_slots, 0);
     p.e_slot.assign((size_t) kNExp, -1);
-    p.order.assign(ent, 0);
+    p.order.resize(ent);   // (each layer writes its own)
     p.map_layer = -1;
     p.pre_layer = -1;
     p.chunk = chunk;
@@ -11031,7 +11035,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     bool ok = dev_alloc(T * kHidden * 2, (void**) &p.emb_d) && (!carve_loan || (p.h_d = (decltype(p.h_d)) loan_take((size_t) rows_planned * kHidden * 2)) != nullptr) && host_alloc(T * kHidden * 2, (void**) &p.emb_h) &&
               dev_alloc(ent * kNIo * 4, (void**) &p.parts) && dev_alloc(ent * kExpertFF * 2, (void**) &p.inter) &&
               host_alloc(ent * 4, (void**) &p.ids_h) && host_alloc(T * kNIo * 2, (void**) &p.lat_h) &&
-              host_alloc(T * kNIo * 4, (void**) &p.x_h) && host_alloc(ent * kNIo * 4, (void**) &p.y_h) &&
+              host_alloc(ent * kNIo * 4, (void**) &p.y_h) &&
               host_alloc(grp * 8, (void**) &p.gptr_h) && dev_alloc(grp * 8, (void**) &p.gptr_d) &&
               host_alloc((grp + 1) * 4, (void**) &p.gstart_h) && dev_alloc((grp + 1) * 4, (void**) &p.gstart_d) &&
               host_alloc(ent * 4, (void**) &p.etok_h) && dev_alloc(ent * 4, (void**) &p.etok_d) &&
@@ -11208,21 +11212,21 @@ bool Prefill::NanoPf::issue(int64_t layer, const std::vector<int32_t>& es, const
         uint8_t* dst = dsts[i];
         if (job_of[i] < 0) {
             const uint8_t* b = src->blob(layer, es[i]);
-            const auto tc = NanoClock::now();
+            const int64_t tc = strata::platform::tick_ns();
             ok = b != nullptr && cudaMemcpyAsync(dst, b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
-            t_call += std::chrono::duration<double, std::milli>(NanoClock::now() - tc).count();
+            t_call += strata::platform::tick_ms(tc, strata::platform::tick_ns());
             b_dma += (double) kNBlob;
             ++dma;
             continue;
         }
         const int j = job_of[i];
-        const auto tw = NanoClock::now();
+        const int64_t tw = strata::platform::tick_ns();
         const uint8_t* b = stager->wait(j);
-        const auto tc = NanoClock::now();
+        const int64_t tc = strata::platform::tick_ns();
         ok = cudaMemcpyAsync(dst, b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
         stager->issued_one(j, copy);
-        t_wait += std::chrono::duration<double, std::milli>(tc - tw).count();
-        t_call += std::chrono::duration<double, std::milli>(NanoClock::now() - tc).count();
+        t_wait += strata::platform::tick_ms(tw, tc);
+        t_call += strata::platform::tick_ms(tc, strata::platform::tick_ns());
         b_ring += (double) kNBlob;
     }
     if (staged) stager->finish();
@@ -11385,18 +11389,19 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     NanoStamp::of(n.device).stamp(NanoStamp::kBSync1, st);
     if (self.on_routes) self.on_routes(l, n.ids_h, ne);
     // entries grouped by expert, in entry order within an expert
-    std::fill(n.cnt.begin(), n.cnt.end(), 0);
-    for (int64_t i = 0; i < ne; ++i) {
-        const int32_t e = n.ids_h[i];
-        if (e < 0 || e >= kNExp) { err = "prefill (nano): an expert id out of range at layer " + std::to_string(l); return false; }
-        ++n.cnt[(size_t) e];
+    if (core::scan::first_outside(n.ids_h, (size_t) ne, kNExp) != (size_t) ne) {
+        err = "prefill (nano): an expert id out of range at layer " + std::to_string(l);
+        return false;
     }
+    std::fill(n.cnt.begin(), n.cnt.end(), 0);
+    for (int64_t i = 0; i < ne; ++i) ++n.cnt[(size_t) n.ids_h[i]];
     n.off[0] = 0;
     for (int e = 0; e < kNExp; ++e) n.off[(size_t) e + 1] = n.off[(size_t) e] + n.cnt[(size_t) e];
-    {
-        std::vector<int32_t> at(n.off.begin(), n.off.end() - 1);
-        for (int64_t i = 0; i < ne; ++i) n.order[(size_t) at[(size_t) n.ids_h[i]]++] = (int32_t) i;
-    }
+    n.at.assign(n.off.begin(), n.off.end() - 1);
+    for (int64_t i = 0; i < ne; ++i) n.order[(size_t) n.at[(size_t) n.ids_h[i]]++] = (int32_t) i;
+    n.used.clear();
+    for (int b = 0; b < kNExp; b += 64)
+        core::scan::each_bit(core::scan::positive_bits(n.cnt.data() + b, std::min(64, kNExp - b)), b, [&](int e) { n.used.push_back(e); });
     // the staging map belongs to one layer
     if (n.map_layer != l) {
         std::fill(n.slot_e.begin(), n.slot_e.end(), -1);
@@ -11404,12 +11409,12 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
         n.map_layer = l;
     }
     // tiers: 1 the VRAM cache, 2 staged by an earlier sub-chunk of this layer, else streamed (3) or the CPU's (4)
-    std::vector<int32_t> miss;
+    std::vector<int32_t>& miss = n.miss;
+    miss.clear();
     int64_t n_res = 0;
     ++n.tick;
-    for (int e = 0; e < kNExp; ++e) {
-        n.kind[(size_t) e] = 0;
-        if (n.cnt[(size_t) e] == 0) continue;
+    std::fill(n.kind.begin(), n.kind.end(), (int8_t) 0);
+    for (const int32_t e : n.used) {
         const int32_t s = n.host_res != nullptr && n.cache != nullptr ? n.host_res[(size_t) l * kNExp + (size_t) e] : -1;
         if (s >= 0) {
             n.kind[(size_t) e] = 1;
@@ -11431,7 +11436,8 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     if (share && !miss.empty()) {
         const double env = cpu_share_env();
         const double frac = env >= 0.0 ? env : n.share;
-        std::vector<int32_t> el;
+        std::vector<int32_t>& el = n.few;
+        el.clear();
         for (int32_t e : miss)
             if (n.cnt[(size_t) e] <= cpu_share_nt()) el.push_back(e);
         std::stable_sort(el.begin(), el.end(), [&](int32_t a, int32_t b) { return n.cnt[(size_t) a] < n.cnt[(size_t) b]; });
@@ -11446,7 +11452,8 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     if (n.n_cpu_e == 0 && n.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); n.pool_taken = false; }
     // the streamed experts' slots: round 0 takes the slots this call does not read (empty first, then least recently
     // used); the rest stream in later rounds (finish), each over all slots once the round before has run
-    std::vector<int32_t> free_s;
+    std::vector<int32_t>& free_s = n.free_s;
+    free_s.clear();
     for (int s = 0; s < n.n_slots; ++s) {
         const int32_t e = n.slot_e[(size_t) s];
         if (e >= 0 && n.kind[(size_t) e] == 2) continue;
@@ -11457,7 +11464,14 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
         if (ea != eb) return ea;
         return n.slot_tick[(size_t) a] < n.slot_tick[(size_t) b];
     });
-    n.round_e.assign(1, {});
+    n.n_rounds = 0;
+    auto next_round = [&]() -> std::vector<int32_t>& {   // (the lists keep their room from call to call)
+        if ((size_t) n.n_rounds == n.round_e.size()) n.round_e.emplace_back();
+        std::vector<int32_t>& r = n.round_e[(size_t) n.n_rounds++];
+        r.clear();
+        return r;
+    };
+    (void) next_round();
     auto take_slot = [&](int32_t e, int32_t s) {
         const int32_t old = n.slot_e[(size_t) s];
         if (old >= 0) n.e_slot[(size_t) old] = -1;
@@ -11474,16 +11488,15 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
         n.round_e[0].push_back(miss[mi]);
     }
     while (mi < miss.size()) {
-        if ((int) n.round_e.size() >= NanoPf::kMaxRounds) { err = "prefill (nano): too few staging slots for one layer's experts"; return false; }
-        n.round_e.emplace_back();
-        const int r = (int) n.round_e.size() - 1;
+        if (n.n_rounds >= NanoPf::kMaxRounds) { err = "prefill (nano): too few staging slots for one layer's experts"; return false; }
+        const int r = n.n_rounds;
+        std::vector<int32_t>& es = next_round();
         for (int s = 0; s < n.n_slots && mi < miss.size(); ++s, ++mi) {
             take_slot(miss[mi], s);
             n.rnd[(size_t) miss[mi]] = r;
-            n.round_e[(size_t) r].push_back(miss[mi]);
+            es.push_back(miss[mi]);
         }
     }
-    n.n_rounds = (int) n.round_e.size();
     // the group tables of every round (groups of <= 8 entries, one expert each): round 0 = the cache, the earlier
     // staged and round 0's streamed experts; round r > 0 = its streamed experts.  A round-r expert's slot pointer is the
     // slot it gets in that round (eptr); slots reused by a later round keep their earlier round's group pointers valid
@@ -11492,9 +11505,9 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     n.round_g0.assign((size_t) n.n_rounds + 1, 0);
     for (int r = 0; r < n.n_rounds; ++r) {
         n.round_g0[(size_t) r] = (int32_t) g;
-        for (int e = 0; e < kNExp; ++e) {
+        for (const int32_t e : n.used) {
             const int8_t k = n.kind[(size_t) e];
-            if (k == 0 || k == 4) continue;
+            if (k == 4) continue;
             if (r == 0 ? (k == 3 && n.rnd[(size_t) e] != 0) : (k != 3 || n.rnd[(size_t) e] != r)) continue;
             for (int32_t a = n.off[(size_t) e]; a < n.off[(size_t) e + 1]; a += 8) {
                 const int32_t b = std::min(a + 8, n.off[(size_t) e + 1]);
@@ -11532,23 +11545,22 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
             constexpr size_t AB = kNativeActBytes;
             if (n.nact.size() < (size_t) T * AB) n.nact.resize((size_t) T * AB);
             std::vector<char> need((size_t) T, 0);
-            for (int e = 0; e < kNExp; ++e)
+            for (const int32_t e : n.used)
                 if (n.kind[(size_t) e] == 4)
                     for (int32_t q = n.off[(size_t) e]; q < n.off[(size_t) e + 1]; ++q) need[(size_t) (n.order[(size_t) q] / kNK)] = 1;
             for (int64_t t = 0; t < T; ++t) {
                 if (!need[(size_t) t]) continue;
-                float* x = n.x_h + (size_t) t * kNIo;
+                float* x = reinterpret_cast<float*>(n.nact.data() + (size_t) t * AB);   // MXFP4's activation is the F32 latent itself
                 if (strata::nano::g_act_f16) strata::nano::act16_widen(n.lat_h + (size_t) t * kNIo, (size_t) kNIo, x);
                 else for (int64_t i = 0; i < kNIo; ++i) {
                     const uint32_t b = (uint32_t) n.lat_h[(size_t) t * kNIo + (size_t) i] << 16;
                     std::memcpy(&x[i], &b, 4);
                 }
-                native_quant_act(n.fmt, x, n.nact.data() + (size_t) t * AB);
             }
             n.jobs.clear();
             n.zfmt.clear();
             n.zfmt.reserve((size_t) n.n_cpu_e + 8);   // (the jobs keep pointers into it: no reallocation)
-            for (int e = 0; e < kNExp; ++e) {
+            for (const int32_t e : n.used) {
                 if (n.kind[(size_t) e] != 4) continue;
                 const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
                 const bool zc = n.src->zc_roles(l, e, zp);
@@ -11670,9 +11682,7 @@ int Prefill::NanoPf::most_missing(int64_t lb, int64_t le) const {
     int most = 0;
     for (int64_t l = lb; l < le; ++l) {
         if (strata::nano::kLayerTable[(int) l].ffn != strata::nano::Ffn::MoE) continue;
-        int miss = 0;
-        for (int32_t e = 0; e < kNExp; ++e)
-            if (host_res == nullptr || cache == nullptr || host_res[(size_t) l * kNExp + (size_t) e] < 0) ++miss;
+        const int miss = host_res == nullptr || cache == nullptr ? kNExp : core::scan::count_negative(host_res + (size_t) l * kNExp, kNExp);
         most = std::max(most, miss);
     }
     return most;
@@ -11683,8 +11693,8 @@ bool Prefill::NanoPf::prefetch(int64_t l, std::string& err) {
     pre_layer = -1;
     if (!on || src == nullptr || stager == nullptr || pre_fut.valid() || issue_fut.valid()) return true;
     pre_e.clear();
-    for (int32_t e = 0; e < kNExp; ++e)
-        if (host_res == nullptr || cache == nullptr || host_res[(size_t) l * kNExp + (size_t) e] < 0) pre_e.push_back(e);
+    if (host_res == nullptr || cache == nullptr) for (int32_t e = 0; e < kNExp; ++e) pre_e.push_back(e);
+    else core::scan::each_negative(host_res + (size_t) l * kNExp, kNExp, [&](int e) { pre_e.push_back(e); });
     if (pre_e.empty()) { pre_layer = l; return true; }
     if ((int64_t) pre_e.size() > (int64_t) n_slots) return true;
     pre_layer = l;
@@ -11810,15 +11820,16 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     nst.stamp(NanoStamp::kCall, st);
     // the rows in: the embeddings (first stage), else the previous stage's hand-off
     if (stage_lb_ == 0) {
+        if (core::scan::first_outside(tokens, (size_t) n, kVocab) != (size_t) n) { err = "prefill (nano): token id out of range"; return false; }
         for (int64_t a = 0; a < n; a += sub) {
             const int64_t T = std::min(sub, n - a);
             for (int64_t t = 0; t < T; ++t) {
                 const int64_t id = tokens[a + t];
-                if (id < 0 || id >= kVocab) { err = "prefill (nano): token id out of range"; return false; }
                 if (const float* pic = embd_rows != nullptr ? embd_rows[pos0 + a + t] : nullptr; pic != nullptr) {
                     // a picture's row (the picture reader's output, bf16 values held as float32) in place of the token's own
                     uint16_t* e = p.emb_h + (size_t) t * kHidden;
-                    for (int64_t j = 0; j < kHidden; ++j) e[j] = strata::nano::g_act_f16 ? strata::nano::float_to_half(pic[j]) : nano_float_to_bf16(pic[j]);
+                    if (strata::nano::g_act_f16) strata::nano::act16_narrow(pic, (size_t) kHidden, e);
+                    else for (int64_t j = 0; j < kHidden; ++j) e[j] = nano_float_to_bf16(pic[j]);
                     continue;
                 }
                 nano_q8_0_row_to_bf16(p.w->embd.host + (size_t) id * p.w->embd.row_bytes, kHidden, p.emb_h + (size_t) t * kHidden);

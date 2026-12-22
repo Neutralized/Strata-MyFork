@@ -797,10 +797,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 };
                 if (row_at(t) == nullptr) { ++t; continue; }
                 int e = t;
-                pic.clear();
-                for (; e < T && row_at(e) != nullptr; ++e) {
-                    const float* r = row_at(e);
-                    for (int64_t j = 0; j < kNanoH; ++j) pic.push_back(strata::nano::g_act_f16 ? strata::nano::float_to_half(r[j]) : nano_f32_to_bf16(r[j]));
+                while (e < T && row_at(e) != nullptr) ++e;
+                pic.resize((size_t) (e - t) * kNanoH);
+                for (int k = t; k < e; ++k) {
+                    const float* r = row_at(k);
+                    uint16_t* o = pic.data() + (size_t) (k - t) * kNanoH;
+                    if (strata::nano::g_act_f16) strata::nano::act16_narrow(r, (size_t) kNanoH, o);
+                    else for (int64_t j = 0; j < kNanoH; ++j) o[j] = nano_f32_to_bf16(r[j]);
                 }
                 // (synchronised: `pic` is this loop's own memory; a prompt with pictures only)
                 if (cudaMemcpyAsync(n->emb + (size_t) t * kNanoH, pic.data(), pic.size() * 2, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||

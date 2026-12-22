@@ -109,6 +109,7 @@
 #include <cstring>
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/tick.hpp"
 #if defined(STRATA_NANO)
 #include "strata/core/expert_cache.hpp"
 #include "strata/kernels/nano_experts.hpp"
@@ -7348,6 +7349,7 @@ struct Verifier::NanoWin {
     int s_recal = 0;                    ///< recalibrate once this many windows are printed (clock drift)
     int s_printed = 0;
     int64_t h_launch = 0;
+    int64_t poll_tick = 0;              ///< tick_ns of the last look at the limits while waiting for a ring
     std::vector<std::array<int64_t, 3>> h_ring;   ///< per ring: layer, seen (host ns), flag raised (host ns)
     std::string wout;                   ///< the buffered lines
     static void wstamp_tag(int tag, cudaStream_t st) {
@@ -7977,6 +7979,8 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
     while (fl_k_ < fl_total_) {
         const uint32_t want = (uint32_t) (fl_k_ + 1);
         if (*(volatile uint32_t*) h_seq_ < want) {
+            if (strata::platform::elapsed_ns(n->poll_tick) < 100'000) return 0;   // the limits below are on the system's clock
+            n->poll_tick = strata::platform::tick_ns();
             const double now = now_ms();
             if (now - fl_flush_ms_ > 2.0) {   // flush WDDM and notice a dead window
                 const OnDevice on_device(device_);
@@ -7995,13 +7999,14 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
             }
             return 0;
         }
-        const Clock::time_point b = Clock::now();
-        ms_wait += now_ms() - fl_since_ms_;
+        const double b = now_ms();
+        ms_wait += b - fl_since_ms_;
         const int64_t layer = n->ring_layer[T][fl_k_];
         const int64_t h_seen = n->sd != nullptr ? host_ns() : 0;
-        // the pool's activation: the bf16 latent widened to F32 (exact), [T][768]
-        if (strata::nano::g_act_f16) strata::nano::act16_widen(n->lat_h, (size_t) T * kNanoIo, n->x_h.data());
-        else nano_widen_bf16(n->lat_h, (size_t) T * kNanoIo, n->x_h.data());
+        // the pool's activation, F32 [T][768] (exact): of fp16 rows the pool widens what its own experts read, after the card's plan
+        const float* x_f = nullptr;
+        if (strata::nano::g_act_f16) { sink_.lat16 = n->lat_h; sink_.lat32 = n->x_h.data(); }
+        else { nano_widen_bf16(n->lat_h, (size_t) T * kNanoIo, n->x_h.data()); x_f = n->x_h.data(); }
         cur_layer_ = want - 1;
         sink_.want_flag = want;
         sink_.peer_signals_flag = false;
@@ -8011,7 +8016,7 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
         // the pool's own copy of the ids: a layer whose rows are all VRAM hits does not wait for its flag, so once the plan is out the
         // GPU may reach the next layer's ring and write that layer's ids over ids_h while the pool still reads them
         std::memcpy(n->ids_c.data(), n->ids_h, (size_t) T * kNanoK * sizeof(int32_t));
-        if (pool != nullptr) pool(user, n->x_h.data(), n->ids_c.data(), T, kNanoK, n->y_h, layer);
+        if (pool != nullptr) pool(user, x_f, n->ids_c.data(), T, kNanoK, n->y_h, layer);
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
@@ -8030,8 +8035,8 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
         *(volatile uint32_t*) h_flag_ = want;
         if (n->sd != nullptr) n->h_ring.push_back({layer, h_seen, host_ns()});
         ++fl_k_;
-        ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();
+        ms_pool += fl_since_ms_ - b;
     }
     return 1;
 }

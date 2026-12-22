@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/host_scan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -197,6 +198,19 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
+/// How many leading tokens two token lists share.
+template<class Token>
+size_t shared_prefix(const std::vector<int32_t>& a, const std::vector<Token>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+        return scan::common_prefix(a.data(), b.data(), n);
+    } else {
+        size_t i = 0;
+        while (i < n && (int64_t) a[i] == (int64_t) b[i]) ++i;
+        return i;
+    }
+}
+
 /// #2518: the checkpoints a slot carries for `live` - every one whose tokens are a strict prefix of it, in the
 /// order given.  The retained checkpoints are a chain (each a prefix of the next), and a request that branches
 /// inside the conversation resumes from the point it shares, which is usually NOT the longest checkpoint: the
@@ -232,6 +246,7 @@ struct SavedConversation {
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
     uint64_t worth = 0;   // set when parked: ConversationCache::make_room's rule for what leaves first
+    bool chain = false;   // set when parked: every checkpoint's tokens are the start of `live`'s (ConversationCache::best)
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -256,9 +271,7 @@ template<class Token>
 bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Token>& ids,
                          const std::vector<ConversationImageKey>& images) {
     const size_t n = ids.size();
-    if (n == 0 || c.ids.size() < n) return false;
-    for (size_t i = 0; i < n; ++i)
-        if ((int64_t) c.ids[i] != (int64_t) ids[i]) return false;
+    if (n == 0 || c.ids.size() < n || shared_prefix(c.ids, ids) < n) return false;
     size_t j = 0;
     for (const auto& image : c.imgs) {
         if (image.start >= (int64_t) n) continue;
@@ -267,12 +280,13 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
-template<class Token>
-int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
+/// conversation_prefix for a caller that knows how many leading tokens `c` and the prompt share (`shared`: that count,
+/// or for a `c` whose tokens start a longer list, that list's count)
+inline int64_t conversation_prefix_shared(const ConversationCheckpoint& c, size_t shared, size_t prompt_tokens,
+                                          const std::vector<ConversationImageKey>& images) {
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    if (n == 0 || n >= prompt_tokens || shared < n) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -280,6 +294,13 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     }
     if (j != c.imgs.size()) return 0;
     return (int64_t) n;
+}
+
+template<class Token>
+int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                            const std::vector<ConversationImageKey>& images) {
+    if (c.ids.empty() || c.ids.size() >= prompt.size()) return 0;
+    return conversation_prefix_shared(c, shared_prefix(c.ids, prompt), prompt.size(), images);
 }
 
 inline constexpr int conversation_cache_swap_default_block_mib = 0;
@@ -377,9 +398,7 @@ public:
 #ifdef STRATA_WITH_LOOP
         if (r.loop_key != loop_key) return {};
 #endif
-        const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
-        int64_t same = 0;
-        while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
+        const int64_t same = (int64_t) shared_prefix(r.ids, live);
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};
@@ -420,8 +439,10 @@ public:
 #else
             if (e.cvec != cvec) continue;
 #endif
+            const size_t shared = shared_prefix(e.live.ids, prompt);
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
-                const int64_t n = conversation_prefix(c, prompt, images);
+                const int64_t n = live || e.chain ? conversation_prefix_shared(c, shared, prompt.size(), images)
+                                                  : conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
             };
             consider(e.live, true);
@@ -729,6 +750,7 @@ public:
         const size_t tokens = image.live.ids.size();
         if (!make_room(n, held, tokens)) return false;
         image.worth = age_ + tokens;
+        image.chain = is_chain(image);
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;
@@ -760,6 +782,7 @@ public:
         drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
 #endif
         staged.worth = age_ + staged.live.ids.size();
+        staged.chain = is_chain(staged);
         entries_.back() = std::move(staged);
         ++next_serial_;
         bytes_ += n;
@@ -767,6 +790,11 @@ public:
     }
 
 private:
+    static bool is_chain(const SavedConversation& e) {
+        for (const auto& c : e.checkpoints)
+            if (shared_prefix(c.ids, e.live.ids) < c.ids.size()) return false;
+        return true;
+    }
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
