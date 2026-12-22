@@ -6244,6 +6244,7 @@ int main(int argc, char** argv) {
         nopt.devices[1] = split_devs.empty() ? cur_dev : split_devs.front();
         nopt.split_layer = split_at.empty() ? strata::nano::kLayers : (int) split_at.front();
         nopt.mtp_path = o.mtp;
+        nopt.head_planes = !o.mtp.empty() && strata::core::MtpDrafter::nano_shares_head();
         const auto nano_t0 = std::chrono::steady_clock::now();
         if (!strata::nano::load_weights(o.native_preset, nopt, strata::nano::g_weights, err)) {
             std::fprintf(stderr, "strata-nano: load: %s%s\n", err.c_str(), vram_free_note().c_str());

@@ -14,9 +14,12 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "nano_kernels.cuh"
+#include "nano_planes.hpp"
 #include "strata/nano/f32_mid.hpp"
 
 #include <algorithm>
+#include <new>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -759,11 +762,50 @@ void head_read(void* stream, const HeadWeights& hw, const float* streams, int T,
                          static_cast<cudaStream_t>(stream), true, out_act_q8);
 }
 
+// ---- The head in two halves (nano_planes.cu)
+static bool head_read_planes(const HeadWeights& hw, const uint16_t* h, int T, float* logits, cudaStream_t st, std::string& err) {
+    const int K = hw.output.cols, N = hw.output.rows;
+    for (int m = 0; m < T; m += kNanoNarrowT)
+        if (!nano_planes_full(hw.output.d, h + (size_t) m * K, logits + (size_t) m * N, K, N, std::min(kNanoNarrowT, T - m), st)) {
+            err = "nano: reading the head's halves failed";
+            return false;
+        }
+    return true;
+}
+bool head_planes_wanted() { return nano_q8x_on() && nano_linear_mode() != 0; }
+bool head_planes_make(void* stream, HeadWeights& hw, std::string& err) {
+    QMat& q = hw.output;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    constexpr int kRows = 8192;   // a step: 26 MiB on the card (a copy of the whole head there, once freed, came back as a smaller buffer's memory)
+    std::unique_ptr<uint8_t[]> host;
+    void* c = nullptr;
+    const bool room = q && q.type == kGgufQ8_0 && q.row_bytes == (size_t) (q.cols / 32) * 34 && nano_planes_shape(q.cols, q.rows) &&
+                      (host.reset(new (std::nothrow) uint8_t[q.bytes()]), host != nullptr) && cudaMalloc(&c, kRows * q.row_bytes) == cudaSuccess &&
+                      cudaMemcpy(host.get(), q.d, q.bytes(), cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (!room) {
+        (void) cudaGetLastError();
+        if (c != nullptr) cudaFree(c);
+        std::fprintf(stderr, "strata nano: the output head stays in Q8_0 rows (another shape, or no memory to rearrange it): the drafter makes its own copy\n");
+        return true;
+    }
+    bool ok = true;
+    for (int r = 0; ok && r < q.rows; r += kRows) {
+        const int n = std::min(kRows, q.rows - r);
+        ok = cudaMemcpyAsync(c, host.get() + (size_t) r * q.row_bytes, (size_t) n * q.row_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+             nano_planes_make(c, const_cast<uint8_t*>(q.d), q.cols, q.rows, r, n, st) && cudaStreamSynchronize(st) == cudaSuccess;
+    }
+    cudaFree(c);
+    if (!ok) { err = "the output head could not be split into two halves"; return false; }
+    q.type = kHeadPlanes;
+    return true;
+}
+
 // ---- UP head matmul (nc_engine.cu:4713, 4870): nc_linear_f32 on the Q8_0 output, <= 6 rows per call
 bool head_logits(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t* h, const uint8_t* h_act_q8, int T,
                  float* logits, std::string& err) {
     if (!hw.output || T < 1) { err = "nano::head_logits: no output weight or T < 1"; return false; }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (hw.output.type == kHeadPlanes) return head_read_planes(hw, h, T, logits, st, err);
     // NANO: the Qwen4 head path - native_mmvq on the Q8_0 output, up to 8 rows a call, FP32 logits straight from the
     // kernel (h's q8_1 blocks quantized here; `h_act_q8`, UP's image, is not read)
     bool done = true;
@@ -873,6 +915,17 @@ bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const vo
                        float* logits, std::string& err) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int K = hw.output.cols, N = hw.output.rows;
+    if (hw.output.type == kHeadPlanes) {
+        for (int m = 0; m < T; m += kNanoNarrowT) {
+            const int mc = std::min(kNanoNarrowT, T - m);
+            if (s.lin_xq == nullptr || nano_planes_act_bytes(mc) > s.lin_xq_bytes ||
+                !nano_planes_upper(hw.output.d, h + (size_t) m * K, logits + (size_t) m * N, K, N, mc, s.lin_xq, st)) {
+                err = "nano::draft_head_logits: reading the head's upper half failed";
+                return false;
+            }
+        }
+        return true;
+    }
     for (int m = 0; m < T; m += kNanoNarrowT) {
         const int mc = std::min(kNanoNarrowT, T - m);
         if (s.lin_xq == nullptr || (size_t) mc * (size_t) (K / 32) * 36 > s.lin_xq_bytes) {

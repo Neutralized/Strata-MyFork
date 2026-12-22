@@ -46,6 +46,7 @@ namespace strata::nano {
 
 inline constexpr int kSplitLayer = 14;            ///< blocks [0, 14) on device 0, [14, 40) on device 1
 inline constexpr uint32_t kGgufF32 = 0, kGgufF16 = 1, kGgufQ8_0 = 8, kGgufBF16 = 30;
+inline constexpr uint32_t kHeadPlanes = 0x5038;   ///< not a GGUF type: Q8_0 rows in two halves (src/nano/nano_planes.cu); raw readers refuse it
 inline constexpr int kGdpFusedRows = kGdpQ + kGdpK + kGdpV + kGdpO + kGdpVHeads + kGdpBeta;   ///< 18528
 inline constexpr int kDsaFusedRows = kDsaQ + 2 * kDsaHeadDim + kIdxDim + kIdxHeads;           ///< 4740
 
@@ -147,7 +148,7 @@ struct HeadWeights {
     int device = 0;
     const float* hc_head_read = nullptr;    ///< hc_head_read.weight F32 [3] (UP d_readout_logit)
     const uint16_t* output_norm = nullptr;  ///< output_norm.weight bf16 [3072] (UP d_final_norm_w)
-    QMat output;                            ///< output.weight Q8_0 [262144 x 3072]
+    QMat output;                            ///< output.weight Q8_0 [262144 x 3072]; type kHeadPlanes: the same rows in two halves
 };
 
 /// token_embd.weight Q8_0 [262144 x 3072].
@@ -163,6 +164,7 @@ struct LoadOptions {
     int split_layer = kSplitLayer;
     std::string mtp_path;                   ///< the MTP GGUF ("" = no MTP block)
     bool embd_on_device = true;
+    bool head_planes = false;               ///< output.weight in two halves (head_planes_make)
 };
 
 /// Every device weight of the model, plus the open GGUF files (the mappings the host rows and experts point into).
