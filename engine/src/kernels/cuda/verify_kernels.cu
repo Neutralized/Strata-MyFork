@@ -15,6 +15,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/pdl.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -741,7 +742,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
 #pragma unroll 8
 #endif
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    s = lanes::lane_sum(s);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -761,9 +762,9 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int32_t tok = ids[row];
         *tok_dst = tok;
-        if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
+        if (probs != nullptr && out_p != nullptr) lanes::global_mem((volatile float*) out_p)[j] = probs[row];
         __threadfence_system();
-        if (out != nullptr) ((volatile int32_t*) out)[j] = tok;
+        if (out != nullptr) lanes::global_mem((volatile int32_t*) out)[j] = tok;
 #if defined(__HIPCC__)
         __threadfence_system();   // #697, as doorbell_publish_kernel: the store must not wait in the L2 for the stream's sync
 #endif
@@ -782,7 +783,7 @@ __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int
 
 // --pipeline-windows: the drafter's chain, teacher forced (see force_token)
 __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
-    const int32_t f = ((const volatile int32_t*) force)[j];
+    const int32_t f = lanes::global_mem((const volatile int32_t*) force)[j];
     if (f >= 0) *tok = f;
 }
 
@@ -996,7 +997,7 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 #pragma unroll 8
 #endif
     for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    s = lanes::lane_sum(s);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
     __threadfence();
     if (blockDim.x > 32) __syncthreads();
@@ -1004,7 +1005,12 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
     __threadfence();
     float tot = 0.0f;
+#if STRATA_LANE_OPS_AMD
+    for (int w = 0; w < 32; ++w)   // the other blocks' sums, behind the fence: this card only
+        tot += __int_as_float(__scoped_atomic_load_n((const STRATA_GLOBAL_MEM int*) &parts[w], __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+#else
     for (int w = 0; w < 32; ++w) tot += ((volatile const float*) parts)[w];
+#endif
     probs[row] = 1.0f / tot;
     rows[row].counter = 0;
 }
@@ -1081,7 +1087,17 @@ __global__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n,
     int bad = 0;
     for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x)
         bad |= (__float_as_uint(l[v]) & 0x7f800000u) == 0x7f800000u;
+#if STRATA_LANE_OPS_AMD
+    __shared__ uint32_t s_bad[8];   // 256 threads
+    const uint32_t any = __builtin_amdgcn_ballot_w32(bad != 0);
+    if ((threadIdx.x & 31) == 0) s_bad[threadIdx.x >> 5] = any;
+    lanes::lds_barrier();
+    if (threadIdx.x != 0) return;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) bad |= s_bad[w] != 0u;
+#else
     bad = __syncthreads_or(bad);
+#endif
     if (threadIdx.x == 0) flags[row * kNonfiniteBlocks + b] = bad ? 1u : 0u;
 }
 }  // namespace
@@ -2399,11 +2415,11 @@ __device__ __forceinline__ void bounded_wait(const volatile uint32_t* flag, uint
     constexpr unsigned long long kWddmCapNs = 1'200'000'000ull;
     const unsigned long long t0 = strata_now_ns();
 #endif
-    while (*flag < value) {
+    while (*lanes::global_mem(flag) < value) {
         strata_spin_pause();
 #if defined(__HIPCC__) && defined(_WIN32)
         if (strata_now_ns() - t0 > kWddmCapNs) {
-            *(volatile uint32_t*) err = 1u;
+            *lanes::global_mem((volatile uint32_t*) err) = 1u;
             break;
         }
 #endif
@@ -2414,7 +2430,7 @@ __global__ void wait_handoff_copy_i32_kernel(const volatile uint32_t* flag, uint
                                              const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) bounded_wait(flag, value, err);
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = lanes::global_mem(src)[i];
 }
 // block = row
 __global__ void wait_handoff_rows_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, float4* __restrict__ dst,

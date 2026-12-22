@@ -8,11 +8,13 @@
 // A warp takes bundles of 4 weight blocks (8 lanes a block, 4 weights a lane), NW warps stride over a row's bundles, ROWS rows a
 // block; U bundles are loaded before their arithmetic, so a thread keeps several loads in flight.
 #include "nano_kernels.cuh"
+#include "../kernels/cuda/lane_ops.cuh"
 
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::nano::nk {
+namespace lanes = strata::kernels::lanes;
 namespace {
 
 __device__ __forceinline__ float qx_bf(uint32_t bits16) { return __uint_as_float(bits16 << 16); }
@@ -31,11 +33,6 @@ __device__ __forceinline__ float qx_half(uint32_t bits16) {
     half h;
     __builtin_memcpy(&h, &r, 2);
     return __half2float(h);
-}
-__device__ __forceinline__ float qx_warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
-    return v;
 }
 
 struct QxOut {
@@ -96,22 +93,21 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
             }
         }
     }
-    __shared__ float part[NW][M][ROWS];
+    constexpr int P = lanes::pow2_ceil(M * ROWS), SH = lanes::tshift<P>();
+    __shared__ float part[NW][P];
+    float v[P] = {};
 #pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            const float s = qx_warp_sum(acc[m][r]);
-            if (lane == 0) part[w][m][r] = s;
-        }
-    __syncthreads();
+    for (int i = 0; i < M * ROWS; ++i) v[i] = acc[i / ROWS][i % ROWS];
+    const float mine = lanes::tsum<P>(v, lane);
+    if ((lane & ((1 << SH) - 1)) == 0) part[w][lane >> SH] = mine;
+    lanes::lds_barrier();
     const int e = threadIdx.x;
     if (e >= M * ROWS) return;
     const int m = e / ROWS, col = row0 + e % ROWS;
     if (col >= N) return;
-    float s = part[0][m][e % ROWS];
+    float s = part[0][e];
 #pragma unroll
-    for (int i = 1; i < NW; ++i) s += part[i][m][e % ROWS];
+    for (int i = 1; i < NW; ++i) s += part[i][e];
     if (out.act > 0.0f) {
         const float c = s > 0.0f ? out.act * tanhf(s * (1.0f / out.act)) : 0.0f;
         s = c * c;

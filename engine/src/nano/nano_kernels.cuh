@@ -219,6 +219,7 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv, int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr,
                             __nv_bfloat16* v_hist = nullptr, bool ro = false);
+void nano_gdp_rows_set(int rows);   ///< tests: the recurrence's value rows a warp, 2 or 4 (0: the default)
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log,
                        const float* dt_bias, float* ssm_state, __nv_bfloat16* out, int T, int n_heads, int dk, int dv,

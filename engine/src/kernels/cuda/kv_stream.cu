@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -61,29 +62,16 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     return r;
 }
 
-// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
-__device__ int block_scan(int v, int* warp_sums, int& total) {
+// How many threads before this one have v set, over the block (RT threads); `total`: how many of all.
+__device__ int block_scan(bool v, int* warp_sums, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    int x = v;
-    for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
-        if (lane >= o) x += y;
-    }
-    if (lane == 31) warp_sums[w] = x;
-    __syncthreads();
-    if (w == 0) {
-        int t = warp_sums[lane];
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
-            if (lane >= o) t += y;
-        }
-        warp_sums[lane] = t;
-    }
-    __syncthreads();
-    total = warp_sums[31];
-    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
-    __syncthreads();
-    return excl;
+    int all;
+    const int before = lanes::lane_count(v, lane, all);
+    if (lane == 0) warp_sums[w] = all;
+    lanes::lds_barrier();
+    const uint32_t t = lanes::lane_scan((uint32_t) warp_sums[lane], lane);   // (the caller's next barrier comes before the next scan)
+    total = (int) lanes::lane_read(t, 31);
+    return before + (w > 0 ? (int) lanes::lane_read(t, w - 1) : 0);
 }
 
 // Step 1 of a resolve for one block id `b`: a hit takes this epoch and its reference bit; a missing block is claimed
@@ -138,12 +126,11 @@ __device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const in
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
-        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        if (threadIdx.x == 0) s_cut = RT;   // (read in the step before, in front of its last barrier)
+        const int rank = block_scan(cand, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
-        __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
-        __syncthreads();
+        lanes::lds_barrier();
         const int cut = s_cut;
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
@@ -259,7 +246,7 @@ __global__ void __launch_bounds__(RT) resolve_nano_kernel(KvStreamMap m, const i
     __shared__ int s_nmiss, s_lookups;
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
-    __syncthreads();
+    lanes::lds_barrier();
     if (pos_d) pos = pos_d[0];
     const bool sparse = ids != nullptr && pos + T > topk;
     int lookups = 0;
