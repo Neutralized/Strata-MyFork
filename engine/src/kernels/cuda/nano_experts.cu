@@ -107,17 +107,16 @@ __device__ __forceinline__ uint16_t nx_16(float x, bool h16) {
     }
 
 // Lane `lane`'s part of one weight row times R activation rows (acc[m] += w . xr[m]): the row's blocks lane, lane + LANES, ..
-// The number format and R are template arguments: neither is tested in the inner loop, and for R <= 2 (nearly every group of a
-// decode window) a block's weights and all its activations are requested before the first of them is waited for.  R = 8 takes
-// the first `cnt` rows.  The products and the order of the fused adds are the same for every R.
+// The number format and R are template arguments: neither is tested in the inner loop.  A block's activations are requested before the
+// first of them is waited for: all of them for R <= 2 (nearly every group of a decode window), a word's R rows for more (registers).
+// The products and the order of the fused adds are the same for every R.
 template <bool H16, int R, int LANES>
-__device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr, int cnt, int lane,
-                                           int n_blocks, float* acc) {
+__device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr, int lane, int n_blocks, float* acc) {
     constexpr bool h16 = H16;
-    constexpr bool ahead = R <= 2;
+    constexpr int A = R <= 2 ? 4 : 1;   // the words requested together
     for (int blk = lane; blk < n_blocks; blk += LANES) {
-        uint4 xs[ahead ? R : 1][4];
-        if constexpr (ahead) {
+        uint4 xs[R][A];
+        if constexpr (A == 4) {
 #pragma unroll
             for (int m = 0; m < R; ++m)
 #pragma unroll
@@ -128,43 +127,33 @@ __device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr
         nx_load_block(wrow + (size_t) blk * kMxfp4BlockBytes, wd, sc_half);
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
+            if constexpr (A == 1) {
+                asm volatile("" ::: "memory");   // the scheduler would request the next words too: more registers than 12 waves have
+#pragma unroll
+                for (int m = 0; m < R; ++m) xs[m][0] = xr[m][(blk << 2) + u];
+            }
             const uint32_t p = wd[u];
             NX_DECODE8(p, sc_half)
 #pragma unroll
-            for (int m = 0; m < R; ++m) {
-                uint4 xv;
-                if constexpr (ahead) xv = xs[m][u];
-                else {
-                    if (m >= cnt) break;
-                    xv = xr[m][(blk << 2) + u];
-                }
-                NX_FMA8(acc[m], xv)
-            }
+            for (int m = 0; m < R; ++m) NX_FMA8(acc[m], xs[m][A == 4 ? u : 0])
         }
     }
 }
-template <bool H16, int LANES>
-__device__ __forceinline__ void nx_row_dots(nx_bytes wrow, const uint4* const* xr, int cnt, int lane,
-                                            int n_blocks, float* acc) {
-    if (cnt == 1) nx_row_dot<H16, 1, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
-    else if (cnt == 2) nx_row_dot<H16, 2, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
-    else nx_row_dot<H16, 8, LANES>(wrow, xr, cnt, lane, n_blocks, acc);
-}
-
-// The sums of acc[0 .. cnt) over the 2 O lanes of a row (cnt <= 8, the rest 0; `lane` within them), as many at once as there are entries:
-// store(m, sum) in one lane for each m.
-template <int P, int O, typename Store>
-__device__ __forceinline__ void nx_sums(float* acc, int cnt, int lane, Store&& store) {
-    constexpr int SH = lanes::tshift<P, 2 * O>();
-    const float s = lanes::tsum<P, O>(acc, lane);
-    if ((lane & ((1 << SH) - 1)) == 0 && (lane >> SH) < cnt) store(lane >> SH, s);
-}
-template <int O, typename Store>
-__device__ __forceinline__ void nx_row_sums(float* acc, int cnt, int lane, Store&& store) {
-    if (cnt == 1) nx_sums<1, O>(acc, cnt, lane, store);
-    else if (cnt == 2) nx_sums<2, O>(acc, cnt, lane, store);
-    else if (cnt <= 4) nx_sums<4, O>(acc, cnt, lane, store);
-    else nx_sums<8, O>(acc, cnt, lane, store);
+// One weight row times a chunk of cnt <= 8 activation rows (row(m)), 2 O lanes a row: store(m, sum) in one lane for each m.  Every size is
+// its own code: no test of cnt in the loop, and no registers for rows that are not there.
+template <bool H16, int R, int O, typename Row, typename Store>
+__device__ __forceinline__ void nx_chunk(nx_bytes wrow, int cnt, int lane, int n_blocks, Row&& row, Store&& store) {
+    if constexpr (R < 8) {
+        if (cnt != R) { nx_chunk<H16, R + 1, O>(wrow, cnt, lane, n_blocks, row, store); return; }
+    }
+    constexpr int P = lanes::pow2_ceil(R), SH = lanes::tshift<P, 2 * O>();
+    const uint4* xr[R];
+#pragma unroll
+    for (int m = 0; m < R; ++m) xr[m] = reinterpret_cast<const uint4*>(row(m));
+    float acc[P] = {};
+    nx_row_dot<H16, R, 2 * O>(wrow, xr, lane, n_blocks, acc);
+    const float s = lanes::tsum<P, O>(acc, lane);   // P sums at once
+    if ((lane & ((1 << SH) - 1)) == 0 && (lane >> SH) < R) store(lane >> SH, s);
 }
 
 // up: 16 rows a 128-thread block, 8 lanes a row (UP k_mxfp4_w1_act_grouped); a group's entries in chunks of 8
@@ -185,12 +174,7 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
     const nx_bytes wrow = (nx_bytes) grp_up[g] + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
-        const uint4* xr[8];
-#pragma unroll
-        for (int m = 0; m < 8; ++m) xr[m] = reinterpret_cast<const uint4*>(m < cnt ? x + (int64_t) ent_tok[m0 + m] * n_in : x);
-        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        nx_row_dots<H16, 8>(wrow, xr, cnt, sub_lane, n_blocks, acc);
-        nx_row_sums<4>(acc, cnt, sub_lane, [&](int m, float s) {
+        nx_chunk<H16, 1, 4>(wrow, cnt, sub_lane, n_blocks, [&](int m) { return x + (int64_t) ent_tok[m0 + m] * n_in; }, [&](int m, float s) {
             inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), H16);
         });
     }
@@ -216,12 +200,8 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
     const nx_bytes wrow = base + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
-        const uint4* xr[8];
-#pragma unroll
-        for (int m = 0; m < 8; ++m) xr[m] = reinterpret_cast<const uint4*>(inter + (int64_t) (m < cnt ? m0 + m : m0) * n_ff);
-        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        nx_row_dots<H16, 32>(wrow, xr, cnt, lane, n_blocks, acc);
-        nx_row_sums<16>(acc, cnt, lane, [&](int m, float s) { out[(int64_t) ent_dst[m0 + m] * n_out + row] = s; });
+        nx_chunk<H16, 1, 16>(wrow, cnt, lane, n_blocks, [&](int m) { return inter + (int64_t) (m0 + m) * n_ff; },
+                          [&](int m, float s) { out[(int64_t) ent_dst[m0 + m] * n_out + row] = s; });
     }
 }
 #undef NX_DECODE8

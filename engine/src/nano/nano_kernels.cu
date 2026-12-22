@@ -1581,13 +1581,14 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
 template <int M, bool H16>
 __global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W,
                                                            float* __restrict__ C, int N, int K) {
-    const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= N) return;
     constexpr int U = 8;
     const int K4 = K >> 2;
     const uint2* wr = reinterpret_cast<const uint2*>(W + (int64_t) row * K);
     float acc[M] = {};
-    for (int i = lane; i < K4; i += 32 * U) {
+    int i = threadIdx.x & 31;
+    for (; i < K4; i += 32 * U) {
         uint2 wv[U], av[U][M];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
@@ -1617,6 +1618,7 @@ __global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* 
     float v[P] = {};
 #pragma unroll
     for (int m = 0; m < M; ++m) v[m] = acc[m];
+    const int lane = i & 31;   // (from i, which is there anyway: one register less in the loop)
     const float s = lanes::tsum<P>(v, lane);
     const int m = lane >> SH;
     if ((lane & ((1 << SH) - 1)) == 0 && m < M) C[(int64_t) m * N + row] = s;
