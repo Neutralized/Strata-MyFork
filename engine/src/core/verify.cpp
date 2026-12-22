@@ -7619,7 +7619,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         const int64_t ptr_off = sz.ptr_off, start2_off = sz.start2_off;
         n->plan_i32 = sz.plan_i32;
         ok = ok && host((size_t) n->plan_i32 * 4, (void**) &n->plan_h, (void**) &n->plan_m) &&
-             dev(sz.plan, (void**) &n->plan_d) && cudaMemset(n->plan_d, 0, sz.plan) == cudaSuccess;
+             dev(sz.plan, (void**) &n->plan_d) && cudaMemsetAsync(n->plan_d, 0, sz.plan, cs_) == cudaSuccess;   // (on the stream that reads it: the default stream's clears may run later)
         if (ok) {
             n->counts_h = n->plan_h;                 n->counts_d = n->plan_d;
             n->start_h = n->plan_h + 4;              n->start_d = n->plan_d + 4;
@@ -7631,7 +7631,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         }
     }
     if (ok && head_here) {
-        ok = dev(sz.logits, (void**) &n->logits) && dev(sz.amax, &n->amax) && cudaMemset(n->amax, 0, sz.amax) == cudaSuccess;
+        ok = dev(sz.logits, (void**) &n->logits) && dev(sz.amax, &n->amax) && cudaMemsetAsync(n->amax, 0, sz.amax, cs_) == cudaSuccess;
         if (ok && h_out_ == nullptr) ok = mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_);
     }
     if (!ok) { err = "verify (nano): out of memory for the window's buffers"; nano_free(); return false; }
@@ -7687,7 +7687,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
     // sampler's scratch allocated now, with nothing in flight, not behind the first such window.
     if (head_here) {
         strata::kernels::SamplerParams sp;
-        if (cudaMemset(n->logits, 0, (size_t) kVocab * 4) != cudaSuccess) { err = "verify (nano): clearing the logits failed"; nano_free(); return false; }
+        if (cudaMemsetAsync(n->logits, 0, (size_t) kVocab * 4, cs_) != cudaSuccess) { err = "verify (nano): clearing the logits failed"; nano_free(); return false; }
         strata::kernels::sample_tokens(n->logits, 1, (int) n_vocab_, nullptr, 0, sp, m_out_, cs_);
     }
     strata::kernels::end_mark(n->end_m, 0, cs_);

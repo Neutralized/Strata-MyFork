@@ -4,6 +4,7 @@
 //   gguf_upload_bf16 (F32 -> bf16 RNE), gguf_upload_f32, gguf_upload_hc_mix_diag, gguf_load_gdp (conv -> bf16 split
 //   q / k / v), gguf_load_dsa, gguf_load_moe_dense_only, the trunk loop ~3600-3700 and the MTP block 3723+.
 #include "strata/nano/weights.hpp"
+#include "strata/nano/embed_head.hpp"
 #include "strata/nano/act16.hpp"
 #include "strata/nano/retention.hpp"
 
@@ -403,6 +404,10 @@ bool load_weights(const std::string& trunk_shard, const LoadOptions& opt, ModelW
         cudaSetDevice(w.devices[s]);
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) { err = std::string("upload: ") + cudaGetErrorString(e); return false; }
+    }
+    if (opt.head_planes) {
+        cudaSetDevice(w.devices[1]);
+        if (!head_planes_make(nullptr, w.head, err)) return false;
     }
     return true;
 }

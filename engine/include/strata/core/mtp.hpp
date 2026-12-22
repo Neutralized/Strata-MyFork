@@ -62,6 +62,9 @@ public:
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: returns `base_mib` (1000 MiB)
     /// for legacy Q2_0 packs and scales up by the extra expert bytes for larger native packs (e.g. ~1675 MiB for Q4_0 / IQ4_NL).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+#if defined(STRATA_NANO)
+    static bool nano_shares_head();   ///< Nano: the drafts read the upper half of the trunk's output head, not a copy (LoadOptions::head_planes)
+#endif
     bool native_experts() const { return native_experts_; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }

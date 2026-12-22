@@ -1,14 +1,19 @@
 // tests/nano/nano_bits_parity.cu - NemoChonk-Nano kernels that replace another one with the same bits: both run on the same random
-// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N.  Exit code 1 on a difference.
+// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only head,window,end,rest (some parts).  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 //   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
 //           over blocks against one block, and the end word: the host polls memory only and must never see the word before the data
+//   head:   the output head in two halves: read from both, the Q8_0 head's bits; the drafter's read of the upper half against the host.
+//           With --head GGUF --offset BYTES --h FILE also on a model's own head and activations
 #include "nano_kernels.cuh"
+#include "nano_planes.hpp"
 #include "strata/nano/state.hpp"
 #include "strata/nano/act16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/nano_experts.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/nano/f32_mid.hpp"
 #include "strata/platform/cpu_relax.hpp"
@@ -21,7 +26,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
@@ -93,8 +100,8 @@ static int window_experts() {
 }
 static int draft_prob() {
     namespace sk = strata::kernels; const int V = 262144; int bad = 0; double t[2] = {};
-    int32_t* id; float *p[2]; void *top, *amax; CK(cudaMalloc(&id, 16)); CK(cudaMalloc(&p[0], 16)); CK(cudaMalloc(&p[1], 16)); CK(cudaMalloc(&top, sk::row_top_prob_scratch_bytes(1))); CK(cudaMemset(top, 0, sk::row_top_prob_scratch_bytes(1)));
-    CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(1))); CK(cudaMemset(amax, 0, sk::argmax_rows_scratch_bytes(1)));
+    int32_t* id; float *p[2]; void *top, *amax; CK(cudaMalloc(&id, 16)); CK(cudaMalloc(&p[0], 16)); CK(cudaMalloc(&p[1], 16)); CK(cudaMalloc(&top, sk::row_top_prob_scratch_bytes(1))); CK(cudaMemsetAsync(top, 0, sk::row_top_prob_scratch_bytes(1), st));
+    CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(1))); CK(cudaMemsetAsync(amax, 0, sk::argmax_rows_scratch_bytes(1), st));
     size_t n = 0; float lo = 2.0f, hi = -1.0f;
     for (int r = 0; r < 24; ++r) {
         std::normal_distribution<float> nd(0.0f, r % 3 == 0 ? 1.0f : r % 3 == 1 ? 3.0f : 12.0f); std::vector<float> l((size_t) V); for (auto& x : l) x = nd(rng); if (r & 1) l[rng() % V] += 10.0f + (float) r;
@@ -120,7 +127,7 @@ static int end_word_graph(int dev, bool fenced) {
     CK(cudaHostAlloc((void**) &hs, (size_t) N * 4, fl)); CK(cudaHostGetDevicePointer((void**) &ds, hs, 0)); CK(cudaHostAlloc((void**) &ho, (size_t) N * 4, fl)); CK(cudaHostGetDevicePointer((void**) &dho, ho, 0));
     CK(cudaHostAlloc((void**) &wh, 256, fl)); CK(cudaHostGetDevicePointer((void**) &wd, wh, 0)); CK(cudaHostAlloc((void**) &ph, 256, fl)); CK(cudaHostGetDevicePointer((void**) &pd, ph, 0)); std::memset(wh, 0, 256); std::memset(ph, 0, 256);
     CK(cudaMalloc(&buf, (size_t) N * 4)); std::vector<float> l((size_t) V, 0.0f); l[7] = 1.0f; float* dl = (float*) up(l.data(), l.size() * 4); const int32_t seven = 7; int32_t* id = (int32_t*) up(&seven, 4);
-    float* prob; void *top, *amax; CK(cudaMalloc(&prob, 16)); CK(cudaMalloc(&top, sk::row_top_prob_scratch_bytes(1))); CK(cudaMemset(top, 0, sk::row_top_prob_scratch_bytes(1))); CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(R))); CK(cudaMemset(amax, 0, sk::argmax_rows_scratch_bytes(R)));
+    float* prob; void *top, *amax; CK(cudaMalloc(&prob, 16)); CK(cudaMalloc(&top, sk::row_top_prob_scratch_bytes(1))); CK(cudaMemsetAsync(top, 0, sk::row_top_prob_scratch_bytes(1), st)); CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(R))); CK(cudaMemsetAsync(amax, 0, sk::argmax_rows_scratch_bytes(R), st));
     cudaStream_t so = nullptr; float *obuf = nullptr, *odho = nullptr;
     if (other >= 0) { CK(cudaSetDevice(other)); CK(cudaStreamCreateWithFlags(&so, cudaStreamNonBlocking)); CK(cudaMalloc(&obuf, (size_t) N * 4)); CK(cudaHostGetDevicePointer((void**) &odho, ho, 0)); CK(cudaSetDevice(dev)); }
     cudaStream_t s2; float* buf2; CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking)); CK(cudaMalloc(&buf2, (size_t) N * 4)); uint32_t *fh, *fd, *eh, *ed; CK(cudaHostAlloc((void**) &fh, 256, fl)); CK(cudaHostGetDevicePointer((void**) &fd, fh, 0)); CK(cudaHostAlloc((void**) &eh, 256, fl)); CK(cudaHostGetDevicePointer((void**) &ed, eh, 0)); std::memset(fh, 0, 256); std::memset(eh, 0, 256);
@@ -138,7 +145,8 @@ static int end_word_graph(int dev, bool fenced) {
         (void) cudaStreamQuery(st); *(volatile uint32_t*) fh = 1; strata_store_fence();
         const auto t = C::now(); bool in = true; while (*(volatile uint32_t*) wh != (uint32_t) (i + 1)) { strata_cpu_pause(); if (secs(t) > (fenced ? 1.0 : 0.05)) { in = false; break; } }
         if (!in) { ++lost; CK(cudaStreamSynchronize(st)); continue; }
-        for (int r = 0; r < R; ++r) picks += ((volatile int32_t*) ph)[r] != peak;   // first: a late word would land during the long compare
+        int late[3]; for (int r = 0; r < R; ++r) { late[r] = ((volatile int32_t*) ph)[r]; picks += late[r] != peak; }   // first: a late word would land during the long compare
+        if (late[0] != peak || late[1] != peak || late[2] != peak) { const double d = secs(t); CK(cudaStreamSynchronize(st)); if (picks <= 36) std::printf("  window %d: picks %d %d %d, want %d; after the driver's wait %d %d %d; the word came after %.1f us\n", i, late[0], late[1], late[2], peak, ph[0], ph[1], ph[2], d * 1e6); }
         if (fenced && i % 8 == 5) CK(cudaMemcpyAsync(buf2, buf, (size_t) N * 4, cudaMemcpyDeviceToDevice, s2));
         int w = 0; for (int j = N; j-- > 0;) w += ho[j] != val(j); wrong += w != 0;
         if (fenced && i % 8 == 5) { ++n_dev; CK(cudaStreamSynchronize(s2)); CK(cudaMemcpy(back.data(), buf2, (size_t) N * 4, cudaMemcpyDeviceToHost)); w = 0; for (int j = 0; j < N; ++j) w += back[(size_t) j] != val(j); devs += w != 0; }
@@ -160,7 +168,7 @@ static int end_word() {
     float *h, *hd; uint32_t *wh, *wd; int32_t *ph, *pd; void *amax;
     CK(cudaHostAlloc((void**) &h, (size_t) N * 4, cudaHostAllocMapped | cudaHostAllocPortable)); CK(cudaHostGetDevicePointer((void**) &hd, h, 0));
     CK(cudaHostAlloc((void**) &wh, 256, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**) &wd, wh, 0)); CK(cudaHostAlloc((void**) &ph, 256, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**) &pd, ph, 0));
-    CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(R))); CK(cudaMemset(amax, 0, sk::argmax_rows_scratch_bytes(R))); std::memset(h, 0, (size_t) N * 4); std::memset(wh, 0, 256); std::memset(ph, 0, 256);
+    CK(cudaMalloc(&amax, sk::argmax_rows_scratch_bytes(R))); CK(cudaMemsetAsync(amax, 0, sk::argmax_rows_scratch_bytes(R), st)); std::memset(h, 0, (size_t) N * 4); std::memset(wh, 0, 256); std::memset(ph, 0, 256);
     std::vector<std::vector<float>> src; float *ds[8], *dl[8]; int32_t want[8][3];
     for (int k = 0; k < K; ++k) {
         std::vector<float> v((size_t) N); for (int i = 0; i < N; ++i) v[(size_t) i] = (float) (i + 1) * (k + 1); ds[k] = (float*) up(v.data(), v.size() * 4); src.push_back(v);
@@ -193,12 +201,84 @@ static int end_word() {
     bad += lost2 || wrong2; std::printf("draft words: %d steps, %d never came, %d with another token or probability\n", reps, lost2, wrong2);
     CK(cudaStreamSynchronize(st)); return bad;
 }
+// The whole output head's shape, 262,144 x 3,072.  Rows 1000..10999 are one row repeated (equal logits), row
+// 20000 has scale 0, rows 30000.. have -128 / 127 only, 40000.. scales near fp16's smallest.
+static int head_planes() {
+    const int K = 3072, N = 262144, TM = 8, NB = K / 32; int bad = 0; const size_t rb = (size_t) NB * 34;
+    std::vector<uint8_t> w(rb * N); uint64_t x = 88172645463325252ull; auto nx = [&] { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
+    for (int r = 0; r < N; ++r) for (int b = 0; b < NB; ++b) {
+        uint8_t* p = &w[r * rb + b * 34]; const uint16_t d = r == 20000 ? 0 : r >= 40000 && r < 40050 ? (uint16_t) (1 + nx() % 900) : (uint16_t) (0x0C00 + nx() % 0x0800); std::memcpy(p, &d, 2);
+        for (int j = 0; j < 32; j += 8) { const uint64_t v = nx(), u = nx(); for (int k = 0; k < 8; ++k) { int q = ((int) (int8_t) (v >> (8 * k)) + (int) (int8_t) (u >> (8 * k))) / 2; if (r >= 30000 && r < 30050) q = q < 0 ? -128 : 127; p[2 + j + k] = (uint8_t) (int8_t) q; } }
+    }
+    for (int r = 1001; r < 11000; ++r) std::memcpy(&w[r * rb], &w[1000 * rb], rb);
+    auto h2f = [](uint16_t h) { const int e = (h >> 10) & 31; const float m = (float) (h & 1023) / 1024.0f; const float v = e == 0 ? std::ldexp(m, -14) : std::ldexp(1.0f + m, e - 15); return h & 0x8000 ? -v : v; };
+    auto row = [&](int r, std::vector<float>& o, float g) { double n2 = 0; std::vector<float> v((size_t) K); for (int k = 0; k < K; ++k) { const uint8_t* p = &w[r * rb + (size_t) (k / 32) * 34]; uint16_t d; std::memcpy(&d, p, 2); v[(size_t) k] = h2f(d) * (float) (int8_t) p[2 + k % 32]; n2 += (double) v[(size_t) k] * v[(size_t) k]; } const float c = g / (float) std::sqrt(n2 / K + 1e-30); for (int k = 0; k < K; ++k) o[(size_t) k] += c * v[(size_t) k]; };
+    // the cases, 8 activation rows each: noise; noise + a little to much of some rows; the repeated row; zeros, one huge value, tiny values
+    std::normal_distribution<float> nd(0.0f, 1.0f); std::vector<std::vector<float>> cs; const char* nm[4] = {"noise", "peaked", "10,000 equal rows", "zero / single / tiny"};
+    for (int c = 0; c < 4; ++c) { std::vector<float> a((size_t) TM * K); for (int t = 0; t < TM; ++t) { std::vector<float> v((size_t) K); for (auto& y : v) y = nd(rng) * (c == 3 ? 0.0f : 1.0f); if (c == 1) for (int j = 0; j < 5; ++j) row((int) (nx() % N), v, 0.05f * (float) (t + 1) * (float) (j + 1)); if (c == 2) row(1000, v, 0.3f * (float) (t + 1));
+        if (c == 3 && t > 0) { if (t < 4) v[(size_t) (nx() % K)] = 100.0f * (float) t; else for (auto& y : v) y = nd(rng) * std::ldexp(1.0f, -14 - 2 * t); } std::copy(v.begin(), v.end(), a.begin() + (size_t) t * K); } cs.push_back(a); }
+    uint8_t* dw = (uint8_t*) up(w.data(), w.size()); float* lg; void* act; CK(cudaMalloc(&lg, (size_t) TM * N * 4)); CK(cudaMalloc(&act, nano_planes_act_bytes(TM)));
+    std::vector<std::vector<uint8_t>> ref; std::vector<uint16_t*> da; double tq[6] = {};
+    for (int f = 0; f < 2; ++f) for (auto& a : cs) { strata::nano::g_act_f16 = f != 0; std::vector<uint16_t> v(a.size()); for (size_t i = 0; i < a.size(); ++i) if (f) { const _Float16 y = (_Float16) a[i]; std::memcpy(&v[i], &y, 2); } else { uint32_t b; std::memcpy(&b, &a[i], 4); v[i] = (uint16_t) (b >> 16); }
+        da.push_back((uint16_t*) up(v.data(), v.size() * 2)); bad += !nano_q8x_linear((const bf*) da.back(), dw, K, N, TM, nullptr, lg, nullptr, st, 0.0f); ref.push_back(down(lg, (size_t) TM * N * 4)); }
+    strata::nano::g_act_f16 = true; for (int T = 1; T <= 5; ++T) tq[T] = us([&] { (void) nano_q8x_linear((const bf*) da[5], dw, K, N, T, nullptr, lg, nullptr, st, 0.0f); });
+    { void* c; CK(cudaMalloc(&c, (size_t) N * 3264)); CK(cudaMemcpyAsync(c, dw, (size_t) N * 3264, cudaMemcpyDeviceToDevice, st)); for (int r = 0; r < N; r += 100000) bad += !nano_planes_make((uint8_t*) c + (size_t) r * 3264, dw, K, N, r, std::min(100000, N - r), st); CK(cudaStreamSynchronize(st)); CK(cudaFree(c)); }
+    for (int f = 0; f < 2; ++f) for (int c = 0; c < 4; ++c) for (int T = 8; T >= 1; --T) { strata::nano::g_act_f16 = f != 0; const size_t i = (size_t) f * 4 + c; long long whole = 0; double worst = 0;
+        bad += !nano_planes_full(dw, da[i], lg, K, N, T, st); { const auto o = down(lg, (size_t) T * N * 4); for (size_t j = 0; j < o.size(); j += 4) whole += std::memcmp(&o[j], &ref[i][j], 4) != 0; }
+        bad += !nano_planes_upper(dw, da[i], lg, K, N, T, act, st); const auto o = down(lg, (size_t) T * N * 4); const auto av = down(da[i], (size_t) T * K * 2); const uint16_t* a = (const uint16_t*) av.data();
+        for (int t = 0; t < T; ++t) { std::vector<float> h((size_t) K), sc((size_t) NB); std::vector<int> q((size_t) K); for (int k = 0; k < K; ++k) { const uint16_t u = a[(size_t) t * K + k]; if (f) h[(size_t) k] = h2f(u); else { const uint32_t b = (uint32_t) u << 16; std::memcpy(&h[(size_t) k], &b, 4); } }
+            for (int b = 0; b < NB; ++b) { float m = 0; for (int k = 0; k < 32; ++k) m = std::max(m, std::fabs(h[(size_t) b * 32 + k])); sc[(size_t) b] = m * (1.0f / 127.0f); for (int k = 0; k < 32; ++k) q[(size_t) b * 32 + k] = m > 0 ? (int) std::nearbyintf(std::min(127.0f, std::max(-127.0f, h[(size_t) b * 32 + k] / sc[(size_t) b]))) : 0; }
+            for (int r : {0, 1, 999, 1000, 5000, 20000, 30001, 40003, 131071, 262142, 262143}) { double v = 0, m = 1e-30; for (int b = 0; b < NB; ++b) { const uint8_t* p = &w[r * rb + (size_t) b * 34]; uint16_t d; std::memcpy(&d, p, 2); int z = 0; for (int k = 0; k < 32; ++k) z += ((((int) (int8_t) p[2 + k]) & ~15) + 8) * q[(size_t) b * 32 + k]; const double y = (double) h2f(d) * sc[(size_t) b] * z; v += y; m += std::fabs(y); } const double e = std::fabs(v - (double) ((const float*) o.data())[(size_t) t * N + r]) / m; worst = e <= worst ? worst : std::isfinite(e) ? e : 1e30; } }
+        bad += whole != 0 || !(worst < 3e-6); std::printf("head %s %-20s T %d: both halves: %lld of %d logits differ; the upper half against the host: relative difference %.1e\n", f ? "fp16" : "bf16", nm[c], T, whole, T * N, worst); }
+    // a NaN or an infinity in the activations: a row of non-finite logits from both reads, the row beside it untouched
+    for (int f = 0; f < 2; ++f) for (int c = 0; c < 2; ++c) { strata::nano::g_act_f16 = f != 0; auto av = down(da[(size_t) f * 4], (size_t) 2 * K * 2); const uint16_t v = c ? (f ? 0x7C00 : 0x7F80) : (f ? 0x7E00 : 0x7FC0); std::memcpy(av.data() + 1717 * 2, &v, 2); uint16_t* x2 = (uint16_t*) up(av.data(), av.size()); int fin = 0, off = 0;
+        for (int k = 0; k < 2; ++k) { bad += !(k ? nano_planes_upper(dw, x2, lg, K, N, 2, act, st) : nano_planes_full(dw, x2, lg, K, N, 2, st)); const auto o = down(lg, (size_t) 2 * N * 4); const float* g = (const float*) o.data(); for (int r = 0; r < N; ++r) { fin += std::isfinite(g[r]) && r != 20000; off += k == 0 ? std::memcmp(&g[N + r], &ref[(size_t) f * 4][((size_t) N + r) * 4], 4) != 0 : !std::isfinite(g[N + r]); } }
+        bad += fin || off; std::printf("head %s with %s in the activations: %d finite logits in its row, %d wrong ones beside it\n", f ? "fp16" : "bf16", c ? "an infinity" : "a NaN", fin, off); CK(cudaFree(x2)); }
+    // an odd number of rows
+    { const int M = 32771; uint8_t *q = (uint8_t*) up(w.data(), rb * M), *z; CK(cudaMalloc(&z, rb * M)); bad += !nano_planes_make(q, z, K, M, 0, M, st); strata::nano::g_act_f16 = true; bad += !nano_planes_full(z, da[4], lg, K, M, 3, st); const auto o = down(lg, (size_t) 3 * M * 4); long long d = 0; for (int t = 0; t < 3; ++t) for (int r = 0; r < M; ++r) d += std::memcmp(&o[((size_t) t * M + r) * 4], &ref[4][((size_t) t * N + r) * 4], 4) != 0; bad += d != 0; std::printf("head with %d rows: %lld logits differ\n", M, d); CK(cudaFree(q)); CK(cudaFree(z)); }
+    strata::nano::g_act_f16 = true; for (int T = 1; T <= 5; ++T) std::printf("head T %d: Q8_0 head %.0f us -> both halves %.0f us; the upper half %.0f us\n", T, tq[T], us([&] { (void) nano_planes_full(dw, da[5], lg, K, N, T, st); }), us([&] { (void) nano_planes_upper(dw, da[5], lg, K, N, T, act, st); }));
+    strata::nano::g_act_f16 = false; CK(cudaStreamSynchronize(st)); for (auto* p : da) CK(cudaFree(p)); for (void* p : {(void*) dw, (void*) lg, act}) CK(cudaFree(p));
+    return bad;
+}
+
+// A model's own head and activations: the drafts' choices from the upper half against those from a Q4_0 copy, both against the whole head.
+// --head GGUF --offset BYTES (output.weight, Q8_0 262,144 x 3,072) --h FILE (fp16 rows of 3,072)
+static int head_real(const char* gguf, long long off, const char* hf) {
+    const int K = 3072, N = 262144; int bad = 0; const size_t wb = (size_t) N * 3264; std::vector<uint8_t> w(wb); std::vector<uint16_t> h;
+    if (std::FILE* f = std::fopen(gguf, "rb")) { _fseeki64(f, off, SEEK_SET); if (std::fread(w.data(), 1, wb, f) != wb) return 1; std::fclose(f); } else return 1;
+    if (std::FILE* f = std::fopen(hf, "rb")) { _fseeki64(f, 0, SEEK_END); h.resize((size_t) _ftelli64(f) / 2); _fseeki64(f, 0, SEEK_SET); if (std::fread(h.data(), 2, h.size(), f) != h.size()) return 1; std::fclose(f); } else return 1;
+    const int R = (int) (h.size() / K); auto h2f = [](uint16_t v) { _Float16 y; std::memcpy(&y, &v, 2); return (float) y; };
+    std::vector<uint8_t> w4((size_t) N * 96 * 18); for (size_t b = 0; b < (size_t) N * 96; ++b) { const uint8_t* p = &w[b * 34]; uint16_t d; std::memcpy(&d, p, 2); float v[32], mx = 0, am = 0; for (int k = 0; k < 32; ++k) { v[k] = h2f(d) * (float) (int8_t) p[2 + k]; if (std::fabs(v[k]) > am) { am = std::fabs(v[k]); mx = v[k]; } }   // quantize_row_q4_0_ref
+        const float e = mx / -8.0f, ie = e != 0.0f ? 1.0f / e : 0.0f; const _Float16 eh = (_Float16) e; std::memcpy(&w4[b * 18], &eh, 2); for (int k = 0; k < 16; ++k) { const int x0 = std::min(15, (int) (int8_t) (v[k] * ie + 8.5f)), x1 = std::min(15, (int) (int8_t) (v[k + 16] * ie + 8.5f)); w4[b * 18 + 2 + k] = (uint8_t) (x0 | x1 << 4); } }
+    uint8_t *dw = (uint8_t*) up(w.data(), wb), *dq = (uint8_t*) up(w4.data(), w4.size()); uint16_t* dh = (uint16_t*) up(h.data(), h.size() * 2); strata::nano::g_act_f16 = true;
+    float *l8, *lg; void* act; CK(cudaMalloc(&l8, (size_t) 8 * N * 4)); CK(cudaMalloc(&lg, (size_t) 8 * N * 4)); CK(cudaMalloc(&act, 8 * 96 * 36)); std::vector<std::vector<uint8_t>> ref; double t[3] = {};
+    const auto run = [&](int k, int a, int T) { const uint16_t* x = dh + (size_t) a * K; if (k == 0) return nano_planes_full(dw, x, l8, K, N, T, st); if (k == 1) return nano_planes_upper(dw, x, lg, K, N, T, act, st); nano_quant_q8_1((const bf*) x, act, T, K, st); strata::kernels::native_mmvq(2, dq, act, lg, K, N, T, st); return true; };
+    for (int a = 0; a + 8 <= R; a += 8) { bad += !nano_q8x_linear((const bf*) (dh + (size_t) a * K), dw, K, N, 8, nullptr, l8, nullptr, st, 0.0f); ref.push_back(down(l8, (size_t) 8 * N * 4)); }
+    { void* c; CK(cudaMalloc(&c, (size_t) N * 3264)); CK(cudaMemcpyAsync(c, dw, (size_t) N * 3264, cudaMemcpyDeviceToDevice, st)); for (int r = 0; r < N; r += 100000) bad += !nano_planes_make((uint8_t*) c + (size_t) r * 3264, dw, K, N, r, std::min(100000, N - r), st); CK(cudaStreamSynchronize(st)); CK(cudaFree(c)); } long long wrong = 0; int n = 0; int same[3] = {}, over[3] = {}, agree[3] = {}; double dp[3] = {}, own[3] = {};
+    for (int a = 0; a + 8 <= R; a += 8) { bad += !run(0, a, 8); const auto z = down(l8, (size_t) 8 * N * 4); const float* p0 = (const float*) ref[(size_t) a / 8].data(); for (size_t j = 0; j < (size_t) 8 * N; ++j) wrong += std::memcmp(z.data() + j * 4, p0 + j, 4) != 0;
+        for (int k = 1; k < 3; ++k) { bad += !run(k, a, 8); const auto y = down(lg, (size_t) 8 * N * 4); for (int i = 0; i < 8; ++i) { const float *p = p0 + (size_t) i * N, *q = (const float*) y.data() + (size_t) i * N; const int tp = (int) (std::max_element(p, p + N) - p), tq = (int) (std::max_element(q, q + N) - q); double sp = 0, sq = 0; for (int r = 0; r < N; ++r) { sp += std::exp((double) p[r] - p[tp]); sq += std::exp((double) q[r] - q[tq]); } const double pq = 1 / sq, pt = std::exp((double) p[tq] - p[tp]) / sp; same[k] += tp == tq; over[k] += pq >= 0.5; agree[k] += (pq >= 0.5) == (1 / sp >= 0.5); dp[k] += std::fabs(pq - pt); own[k] += pt; n += k == 1; } } }
+    bad += wrong != 0; std::printf("head real: %d rows, both halves: %lld logits with other bits\n", n, wrong);
+    for (int k = 1; k < 3; ++k) std::printf("head real, drafts from %s: the whole head's top token in %d, its probability there %.4f on average; own probability off by %.4f; %d at 0.5 or more, the same side of 0.5 in %d\n", k == 1 ? "the upper half" : "a Q4_0 copy   ", same[k], own[k] / n, dp[k] / n, over[k], agree[k]);
+    for (int k = 0; k < 3; ++k) { CK(cudaDeviceSynchronize()); const auto t0 = std::chrono::steady_clock::now(); for (int a = 0; a < 560; ++a) (void) run(k, a % R, 1); CK(cudaStreamSynchronize(st)); t[k] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 560; }
+    std::printf("head real T 1: both halves %.0f us; the drafts' read: a Q4_0 copy %.0f us -> the upper half %.0f us\n", t[0], t[2], t[1]);
+    strata::nano::g_act_f16 = false; for (void* p : {(void*) dw, (void*) dq, (void*) dh, (void*) lg, (void*) l8, act}) CK(cudaFree(p)); return bad;
+}
 int main(int argc, char** argv) {
-    int dev = 1, bad = 0;
-    for (int i = 1; i + 1 < argc; i += 2) if (!std::strcmp(argv[i], "--dev")) dev = std::atoi(argv[i + 1]);
+    int dev = 1, bad = 0; std::string only = "head,window,end,rest"; const char *hg = nullptr, *hh = nullptr; long long ho = 0;
+    for (int i = 1; i + 1 < argc; i += 2) if (!std::strcmp(argv[i], "--dev")) dev = std::atoi(argv[i + 1]); else if (!std::strcmp(argv[i], "--only")) only = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--head")) hg = argv[i + 1]; else if (!std::strcmp(argv[i], "--offset")) ho = std::atoll(argv[i + 1]); else if (!std::strcmp(argv[i], "--h")) hh = argv[i + 1];
+    auto part = [&](const char* p) { return only.find(p) != std::string::npos; };
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    bad += window_experts(); bad += draft_prob(); bad += end_word(); bad += end_word_graph(dev, true); (void) end_word_graph(dev, false);
+    if (part("head")) bad += head_planes();
+    if (hg != nullptr && hh != nullptr) bad += head_real(hg, ho, hh);
+    if (part("window")) { bad += window_experts(); bad += draft_prob(); }
+    if (part("end")) { bad += end_word(); bad += end_word_graph(dev, true); (void) end_word_graph(dev, false); }
+    if (!part("rest")) {
+        if (!part("head") && !part("window") && !part("end") && hg == nullptr) { std::printf("--only %s: no such part\n", only.c_str()); bad = 1; }
+        std::printf(bad ? "FAILED\n" : "ALL SAME BITS\n");
+        return bad != 0;
+    }
     {
         const int d[3] = {3072, 9216, 4608}, tot = 16896, TM = 4096;
         const auto hs = rnd((size_t) tot * 3, 1.0f);

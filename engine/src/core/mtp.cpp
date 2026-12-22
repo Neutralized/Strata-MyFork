@@ -214,12 +214,15 @@ MtpDrafter::~MtpDrafter() {
     (void) cudaGetLastError();
 }
 
+bool MtpDrafter::nano_shares_head() { return strata::nano::head_planes_wanted() && nano_draft_head_type() == 2; }
+
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     // row 40's experts (2 x 512 x 4096 x 768 MXFP4 = 1632 MiB), the DSA cache (1280 B a cell: 320 MiB at 262144),
     // the scratch, the runner and the head's logits
     (void) rt_dir;
-    // + the drafts' head copy (STRATA_NANO_DRAFT_HEAD, default Q4_0: 432 MiB), so the split walk prices it
-    const int ht = nano_draft_head_type();
+    // + the drafts' head copy (STRATA_NANO_DRAFT_HEAD, default Q4_0: 432 MiB), so the split walk prices it; none when they read the trunk's rows
+    const strata::nano::ModelWeights* w = strata::nano::program_weights();
+    const int ht = (w != nullptr ? w->head.output.type == strata::nano::kHeadPlanes : nano_shares_head()) ? 0 : nano_draft_head_type();
     const int64_t hq_mib = ht == 2 ? ((int64_t) strata::nano::kVocab * (strata::nano::kHidden / 32) * 18 + (1 << 20) - 1) >> 20
                          : ht == 6 ? ((int64_t) strata::nano::kVocab * (strata::nano::kHidden / 32) * 22 + (1 << 20) - 1) >> 20 : 0;
     return std::max<int64_t>(base_mib, 2300 + hq_mib);
@@ -390,7 +393,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             (void) cudaGetLastError();
             return fail("mtp (nano): the draft block's DSA cache (" + std::to_string((kb + vb + ib) >> 20) + " MiB) does not fit");
         }
-        (void) cudaMemset(n->dsa_block, 0, kb + vb + ib);
+        (void) cudaMemsetAsync(n->dsa_block, 0, kb + vb + ib, cs_);
         vram_ += kb + vb + ib;
         uint8_t* b = static_cast<uint8_t*>(n->dsa_block);
         n->dsa.k = reinterpret_cast<uint16_t*>(b);
@@ -409,21 +412,25 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               dev(16, (void**) &n->prob) && dev(R * kNanoH * 4, (void**) &n->emb_f) && dev(R * kNanoRowBytes, (void**) &n->emb) &&
               dev(MT * kNanoRowBytes, (void**) &n->hwin) && dev(kNanoRowBytes, (void**) &n->hin) &&
               dev(MT * kNanoRowBytes, (void**) &n->hout) && dev((size_t) kVocab * 4, (void**) &n->logits) && dev(ab, &n->amax) && dev(tb, &n->top);
-    if (ok) ok = cudaMemset(n->amax, 0, ab) == cudaSuccess && cudaMemset(n->top, 0, tb) == cudaSuccess && cudaMemset(n->hwin, 0, MT * kNanoRowBytes) == cudaSuccess &&
-                 cudaMemset(n->tok, 0, R * 4) == cudaSuccess;
+    if (ok) ok = cudaMemsetAsync(n->amax, 0, ab, cs_) == cudaSuccess && cudaMemsetAsync(n->top, 0, tb, cs_) == cudaSuccess && cudaMemsetAsync(n->hwin, 0, MT * kNanoRowBytes, cs_) == cudaSuccess &&
+                 cudaMemsetAsync(n->tok, 0, R * 4, cs_) == cudaSuccess;
     if (!ok) return fail("mtp (nano): out of memory for the drafter's buffers");
     head_logits_ = n->logits;
     // ---- HQ: the drafts' lower-bit head copy (STRATA_NANO_DRAFT_HEAD; shared drafters read the owner's)
     if (shared != nullptr) {
         n->dhead = shared->nano_->dhead;
         n->dhead_type = shared->nano_->dhead_type;
+    } else if (n->head->output.type == strata::nano::kHeadPlanes) {   // the upper half of the trunk's own rows
+        n->dhead = n->head->output.d;
+        n->dhead_type = 2;
+        if (cudaMemsetAsync(n->hout, 0, MT * kNanoRowBytes, cs_) != cudaSuccess) return fail("mtp (nano): clearing the drafter's buffers failed");
     } else if (const int ht = nano_draft_head_type(); ht != 0) {
         // any failure here falls back to the trunk's Q8_0 head (the engine starts; only the drafts' speed differs)
         const char* hname = ht == 2 ? "Q4_0" : "Q5_0";
         const size_t hb = draft_head_bytes(*n->head, ht);
         void* p = nullptr;
         std::string why;
-        if (cudaMemset(n->hout, 0, MT * kNanoRowBytes) != cudaSuccess) return fail("mtp (nano): clearing the drafter's buffers failed");   // finite rows for the trial read
+        if (cudaMemsetAsync(n->hout, 0, MT * kNanoRowBytes, cs_) != cudaSuccess) return fail("mtp (nano): clearing the drafter's buffers failed");   // finite rows for the trial read
         const char* ft = std::getenv("STRATA_NANO_DRAFT_HEAD_FAILTEST");   // test only: =1 the allocation fails, =2 the make fails
         if (hb == 0) why = "the head's shape does not take this type";
         else if ((ft != nullptr && ft[0] == '1') || cudaMalloc(&p, hb) != cudaSuccess) {
@@ -473,12 +480,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (e1) cudaEventDestroy(e1);
             (void) cudaGetLastError();
             std::fprintf(stderr, "strata mtp (nano): DRAFT_HEAD_BENCH head read per draft step (T=1, idle card): Q8_0 %.3f ms, %s %.3f ms\n",
-                         ms_q8, ht == 2 ? "Q4_0" : "Q5_0", ms_dh);
+                         ms_q8, n->dhead == n->head->output.d ? "upper half" : ht == 2 ? "Q4_0" : "Q5_0", ms_dh);
         }
     }
 
     std::fprintf(stderr, "strata mtp (nano): drafter head %s, %.0f MiB read per draft step (STRATA_NANO_DRAFT_HEAD; trunk head Q8_0 %.0f MiB)%s\n",
-                 n->dhead == nullptr ? "Q8_0 (the trunk's)" : n->dhead_type == 2 ? "Q4_0 copy" : "Q5_0 copy",
+                 n->dhead == nullptr ? "Q8_0 (the trunk's)" : n->dhead == n->head->output.d ? "= the upper half of the trunk's" : n->dhead_type == 2 ? "Q4_0 copy" : "Q5_0 copy",
                  (double) (n->dhead == nullptr ? n->head->output.bytes() : draft_head_bytes(*n->head, n->dhead_type)) / 1048576.0,
                  (double) n->head->output.bytes() / 1048576.0, n->dhead != nullptr && shared != nullptr ? " (shared)" : "");
     // mapped staging (the Qwen drafter's names): tokens, outputs, probabilities, {a, 0}, forced tokens, positions

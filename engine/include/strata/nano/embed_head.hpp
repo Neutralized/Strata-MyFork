@@ -33,12 +33,20 @@ bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::stri
 bool head_logits(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t* h, const uint8_t* h_act_q8, int T,
                  float* logits, std::string& err);
 
+/// The head in two halves (src/nano/nano_planes.cu): the same bytes in another order, so the drafts read the upper 4 bits of the
+/// trunk's rows and need no copy.  head_logits reads both halves: the Q8_0 head's own bits.
+bool head_planes_wanted();                      ///< the decode's Q8_0 linears are nano_q8x's (whose arithmetic the halves repeat)
+/// Rearranges hw.output (through host memory); hw.output.type becomes kHeadPlanes.  Once, at load.  Without room for that
+/// the rows stay Q8_0 and the drafter makes its own copy.  false: the rows are damaged.
+bool head_planes_make(void* stream, HeadWeights& hw, std::string& err);
+
 /// HQ (STRATA_NANO_DRAFT_HEAD): the drafter's own lower-bit copy of output.weight, made on the device from the Q8_0
 /// rows (ggml's Q4_0 / Q5_0 reference rounding of the dequantized values).  type: GGML 2 (Q4_0) or 6 (Q5_0).
 /// draft_head_bytes: 0 when the type is not supported.  Only the drafts read the copy; the trunk's head is unchanged.
 size_t draft_head_bytes(const HeadWeights& hw, int type);
 bool draft_head_make(void* stream, const HeadWeights& hw, int type, void* dst, std::string& err);
-/// head_logits on the copy: h's q8_1 blocks into s.lin_xq, native_mmvq(type).  Enqueue-only, graph-capturable.
+/// head_logits on the copy: h's q8_1 blocks into s.lin_xq, native_mmvq(type).  Enqueue-only, graph-capturable.  A head in two
+/// halves needs no copy: `w` is not read, the activations go to s.lin_xq.
 bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const void* w, int type, const uint16_t* h, int T,
                        float* logits, std::string& err);
 
