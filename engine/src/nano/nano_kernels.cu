@@ -2573,11 +2573,12 @@ __global__ void k_gdp_recurrence_128x8(
 __device__ __forceinline__ float gdp_gate(const __nv_bfloat16* p, int64_t i, unsigned f32) {
     return (f32 & 1u) ? reinterpret_cast<const float*>(p)[i] : nc_bf16_to_f32_dev(p[i]);
 }
-// The GDP recurrence without a barrier or local memory: a warp owns kGdpRows of a head's dv value rows, a lane 4 consecutive dk elements of
-// each.  A step's norms (three reflectors, q) and a reflector's kGdpRows products are summed over the warp together.
-constexpr int kGdpRows = 4;   // 2 or 4 (a power of two that divides 8: a block has 8 rows)
-template <bool OUT>   // false (a commit): the state only, neither q nor out is touched
-__global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
+// The GDP recurrence without a barrier or local memory: a warp owns R (2 or 4: a block has 8) of a head's dv value rows, a lane 4 consecutive
+// dk elements of each.  A step's norms (three reflectors, q) and a reflector's R products are summed over the warp together, and all of a
+// step's inputs are requested before the first is waited for.  FMT: the format flags as a constant, without ssm_hist; -1: f32 and ssm_hist.
+constexpr int kGdpRows = 4;
+template <int R, int FMT, bool OUT>   // OUT false (a commit): the state only, neither q nor out is touched
+__global__ void __launch_bounds__(256 / R) k_gdp_recurrence_warp128x8(
     const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
     const __nv_bfloat16* __restrict__ k,          // [T, H, 3, 128] or [T, 3, H, 128]
     const __nv_bfloat16* __restrict__ v,          // [T, H, 3, dv] or [T, 3, H, dv]
@@ -2589,7 +2590,9 @@ __global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
     __nv_bfloat16* __restrict__ out,              // [T, H, dv]
     int T, int H, int dv, float decay_lower_bound,
     float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32) {   // NANO: ro = state not written; f32: 1 = decay / beta are F32, 2 = out is F32, 4 = q / k / v are fp16
-    constexpr int R = kGdpRows, HH = 3, SH = lanes::tshift<4>(), SR = lanes::tshift<R>();
+    constexpr int HH = 3, SH = lanes::tshift<4>(), SR = lanes::tshift<R>();
+    const unsigned fmt = FMT >= 0 ? (unsigned) FMT : f32;
+    const bool h16 = (fmt & 4u) != 0;
     const int h    = blockIdx.x;
     const int lane = threadIdx.x & 31;   // 0..31: each lane owns 4 consecutive dk elems
     const int dv0  = blockIdx.y * 8 + (threadIdx.x >> 5) * R;
@@ -2602,32 +2605,35 @@ __global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
     const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
     const float bias_h    = dt_bias[h];
     const float q_scale   = rsqrtf(128.0f);
+    const int64_t kh0 = hh_outer ? h : (int64_t)h * HH, kh_step = hh_outer ? H : 1;   // k, v, beta: a step's reflectors
 
     for (int t = 0; t < T; ++t) {
-        const float d_in = gdp_gate(decay_raw, (int64_t)t * H + h, f32) + bias_h;
+        const float d_raw = gdp_gate(decay_raw, (int64_t)t * H + h, fmt);
+        uint2 xb[HH + 1];   // the step's vectors: reflectors 0 .. 2, then q
+        uint32_t vb[HH][R / 2];
+        float b_raw[HH];
+        #pragma unroll
+        for (int hh = 0; hh < HH; ++hh) {
+            const int64_t kh_idx = (int64_t)t * HH * H + kh0 + hh * kh_step;
+            xb[hh] = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
+            b_raw[hh] = gdp_gate(beta_raw, kh_idx, fmt);
+            const uint32_t* vp = reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0);
+            #pragma unroll
+            for (int r = 0; r < R / 2; ++r) vb[hh][r] = vp[r];
+        }
+        if constexpr (OUT) xb[HH] = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
+
+        const float d_in = d_raw + bias_h;
         const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
         #pragma unroll
         for (int r = 0; r < R; ++r) { s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f; }
 
-        // the step's vectors: reflectors 0 .. 2, then q
-        int64_t kh_idx[HH];
         float4 x[HH + 1];
         float nsq[HH + 1];
+        nsq[HH] = 0.0f;
         #pragma unroll
-        for (int hh = 0; hh <= HH; ++hh) {
-            const __nv_bfloat16* row = q;
-            if (hh < HH) {
-                kh_idx[hh] = hh_outer ? (((int64_t)t * HH + hh) * H + h) : ((((int64_t)t * H + h) * HH) + hh);
-                row = k + kh_idx[hh] * 128;
-            } else if constexpr (OUT) {
-                row = q + ((int64_t)t * H + h) * 128;
-            } else {
-                nsq[HH] = 0.0f;
-                break;
-            }
-            const uint2 b = reinterpret_cast<const uint2*>(row)[lane];
-            const float2 x01 = nano_ld162(b.x, (f32 & 4u) != 0);
-            const float2 x23 = nano_ld162(b.y, (f32 & 4u) != 0);
+        for (int hh = 0; hh < HH + (OUT ? 1 : 0); ++hh) {
+            const float2 x01 = nano_ld162(xb[hh].x, h16), x23 = nano_ld162(xb[hh].y, h16);
             x[hh] = make_float4(x01.x, x01.y, x23.x, x23.y);
             nsq[hh] = x01.x * x01.x + x01.y * x01.y + x23.x * x23.x + x23.y * x23.y;
         }
@@ -2641,11 +2647,10 @@ __global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
             #pragma unroll
             for (int r = 0; r < R; ++r) kv[r] = s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw;
             const float kvs = lanes::tsum<R>(kv, lane);
-            const float beta_f = d_sigmoid(gdp_gate(beta_raw, kh_idx[hh], f32));
-            const uint32_t* vp = reinterpret_cast<const uint32_t*>(v + kh_idx[hh] * dv + dv0);
+            const float beta_f = d_sigmoid(b_raw[hh]);
             #pragma unroll
             for (int r = 0; r < R; r += 2) {
-                const float2 vf = nano_ld162(vp[r >> 1], (f32 & 4u) != 0);
+                const float2 vf = nano_ld162(vb[hh][r >> 1], h16);
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     const float d = ((i ? vf.y : vf.x) - lanes::lane_read(kvs, (r + i) << SR)) * beta_f;
@@ -2664,11 +2669,11 @@ __global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
             const float ov = lanes::tsum<R>(o, lane);
             if ((lane & ((1 << SR) - 1)) == 0) {
                 const int64_t at = ((int64_t)t * H + h) * dv + dv0 + (lane >> SR);
-                if (f32 & 2u) reinterpret_cast<float*>(out)[at] = ov;
+                if (fmt & 2u) reinterpret_cast<float*>(out)[at] = ov;
                 else out[at] = nc_f32_to_bf16_dev(ov);
             }
         }
-        if (ssm_hist != nullptr) {
+        if (FMT < 0 && ssm_hist != nullptr) {
             float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
             #pragma unroll
             for (int r = 0; r < R; ++r) hist4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
@@ -2679,6 +2684,8 @@ __global__ void __launch_bounds__(256 / kGdpRows) k_gdp_recurrence_warp128x8(
     #pragma unroll
     for (int r = 0; r < R; ++r) head_state4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
 }
+int g_nano_gdp_rows = kGdpRows;
+void nano_gdp_rows_set(int rows) { g_nano_gdp_rows = rows == 2 || rows == 4 ? rows : kGdpRows; }
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
@@ -2693,12 +2700,17 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
     if (dk == 128 && (dv & 7) == 0 && n_hh == 3 && aligned) {
-        ncpdl::launch(out != nullptr ? k_gdp_recurrence_warp128x8<true> : k_gdp_recurrence_warp128x8<false>, grid, dim3(256 / kGdpRows), 0, stream,
-            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32);
+        auto go = [&]<int R>(std::integral_constant<int, R>) {   // the formats of a window and of its commit (f32_mid.hpp) as constants
+            ncpdl::launch(out == nullptr ? (ssm_hist == nullptr && (f32 & 5u) == 5u ? k_gdp_recurrence_warp128x8<R, 5, false> : k_gdp_recurrence_warp128x8<R, -1, false>)
+                                         : (ssm_hist == nullptr && f32 == 7u ? k_gdp_recurrence_warp128x8<R, 7, true> : k_gdp_recurrence_warp128x8<R, -1, true>),
+                grid, dim3(256 / R), 0, stream, q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
+                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32);
+        };
+        if (g_nano_gdp_rows == 2) go(std::integral_constant<int, 2>{});
+        else go(std::integral_constant<int, 4>{});
         return;
     }
-    if (f32 || out == nullptr) { std::fprintf(stderr, "[nano] FATAL: F32 gates and a commit need the aligned GDP kernel\n"); std::abort(); }
+    if (f32 || out == nullptr || dk != 128 || dv != 64) { std::fprintf(stderr, "[nano] FATAL: this GDP shape, F32 gates and a commit need the aligned kernel\n"); std::abort(); }
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
         decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro);
