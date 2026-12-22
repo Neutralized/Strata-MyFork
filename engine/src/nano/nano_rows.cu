@@ -15,7 +15,8 @@ __global__ void k_place_rows(const uint4* __restrict__ packed, const int32_t* __
 bool place_rows(const void* packed, const int32_t* dst, void* out, int64_t rows, int row_floats, void* stream) {
     if (rows <= 0) return true;
     if (row_floats <= 0 || row_floats % 4 != 0) return false;
+    if (cudaPeekAtLastError() == cudaErrorNotReady) (void) cudaGetLastError();   // a query's answer, not a failure
     k_place_rows<<<(unsigned) rows, kLanes, 0, (cudaStream_t) stream>>>((const uint4*) packed, dst, (uint4*) out, row_floats / 4);
-    return true;   // (a launch error stays with the caller's cudaGetLastError)
+    return cudaPeekAtLastError() == cudaSuccess;   // the caller reads the error
 }
 }  // namespace strata::nano

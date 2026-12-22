@@ -11859,9 +11859,16 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
                 }
                 if (cudaMemcpyAsync(rows_d, rows_h, (size_t) m * kHidden * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
                     err = "prefill (nano): embedding upload failed";
+                    (void) cudaStreamSynchronize(st);   // the pieces before it still read emb_h
                     return false;
                 }
+                if (cudaPeekAtLastError() == cudaErrorNotReady) (void) cudaGetLastError();   // a query's answer, not a failure
                 embed_to_streams(st, rows_d, p.streams + (size_t) (a + t0p) * kNRow, (int) m);
+                if (cudaPeekAtLastError() != cudaSuccess) {   // before the query below, whose answer would replace it
+                    err = std::string("prefill (nano): embedding: ") + cudaGetErrorString(cudaGetLastError());
+                    (void) cudaStreamSynchronize(st);
+                    return false;
+                }
                 if (t0p + m < T && cudaStreamQuery(st) == cudaErrorNotReady) (void) cudaGetLastError();   // WDDM: submit now
             }
             nst.stamp(NanoStamp::kEmb0, st);
