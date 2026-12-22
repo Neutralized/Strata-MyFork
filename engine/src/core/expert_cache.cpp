@@ -863,22 +863,13 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     }
 #if defined(STRATA_USE_HIP)
     // Bound HIP's pageable-source staging to one expert instead of repeatedly
-    // registering regions of the mmap. The copies complete before this returns.
+    // registering regions of the mmap. The blocking copy completes before reuse.
     if (!blocking_staging_ || n > blocking_staging_bytes_) {
         err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
         return false;
     }
-    // In quarters, each to its own part of the buffer: the card fetches one while the next is copied here.
-    const size_t piece = std::max<size_t>((n / 4 + 4095) & ~(size_t) 4095, (size_t) 256 << 10);
-    cudaError_t e = cudaSuccess;
-    for (size_t at = 0; at < n && e == cudaSuccess; at += piece) {
-        const size_t m = std::min(piece, n - at);
-        std::memcpy(blocking_staging_ + at, host_blob + at, m);
-        e = cudaMemcpyAsync(dst + at, blocking_staging_ + at, m, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-        if (at + m < n && cudaStreamQuery((cudaStream_t) 0) == cudaErrorNotReady) (void) cudaGetLastError();   // WDDM: submit now
-    }
-    const cudaError_t done = cudaStreamSynchronize((cudaStream_t) 0);   // after an error too: the buffer is free again
-    if (e == cudaSuccess) e = done;
+    std::memcpy(blocking_staging_, host_blob, n);
+    cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
 #else
     cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
 #endif

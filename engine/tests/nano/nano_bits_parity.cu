@@ -6,7 +6,7 @@
 //           over blocks against one block, and the end word: the host polls memory only and must never see the word before the data
 //   head:   the output head in two halves: read from both, the Q8_0 head's bits; the drafter's read of the upper half against the host.
 //           With --head GGUF --offset BYTES --h FILE also on a model's own head and activations
-//   step3upload: the prompt's uploads and the start's slot fill (nano_upload_parity.cu; --only step3upload, alone)
+//   step3upload: the prompt's uploads (nano_upload_parity.cu; --only step3upload, alone)
 //   step3launches:  launches joined into one against the sequence they stand for (nano_step3b_launches.cu)
 //   step3kernels, step3probe (alone): the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
