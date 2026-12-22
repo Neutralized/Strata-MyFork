@@ -7419,6 +7419,31 @@ int main(int argc, char** argv) {
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+    bool nano_share_off = false;   // NemoChonk-Nano: below
+#if defined(STRATA_NANO)
+    // The decode PCIe share cannot take an expert when the split pins its RAM slices for prompts only (STRATA_SPLIT_PIN_LAST_GIB
+    // with STRATA_SPLIT_PIN_LAST_DECODE=0, FileExpertSource::pcie_layer false for every layer): the Nano windows then skip its
+    // step and its staging buffer (16 experts a window), and the share is held at 0.  STRATA_NANO_SHARE_SKIP=0: as before.
+    {
+        const char* sk = std::getenv("STRATA_NANO_SHARE_SKIP");
+        const char* gib = std::getenv("STRATA_SPLIT_PIN_LAST_GIB");
+        const char* dv = std::getenv("STRATA_SPLIT_PIN_LAST_DECODE");
+        const char* bal = std::getenv("STRATA_PCIE_BALANCE");
+#if defined(_WIN32)
+        const bool pinned = gib == nullptr ? dv == nullptr || dv[0] == '0' : std::atof(gib) > 0.0 && dv != nullptr && dv[0] == '0';   // unset: 12 GiB, the share off
+#else
+        const bool pinned = gib != nullptr && std::atof(gib) > 0.0 && dv != nullptr && dv[0] == '0';
+#endif
+        nano_share_off = (sk == nullptr || sk[0] != '0') && !o.layer_split.empty() && o.resident_cpu_experts && !o.resident_pin && pinned && bal == nullptr;
+        if (nano_share_off) {
+            o.pcie_frac = 0.0;
+            o.pcie_frac_auto = false;
+            std::fprintf(stderr, "strata generate: nano windows: no PCIe share step and no staging buffer (the split's pinned slices are for "
+                                 "prompts only; STRATA_NANO_SHARE_SKIP=0 keeps them)\n");
+        }
+        strata::core::Verifier::nano_set_pcie_share_off(nano_share_off);
+    }
+#endif
     // What the NemoChonk-Nano verifiers of one card allocate after its cache: the buffers of each window size as
     // Verifier::nano_init makes them (Verifier::nano_device_bytes), plus kNanoGraphMib a verifier for its captured graphs and
     // the kernels they load.  Priced into the plan (CUDA0's auto cache, a later stage's reserve), so each card ends with the
@@ -14091,7 +14116,7 @@ int main(int argc, char** argv) {
         auto stage_ver = [&](int st) -> strata::core::Verifier& {
             return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
         };
-        auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
+        auto pcie_num_of = [&](double f) { return nano_share_off ? 0 : std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
         if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
@@ -15900,7 +15925,7 @@ int main(int argc, char** argv) {
                 o.pcie_frac = f0;
             }
         }
-        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+        drive.d.pcie_num = pcie_num_of(o.pcie_frac);
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
@@ -22783,7 +22808,7 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            drive.d.pcie_num = ver.device_hits_active() || nano_share_off ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)

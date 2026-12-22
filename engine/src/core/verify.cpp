@@ -36,6 +36,9 @@
 #include <intrin.h>
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -7173,8 +7176,52 @@ uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bf
     b += 0x7FFFu + ((b >> 16) & 1u);
     return (uint16_t) (b >> 16);
 }
-/// One Q8_0 row (blocks of {fp16 d, int8 q[32]}) to bf16: d * q in F32, rounded once.
+#if defined(__x86_64__) || defined(_M_X64)
+bool nano_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+}
+__attribute__((target("avx2"))) void nano_q8_0_row_to_bf16_avx2(const uint8_t* row, int n, uint16_t* out) {
+    const __m256i half = _mm256_set1_epi32(0x7FFF), one = _mm256_set1_epi32(1);
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const __m256 d = _mm256_set1_ps(nano_half_to_float(dh));
+        for (int j = 0; j < 32; j += 16) {
+            __m256i r[2];
+            for (int h = 0; h < 2; ++h) {
+                const __m256i q = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*) (blk + 2 + j + 8 * h)));
+                const __m256i v = _mm256_castps_si256(_mm256_mul_ps(d, _mm256_cvtepi32_ps(q)));
+                r[h] = _mm256_srli_epi32(_mm256_add_epi32(v, _mm256_add_epi32(half, _mm256_and_si256(_mm256_srli_epi32(v, 16), one))), 16);
+            }
+            _mm256_storeu_si256((__m256i*) (out + b * 32 + j), _mm256_permute4x64_epi64(_mm256_packus_epi32(r[0], r[1]), 0xD8));
+        }
+    }
+}
+__attribute__((target("avx2"))) void nano_widen_bf16_avx2(const uint16_t* in, size_t n, float* out) {
+    for (size_t i = 0; i < n; i += 8)
+        _mm256_storeu_si256((__m256i*) (out + i), _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) (in + i))), 16));
+}
+#endif
+/// bf16 [n] (mapped, complete: its ring was seen) to F32, exact.
+void nano_widen_bf16(const uint16_t* in, size_t n, float* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (nano_avx2() && n % 8 == 0) { nano_widen_bf16_avx2(in, n, out); return; }
+#endif
+    const volatile uint16_t* lat = in;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t bits = (uint32_t) lat[i] << 16;
+        std::memcpy(out + i, &bits, 4);
+    }
+}
+/// One Q8_0 row (blocks of {fp16 d, int8 q[32]}) to bf16: d * q in F32, rounded once.  Finite scales only on the AVX2 path.
 void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    bool finite = nano_avx2();
+    for (int b = 0; finite && b < n / 32; ++b) finite = (row[(size_t) b * 34 + 1] & 0x7C) != 0x7C;
+    if (finite) { nano_q8_0_row_to_bf16_avx2(row, n, out); return; }
+#endif
     for (int b = 0; b < n / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 34;
         uint16_t dh;
@@ -7189,6 +7236,15 @@ void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {
 static bool nano_trace_on() {
     static const bool tr = [] { const char* v = std::getenv("STRATA_NANO_TRACE_PL"); return v != nullptr && v[0] == '1'; }();
     return tr;
+}
+
+// Verifier::nano_set_pcie_share_off
+static bool g_nano_share_off = false;
+// STRATA_NANO_FUSE_HANDOFF=0: the expert hand-off's waits, copies and the hit add as launches of their own (default: folded
+// where fuse_wait_on folds the Qwen window's, gfx12)
+static bool nano_fuse_handoff() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_NANO_FUSE_HANDOFF"); return v == nullptr || v[0] != '0'; }();
+    return env && fuse_wait_on();
 }
 
 struct Verifier::NanoWin {
@@ -7221,6 +7277,7 @@ struct Verifier::NanoWin {
     int32_t *ids_h = nullptr, *ids_m = nullptr;    ///< [max_t][10]
     float *wt_h = nullptr, *wt_m = nullptr;        ///< [max_t][10] (published, not read by the pool)
     std::vector<float> x_h;                        ///< host F32 [max_t][768]: the latent widened for the pool
+    std::vector<int32_t> ids_c;                    ///< [max_t][10]: the ids the pool works from (ids_h belongs to the next ring once the plan is out)
     float *y_h = nullptr, *y_m = nullptr;          ///< mapped F32 [max_t * 10][768]: the pool's rows
     uint32_t *werr_h = nullptr, *werr_m = nullptr; ///< mapped: [0..2] = flag A / B / rows wait timed out (wait_handoff)
     uint32_t *nf_h = nullptr, *nf_m = nullptr;     ///< STRATA_NANO_TRACE_PL: [block][16] non-finite counts per row after each block
@@ -7288,31 +7345,43 @@ struct Verifier::NanoWin {
         const size_t ub = (size_t) strata::core::kNanoUpBytes;
         // 1. the VRAM cache hits the pool published (groups [0, counts[0]), one expert blob [up | down] each)
         wstamp_tag(110, (cudaStream_t) st);
-        wait_handoff(n.v->m_flagA_, ring, n.werr_m + 0, 0ull, st);   // timeout (Windows 1.2 s cap) -> werr, reported
-        copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
+        const bool fuse = nano_fuse_handoff();
+        if (fuse) {
+            wait_handoff_copy_i32(n.v->m_flagA_, ring, n.werr_m + 0, n.plan_d, n.plan_m, n.plan_i32, st);
+        } else {
+            wait_handoff(n.v->m_flagA_, ring, n.werr_m + 0, 0ull, st);   // timeout (Windows 1.2 s cap) -> werr, reported
+            copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
+        }
         wstamp_tag(111, (cudaStream_t) st);
         nano_mxfp4_grouped(n.ptr_d, nullptr, ub, n.start_d, n.counts_d, n.tok_d, n.dst_d, n.cap, c.latent_in, n.inter,
                            n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         // 2. the PCIe share (groups [0, counts[2]) of ptr2/start2): DMA'd into staging (mode 0), read in place from the
         // mapped arena (mode 1), or staged by a copy kernel here (mode 2)
         wstamp_tag(112, (cudaStream_t) st);
-        wait_handoff(n.v->m_flagB_, ring, n.werr_m + 1, 0ull, st);
-        wstamp_tag(113, (cudaStream_t) st);
-        if (n.v->sink_.pcie_mode == 0)   // DMA: the PCIe groups were published with flag A; re-read after flag B anyway
-            copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
-        if (n.v->sink_.pcie_mode == 2) {
-            const int64_t bb = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-            fetch_blobs(n.ptr2_d, n.counts_d + 2, n.staging, bb, (int) kStagingBlobs, st);
-            rebase_ptrs(n.ptr2_d, n.counts_d + 2, n.staging, bb, st);
+        if (!g_nano_share_off) {   // never a group when the share is off (nano_service checks it)
+            wait_handoff(n.v->m_flagB_, ring, n.werr_m + 1, 0ull, st);
+            wstamp_tag(113, (cudaStream_t) st);
+            if (n.v->sink_.pcie_mode == 0)   // DMA: the PCIe groups were published with flag A; re-read after flag B anyway
+                copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
+            if (n.v->sink_.pcie_mode == 2) {
+                const int64_t bb = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                fetch_blobs(n.ptr2_d, n.counts_d + 2, n.staging, bb, (int) kStagingBlobs, st);
+                rebase_ptrs(n.ptr2_d, n.counts_d + 2, n.staging, bb, st);
+            }
+            nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, n.cap, c.latent_in,
+                               n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         }
-        nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, n.cap, c.latent_in,
-                           n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
         // 3. the CPU's rows (the GPU's own rows dst[0, counts[1]) zeroed), then the GPU's rows added (0 + hit: exact)
         wstamp_tag(114, (cudaStream_t) st);
-        wait_handoff(n.v->m_flag_, ring, n.werr_m + 2, 0ull, st);
-        wstamp_tag(115, (cudaStream_t) st);
-        copy_rows_from_mapped(n.parts, n.y_m, ne, kNanoIo, n.dst_d, n.counts_d + 1, st);
-        moe_hit_add(n.parts, n.hits, n.dst_d, n.counts_d + 1, ne, kNanoIo, st);
+        if (fuse) {   // one launch; tag 115 then ends the wait and the rows together
+            wait_handoff_rows(n.v->m_flag_, ring, n.werr_m + 2, n.parts, n.y_m, n.hits, ne, kNanoIo, n.dst_d, n.counts_d + 1, st);
+            wstamp_tag(115, (cudaStream_t) st);
+        } else {
+            wait_handoff(n.v->m_flag_, ring, n.werr_m + 2, 0ull, st);
+            wstamp_tag(115, (cudaStream_t) st);
+            copy_rows_from_mapped(n.parts, n.y_m, ne, kNanoIo, n.dst_d, n.counts_d + 1, st);
+            moe_hit_add(n.parts, n.hits, n.dst_d, n.counts_d + 1, ne, kNanoIo, st);
+        }
         nano_expert_combine(n.parts, c.weights, c.latent_out, c.T, kNanoK, (int) kNanoIo, st);
         wstamp_tag(116, (cudaStream_t) st);
         if (nano_trace_on()) count_nonfinite_rows((const float*) c.latent_out, c.T, kNanoIo, n.nf_m + (64 + c.layer) * 16, st);
@@ -7367,8 +7436,10 @@ void Verifier::nano_free() {
     delete n;
 }
 
-namespace {
 // The device buffers of one Nano verifier, in bytes: nano_init allocates these, Verifier::nano_device_bytes sums them.
+void Verifier::nano_set_pcie_share_off(bool off) { g_nano_share_off = off; }
+
+namespace {
 struct NanoWinSizes {
     size_t streams, emb, h, parts, hits, pos, inter, staging, plan, logits, amax;
     int64_t ptr_off, start2_off, plan_i32;   // the plan block's layout, in ints
@@ -7382,7 +7453,7 @@ struct NanoWinSizes {
         hits = ne * kNanoIo * 4;
         pos = T * 4 + 16;
         inter = ne * strata::nano::kExpertFF * 2;
-        staging = staging_blobs * (size_t) strata::kernels::cpu::expert_layout().max_blob;
+        staging = g_nano_share_off ? 0 : staging_blobs * (size_t) strata::kernels::cpu::expert_layout().max_blob;
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         ptr_off = (i32 + 1) & ~1ll;
         start2_off = ptr_off + 4 * cap;
@@ -7524,6 +7595,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
     }
     if (!ok) { err = "verify (nano): out of memory for the window's buffers"; nano_free(); return false; }
     n->x_h.assign(T * kNanoIo, 0.0f);
+    n->ids_c.assign(T * kNanoK, 0);
     if (!scratch_create(n->scratch, max_t, ss.nano.cells, err)) { nano_free(); return false; }
     n->scratch_ok = true;
     // the MTP drafter reads the final normed h (bf16 [T][3072], head_read output) through final_R_all() / final_R()
@@ -7840,21 +7912,25 @@ int Verifier::nano_service(PoolMultiFn pool, void* user, std::string& err) {
         const int64_t layer = n->ring_layer[T][fl_k_];
         const int64_t h_seen = n->sd != nullptr ? host_ns() : 0;
         // the pool's activation: the bf16 latent widened to F32 (exact), [T][768]
-        const volatile uint16_t* lat = n->lat_h;
-        for (size_t i = 0; i < (size_t) T * kNanoIo; ++i) {
-            const uint32_t bits = (uint32_t) lat[i] << 16;
-            std::memcpy(&n->x_h[i], &bits, 4);
-        }
+        nano_widen_bf16(n->lat_h, (size_t) T * kNanoIo, n->x_h.data());
         cur_layer_ = want - 1;
         sink_.want_flag = want;
         sink_.peer_signals_flag = false;
         n->counts_h[0] = n->counts_h[1] = n->counts_h[2] = 0;
         n->start_h[0] = n->start2_h[0] = 0;
         progress_at("verify window (nano): the CPU experts of layer", layer);
-        if (pool != nullptr) pool(user, n->x_h.data(), n->ids_h, T, kNanoK, n->y_h, layer);
+        // the pool's own copy of the ids: a layer whose rows are all VRAM hits does not wait for its flag, so once the plan is out the
+        // GPU may reach the next layer's ring and write that layer's ids over ids_h while the pool still reads them
+        std::memcpy(n->ids_c.data(), n->ids_h, (size_t) T * kNanoK * sizeof(int32_t));
+        if (pool != nullptr) pool(user, n->x_h.data(), n->ids_c.data(), T, kNanoK, n->y_h, layer);
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+        if (g_nano_share_off && n->counts_h[2] != 0) {
+            err = "verify (nano): a PCIe share was planned although the windows were recorded without it";
+            (void) release_gpu_waits(5000);
+            return -1;
+        }
         if (*(volatile uint32_t*) h_flagA_ != want) {   // the pool did not publish a plan: an empty one
             n->counts_h[0] = n->counts_h[1] = n->counts_h[2] = 0;
             n->start_h[0] = n->start2_h[0] = 0;

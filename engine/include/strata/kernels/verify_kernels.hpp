@@ -116,6 +116,13 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
 /// The reading stage's hand-off wait, bounded: spin until *flag >= value, or after timeout_ns (0: no bound) set
 /// *err = 1 (mapped) and return, so the window's graph completes and the host fails the window cleanly.
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream);
+/// wait_handoff and the copy that follows it in one launch (the bounded wait_copy_i32_from_mapped): same values.
+void wait_handoff_copy_i32(const uint32_t* flag, uint32_t value, uint32_t* err, int32_t* dst, const int32_t* src, int64_t n,
+                           void* stream);
+/// wait_handoff, copy_rows_from_mapped and moe_hit_add in one launch: a row the GPU computed (hit_rows[0, *count)) becomes
+/// 0.0f + hits[row], every other row is the CPU's from mapped memory.  Same bits as the three launches.
+void wait_handoff_rows(const uint32_t* flag, uint32_t value, uint32_t* err, float* dst, const float* cpu_rows, const float* hits,
+                       int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
 /// debug (STRATA_NANO_TRACE_PL): out[t] = non-finite values in row t of x ([T][per] F32), out mapped or device
 void count_nonfinite_rows(const float* x, int T, int64_t per, uint32_t* out, void* stream);
 /// wait_flag_ge, also writing the GPU's clock (ns, gpu_stamp's) as the kernel starts into *t_in and as it returns

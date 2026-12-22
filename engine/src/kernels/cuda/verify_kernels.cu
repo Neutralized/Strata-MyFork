@@ -2377,6 +2377,74 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
     check("wait_copy_i32_from_mapped");
 }
 
+namespace {
+// wait_handoff_kernel's bounded spin, for the kernels that fold the wait into the copy behind it
+__device__ __forceinline__ void bounded_wait(const volatile uint32_t* flag, uint32_t value, uint32_t* err) {
+#if defined(__HIPCC__) && defined(_WIN32)
+    constexpr unsigned long long kWddmCapNs = 1'200'000'000ull;
+    const unsigned long long t0 = strata_now_ns();
+#endif
+    while (*flag < value) {
+        strata_spin_pause();
+#if defined(__HIPCC__) && defined(_WIN32)
+        if (strata_now_ns() - t0 > kWddmCapNs) {
+            *(volatile uint32_t*) err = 1u;
+            break;
+        }
+#endif
+    }
+    __threadfence_system();
+}
+__global__ void wait_handoff_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, int32_t* __restrict__ dst,
+                                             const volatile int32_t* src, int n) {
+    if (threadIdx.x == 0) bounded_wait(flag, value, err);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+// block = row
+__global__ void wait_handoff_rows_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, float4* __restrict__ dst,
+                                         const volatile float4* cpu_rows, const float4* __restrict__ hits, int64_t row4,
+                                         const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count) {
+    const int row = blockIdx.x;
+    __shared__ int hit;
+    if (threadIdx.x == 0) {
+        int h = 0;
+        const int c = *count;
+        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        if (!h) bounded_wait(flag, value, err);   // a row of the GPU's own needs nothing from the pool
+        hit = h;
+    }
+    __syncthreads();
+    float4* d = dst + (int64_t) row * row4;
+    if (hit) {
+        const float4* hr = hits + (int64_t) row * row4;
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) {
+            const float4 v = hr[i];
+            d[i] = make_float4(0.0f + v.x, 0.0f + v.y, 0.0f + v.z, 0.0f + v.w);   // as the add onto the zeroed row (-0 -> +0)
+        }
+    } else {
+        const volatile float4* sr = cpu_rows + (int64_t) row * row4;
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
+    }
+}
+}  // namespace
+void wait_handoff_copy_i32(const uint32_t* flag, uint32_t value, uint32_t* err, int32_t* dst, const int32_t* src, int64_t n,
+                           void* stream) {
+    wait_handoff_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, err, dst, src, (int) n);
+    check("wait_handoff_copy_i32");
+}
+void wait_handoff_rows(const uint32_t* flag, uint32_t value, uint32_t* err, float* dst, const float* cpu_rows, const float* hits,
+                       int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
+    if (rows <= 0) return;
+    if ((width & 3) != 0 || (((uintptr_t) dst | (uintptr_t) cpu_rows | (uintptr_t) hits) & 15) != 0) {
+        std::fprintf(stderr, "wait_handoff_rows: width must be a multiple of 4 and the pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    wait_handoff_rows_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        flag, value, err, (float4*) dst, (const volatile float4*) cpu_rows, (const float4*) hits, width / 4, hit_rows, count);
+    check("wait_handoff_rows");
+}
+
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("wait_flag_ge");

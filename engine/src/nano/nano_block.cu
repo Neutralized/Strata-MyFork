@@ -39,7 +39,7 @@ constexpr int kIdxTile = 32;   // UP GpuCtx::IDX_TILE
 
 NcLinearWeight lin(const QMat& m) {
     NcLinearWeight w;
-    w.qtype = (m.type == kGgufF32) ? NcQuantType::F32 : NcQuantType::Q8_0;
+    w.qtype = (m.type == kGgufF32) ? NcQuantType::F32 : (m.type == kGgufBF16) ? NcQuantType::F32_IN_BF16 : NcQuantType::Q8_0;
     w.raw = const_cast<uint8_t*>(m.d);
     w.N = m.rows;
     w.K = m.cols;
@@ -248,15 +248,22 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
 
     const bool fused = (bool) d.in_fused;   // UP fused_in_mode 5, else 0
     const bool wmma = pos_d == nullptr && T > strata::kernels::kVerifyNarrowT && nano_dsa_wmma_on();   // prompt rows (nano_dsa.cu)
-    if (fused) {
-        r.linear(x_in, d.in_fused, B(s.dsa_fused));
+    static const bool split_in = [] { const char* e = std::getenv("STRATA_NANO_SPLIT_EPI"); return e == nullptr || e[0] != '0'; }();
+    if (fused || (bool) d.in_four) {
+        const QMat& in = fused ? d.in_fused : d.in_four;
+        const int w_dim = fused ? idx_w_dim : 0;   // in_four: the weights' projection runs below
         if (T == 1) {
+            r.linear(x_in, in, B(s.dsa_fused));
             p_q = B(s.dsa_fused);
             p_k = p_q + q_dim;
             p_v = p_k + kv_dim;
             p_ik = p_v + kv_dim;
-            p_iw = p_ik + idx_k_dim;
+            if (fused) p_iw = p_ik + idx_k_dim;
+        } else if (split_in || !fused) {   // the product's columns straight into the five buffers
+            const NanoSplit6 sp{{B(s.dsa_q), B(s.dsa_k), B(s.dsa_v), B(s.idx_k), B(s.idx_w), nullptr}, {q_dim, kv_dim, kv_dim, idx_k_dim, w_dim, 0}};
+            r.linear_split6(x_in, in, B(s.dsa_fused), sp);
         } else {
+            r.linear(x_in, d.in_fused, B(s.dsa_fused));
             nc_split_5_bf16(B(s.dsa_fused), B(s.dsa_q), q_dim, B(s.dsa_k), kv_dim, B(s.dsa_v), kv_dim, B(s.idx_k), idx_k_dim,
                             B(s.idx_w), idx_w_dim, T, r.st);
         }
@@ -824,7 +831,7 @@ size_t widest_q8_weight(const LayerWeights& w) {
     cudaGetDevice(&dev);
     if (!nc_device_has_bf16_tc(dev)) return 0;
     size_t m = 0;
-    for (const QMat* q : {&w.eh_proj, &w.dsa.in_fused, &w.dsa.wq, &w.dsa.wk, &w.dsa.wv, &w.dsa.idx_wk, &w.dsa.idx_proj, &w.dsa.wo,
+    for (const QMat* q : {&w.eh_proj, &w.dsa.in_fused, &w.dsa.in_four, &w.dsa.wq, &w.dsa.wk, &w.dsa.wv, &w.dsa.idx_wk, &w.dsa.idx_proj, &w.dsa.wo,
                           &w.dsa.idx_wq_b, &w.moe.latent_down, &w.moe.latent_up, &w.moe.shared_up, &w.moe.shared_down})
         if (*q && q->type == kGgufQ8_0) m = std::max(m, (size_t) q->rows * (size_t) q->cols);
     return m;

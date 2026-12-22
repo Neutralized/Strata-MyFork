@@ -44,7 +44,7 @@ class GgufFile;
 namespace strata::nano {
 
 inline constexpr int kSplitLayer = 14;            ///< blocks [0, 14) on device 0, [14, 40) on device 1
-inline constexpr uint32_t kGgufF32 = 0, kGgufF16 = 1, kGgufQ8_0 = 8;
+inline constexpr uint32_t kGgufF32 = 0, kGgufF16 = 1, kGgufQ8_0 = 8, kGgufBF16 = 30;
 inline constexpr int kGdpFusedRows = kGdpQ + kGdpK + kGdpV + kGdpO + kGdpVHeads + kGdpBeta;   ///< 18528
 inline constexpr int kDsaFusedRows = kDsaQ + 2 * kDsaHeadDim + kIdxDim + kIdxHeads;           ///< 4740
 
@@ -87,6 +87,7 @@ struct GdpWeights {
 /// DSA (MQA, NoPE) mixer with its indexer.  UP DsaWeights.
 struct DsaWeights {
     QMat in_fused;                    ///< trunk: Q8_0 [4740 x 3072] attn_q | attn_k | attn_v | indexer.attn_k | indexer.proj; MTP: none
+    QMat in_four;                          ///< q, k, v, indexer k stacked where proj is of another type (the MTP block), else empty
     QMat wq;                          ///< attn_q.weight          [4096 x 3072]
     QMat wk;                          ///< attn_k.weight          [256 x 3072]
     QMat wv;                          ///< attn_v.weight          [256 x 3072]
@@ -110,7 +111,7 @@ struct DenseWeights {
 struct MoeWeights {
     const float* hc_moe_read = nullptr;     ///< hc_moe_read.weight F32 [3] (trunk; the MTP block has none)
     const uint16_t* pre_exp_norm = nullptr; ///< ffn_pre_exp_norm.weight bf16 [3072]
-    QMat router;                            ///< ffn_gate_inp.weight F32 [512 x 3072], raw F32
+    QMat router;                            ///< ffn_gate_inp.weight F32 [512 x 3072]: as bf16 when every value is one (kGgufBF16), else raw F32
     const float* exp_probs_b = nullptr;     ///< exp_probs_b.bias F32 [512] (selection only)
     QMat latent_down;                       ///< ffn_latent_down.weight Q8_0 [768 x 3072]
     const uint16_t* routed_norm = nullptr;  ///< ffn_routed_norm.weight bf16 [768]

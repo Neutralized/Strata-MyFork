@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -134,6 +135,36 @@ struct Up {
         q.d = (const uint8_t*) d;
         return true;
     }
+    /// The router: a F32 matrix whose values are all exact bf16 goes up as bf16 (half the VRAM and half the reads per token; the
+    /// kernels widen it back, so every product has the same bits).  Any other matrix, or STRATA_NANO_ROUTER_BF16=0: raw.
+    bool router(const std::string& name, int rows, int cols, QMat& q) {
+        static const bool on = [] {
+            const char* e = std::getenv("STRATA_NANO_ROUTER_BF16");
+            const char* t = std::getenv("STRATA_NANO_F32_BLAS");   // its test kernels read F32
+            return (e == nullptr || e[0] != '0') && (t == nullptr || t[0] == 0);
+        }();
+        const uint8_t* p = nullptr;
+        const strata::TensorInfo* t = find(name, p);
+        if (t == nullptr) return false;
+        const size_t n = (size_t) rows * (size_t) cols;
+        if (!on || t->type != kGgufF32 || strata::tensor_payload_bytes(*t) != n * 4) return raw(name, rows, cols, q);
+        std::vector<uint16_t> b(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u;
+            std::memcpy(&u, p + 4 * i, 4);
+            if (u & 0xFFFFu) return raw(name, rows, cols, q);
+            b[i] = (uint16_t) (u >> 16);
+        }
+        q = QMat{};
+        q.type = kGgufBF16;
+        q.rows = rows;
+        q.cols = cols;
+        q.row_bytes = (size_t) cols * 2;
+        void* d = alloc(q.bytes());
+        if (d == nullptr || !h2d(d, b.data(), q.bytes())) return false;
+        q.d = (const uint8_t*) d;
+        return true;
+    }
     /// UP gguf_try_upload_linear_stacked: same-type matrices' rows one buffer; `views[i]` points at matrix i's rows.
     /// `stacked` false (nothing allocated) when the types differ, as UP falls back.
     bool stack(const std::vector<std::pair<std::string, int>>& items, int cols, QMat& fused, QMat* const* views, bool& stacked) {
@@ -241,7 +272,14 @@ struct Up {
                     {bp + ".indexer.attn_k.weight", kIdxDim}, {bp + ".indexer.proj.weight", kIdxHeads}},
                    H, a.in_fused, views, stacked))
             return false;
-        if (!stacked) {   // UP tries the 4-item stack without v next; it fails on the same F32 proj, so mode 0
+        bool four = false;   // NANO: proj on its own (UP's 4-item stack keeps the F32 proj, so UP ends in mode 0)
+        if (!stacked && !stack({{bp + ".attn_q.weight", kDsaQ}, {bp + ".attn_k.weight", kDsaHeadDim}, {bp + ".attn_v.weight", kDsaHeadDim},
+                                {bp + ".indexer.attn_k.weight", kIdxDim}}, H, a.in_four, views, four))
+            return false;
+        if (four) {
+            if (!raw(bp + ".indexer.proj.weight", kIdxHeads, H, a.idx_proj)) return false;
+        } else if (!stacked) {
+            a.in_four = QMat{};
             if (!raw(bp + ".attn_q.weight", kDsaQ, H, a.wq) || !raw(bp + ".attn_k.weight", kDsaHeadDim, H, a.wk) ||
                 !raw(bp + ".attn_v.weight", kDsaHeadDim, H, a.wv) || !raw(bp + ".indexer.attn_k.weight", kIdxDim, H, a.idx_wk) ||
                 !raw(bp + ".indexer.proj.weight", kIdxHeads, H, a.idx_proj))
@@ -257,7 +295,7 @@ struct Up {
     bool moe(const std::string& bp, bool wide, MoeWeights& o) {
         const int H = kHidden;
         if (wide && !f32(bp + ".hc_moe_read.weight", kStreams, o.hc_moe_read)) return false;
-        return bf16(bp + ".ffn_pre_exp_norm.weight", H, o.pre_exp_norm) && raw(bp + ".ffn_gate_inp.weight", kExperts, H, o.router) &&
+        return bf16(bp + ".ffn_pre_exp_norm.weight", H, o.pre_exp_norm) && router(bp + ".ffn_gate_inp.weight", kExperts, H, o.router) &&
                f32(bp + ".exp_probs_b.bias", kExperts, o.exp_probs_b) && raw(bp + ".ffn_latent_down.weight", kLatent, H, o.latent_down) &&
                bf16(bp + ".ffn_routed_norm.weight", kLatent, o.routed_norm) && raw(bp + ".ffn_latent_up.weight", H, kLatent, o.latent_up) &&
                raw(bp + ".ffn_up_shexp.weight", kSharedFF, H, o.shared_up) && raw(bp + ".ffn_down_shexp.weight", H, kSharedFF, o.shared_down);
@@ -421,7 +459,7 @@ bool dump_weight_samples(const ModelWeights& w, const std::string& dir, std::str
         whole(0, d3.dsa.idx_wq_b, "trunk", "raw:blk.3.indexer.attn_q_b.weight") &&
         sample(0, d3.dsa.idx_q_norm_b, 0, kHidden * 2, "trunk", "bf16:blk.3.indexer.q_norm.bias") &&
         sample(0, d3.dsa.idx_k_norm_w, 0, kIdxDim * 2, "trunk", "bf16:blk.3.indexer.k_norm.weight") &&
-        whole(0, d3.moe.router, "trunk", "raw:blk.3.ffn_gate_inp.weight") &&
+        whole(0, d3.moe.router, "trunk", (d3.moe.router.type == kGgufBF16 ? "bf16:" : "raw:") + std::string("blk.3.ffn_gate_inp.weight")) &&
         sample(0, d3.moe.exp_probs_b, 0, kExperts * 4, "trunk", "f32:blk.3.exp_probs_b.bias") &&
         sample(0, d3.moe.hc_moe_read, 0, 12, "trunk", "f32:blk.3.hc_moe_read.weight") &&
         sample(0, d3.moe.pre_exp_norm, 0, kHidden * 2, "trunk", "bf16:blk.3.ffn_pre_exp_norm.weight") &&
@@ -429,7 +467,7 @@ bool dump_weight_samples(const ModelWeights& w, const std::string& dir, std::str
         whole(0, d3.moe.latent_down, "trunk", "raw:blk.3.ffn_latent_down.weight") &&
         whole(0, d3.moe.latent_up, "trunk", "raw:blk.3.ffn_latent_up.weight") &&
         whole(0, d3.moe.shared_down, "trunk", "raw:blk.3.ffn_down_shexp.weight") &&
-        whole(1, g23.moe.router, "trunk", "raw:blk.23.ffn_gate_inp.weight") &&
+        whole(1, g23.moe.router, "trunk", (g23.moe.router.type == kGgufBF16 ? "bf16:" : "raw:") + std::string("blk.23.ffn_gate_inp.weight")) &&
         sample(1, g23.moe.exp_probs_b, 0, kExperts * 4, "trunk", "f32:blk.23.exp_probs_b.bias") &&
         whole(1, g23.gdp.in_fused, "trunk", "stack:blk.23.attn_q.weight,blk.23.attn_k.weight,blk.23.attn_v.weight,blk.23.attn_gate.weight,blk.23.ssm_alpha.weight,blk.23.ssm_beta.weight") &&
         whole(1, d36.dsa.wo, "trunk", "raw:blk.36.attn_output.weight") &&
@@ -445,7 +483,7 @@ bool dump_weight_samples(const ModelWeights& w, const std::string& dir, std::str
              sample(1, M.enorm, 0, kHidden * 2, "mtp", "bf16:blk.40.nextn.enorm.weight") &&
              sample(1, M.hnorm, 0, kHidden * 2, "mtp", "bf16:blk.40.nextn.hnorm.weight") &&
              sample(1, M.shared_head_norm, 0, kHidden * 2, "mtp", "bf16:blk.40.nextn.shared_head_norm.weight") &&
-             whole(1, M.moe.router, "mtp", "raw:blk.40.ffn_gate_inp.weight") &&
+             whole(1, M.moe.router, "mtp", (M.moe.router.type == kGgufBF16 ? "bf16:" : "raw:") + std::string("blk.40.ffn_gate_inp.weight")) &&
              sample(1, M.moe.exp_probs_b, 0, kExperts * 4, "mtp", "f32:blk.40.exp_probs_b.bias") &&
              sample(1, M.dsa.idx_q_norm_w, 0, kHidden * 2, "mtp", "bf16:blk.40.indexer.q_norm.weight");
     }

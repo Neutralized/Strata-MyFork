@@ -669,6 +669,9 @@ public:
     /// The device bytes nano_init allocates for windows of `max_t` rows over `cells` DSA cells, with the head's logits on the
     /// stage that holds it: what the plan keeps free for one verifier, beside its graphs.
     static uint64_t nano_device_bytes(int max_t, int64_t cells, bool head);
+    /// The decode PCIe share is off for this whole run (the caller keeps pcie_num at 0): the windows then record no step for it
+    /// and hold no staging buffer.  Before the plan and before nano_init.
+    static void nano_set_pcie_share_off(bool off);
 private:
     bool nano_run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     bool nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* out, std::string& err);

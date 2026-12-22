@@ -1555,6 +1555,61 @@ k_f32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+// NANO: k_f32_gemv_vec for a F32 matrix stored as bf16, M fixed: the same order of the same FMAs per lane (the same bits), with 8 chunks
+// of the row in flight and the rows' loads of one step issued together.  One row a warp, 4 warps.
+template <int M>
+__global__ void __launch_bounds__(128) k_nano_f32_gemv_b16(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W,
+                                                           float* __restrict__ C, int N, int K) {
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    constexpr int U = 8;
+    const int K4 = K >> 2;
+    const uint2* wr = reinterpret_cast<const uint2*>(W + (int64_t) row * K);
+    float acc[M] = {};
+    for (int i = lane; i < K4; i += 32 * U) {
+        uint2 wv[U], av[U][M];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int j = i + 32 * u;
+            if (j < K4) {
+                wv[u] = wr[j];
+#pragma unroll
+                for (int m = 0; m < M; ++m) av[u][m] = reinterpret_cast<const uint2*>(A + (int64_t) m * K)[j];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (i + 32 * u < K4) {
+                const float w0 = __uint_as_float(wv[u].x << 16), w1 = __uint_as_float(wv[u].x & 0xFFFF0000u), w2 = __uint_as_float(wv[u].y << 16),
+                            w3 = __uint_as_float(wv[u].y & 0xFFFF0000u);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    float s = fmaf(__uint_as_float(av[u][m].x << 16), w0, acc[m]);
+                    s = fmaf(__uint_as_float(av[u][m].x & 0xFFFF0000u), w1, s);
+                    s = fmaf(__uint_as_float(av[u][m].y << 16), w2, s);
+                    acc[m] = fmaf(__uint_as_float(av[u][m].y & 0xFFFF0000u), w3, s);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float s = kq_warp_sum(acc[m]);
+        if (lane == 0) C[(int64_t) m * N + row] = s;
+    }
+}
+void nano_f32_gemv_b16(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t st) {
+    const int g = (N + 3) / 4;
+    switch (M) {
+    case 1: k_nano_f32_gemv_b16<1><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 2: k_nano_f32_gemv_b16<2><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 3: k_nano_f32_gemv_b16<3><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 4: k_nano_f32_gemv_b16<4><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    case 5: k_nano_f32_gemv_b16<5><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    default: k_nano_f32_gemv_b16<6><<<g, 128, 0, st>>>(A, W, C, N, K); break;
+    }
+}
+
 // ============================================================================
 // 4. Fast Prefill Dequant Kernels (K-Quant -> BF16 on sm_80+ / FP16 on sm_75)
 //    1 warp per superblock (256w) -> 8 outputs/lane, 0 spills, ~700+ GB/s!
@@ -1713,8 +1768,8 @@ __device__ __forceinline__ void nx_st(TC* p, float v) { *p = v; }
 template <>
 __device__ __forceinline__ void nx_st<__nv_bfloat16>(__nv_bfloat16* p, float v) { *p = __float2bfloat16(v); }
 
-template <typename TA, typename TC = float>
-__global__ void __launch_bounds__(256) k_nano_f32_gemm64(const TA* __restrict__ A, int lda, const float* __restrict__ B, int ldb,
+template <typename TA, typename TC = float, typename TB = float>
+__global__ void __launch_bounds__(256) k_nano_f32_gemm64(const TA* __restrict__ A, int lda, const TB* __restrict__ B, int ldb,
                                                          bool trB, TC* __restrict__ C, int ldc, int M, int N, int K) {
     __shared__ float As[16][64 + 4], Bs[16][64 + 4];   // [k][m], [k][n]
     const int tid = threadIdx.x;
@@ -1730,7 +1785,7 @@ __global__ void __launch_bounds__(256) k_nano_f32_gemm64(const TA* __restrict__ 
             int kk, c;
             if (trB) { c = i >> 4; kk = i & 15; } else { kk = i >> 6; c = i & 63; }
             const int n = n0 + c, k = k0 + kk;
-            Bs[kk][c] = (n < N && k < K) ? (trB ? B[(long long) n * ldb + k] : B[(long long) k * ldb + n]) : 0.0f;
+            Bs[kk][c] = (n < N && k < K) ? nx_ld(trB ? B + (long long) n * ldb + k : B + (long long) k * ldb + n) : 0.0f;
         }
         __syncthreads();
         const int kk_end = min(16, K - k0);
@@ -1984,6 +2039,18 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
+    if (W.qtype == NcQuantType::F32_IN_BF16) {   // the F32 branch below on a bf16 copy of the matrix: the same bits up to 6 rows; more rows on matrix cores
+        const __nv_bfloat16* w = reinterpret_cast<const __nv_bfloat16*>(W.raw);
+        if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < (size_t) 2 * (size_t) M * (size_t) K)) {
+            for (int m = 0; m < M; m += 6)
+                nano_f32_gemv_b16(A + (int64_t) m * K, w, C + (int64_t) m * N, std::min(6, M - m), N, K, stream);
+            return;
+        }
+        if (nano_router_wmma(A, w, C, M, N, K, stream)) return;
+        const dim3 g((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64));
+        k_nano_f32_gemm64<__nv_bfloat16, float, __nv_bfloat16><<<g, 256, 0, stream>>>(A, K, w, K, true, C, N, M, N, K);
+        return;
+    }
     if (W.qtype == NcQuantType::F32) {
         const size_t need_f32 = (size_t)2 * (size_t)M * (size_t)K;
         if (M <= 6 || deq_scratch == nullptr || (scratch_elems > 0 && scratch_elems < need_f32)) {
@@ -2259,12 +2326,77 @@ __global__ void k_gdp_conv1d_silu_qkv(
     st[2] = nc_f32_to_bf16_dev(s2);
 }
 
+// NANO: the same convolution for a prompt chunk, kConvRows rows a block.  A row needs its three predecessors only, and those are the
+// input rows themselves (the state for the first three), so the slices of T run side by side, each with 8 rows in flight, where the
+// kernel above walks 4096 rows one load after another.  The same expression per value: the same bits.  Only the first slice touches
+// the state: it reads it, then stores the chunk's last three rows.  Needs T >= 3 and in != out.
+constexpr int kConvRows = 64;
+__global__ void __launch_bounds__(256) k_nano_conv1d_silu_qkv_rows(
+    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq,
+    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
+    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv,
+    int T, bool ro) {
+    const int g = blockIdx.x * 256 + threadIdx.x;
+    const __nv_bfloat16 *in, *conv_w;
+    __nv_bfloat16 *out, *conv_state;
+    int c, C;
+    if (g < dq) {
+        in = q_in; out = q_out; conv_state = q_st; conv_w = q_w; c = g; C = dq;
+    } else if (g < dq + dk) {
+        in = k_in; out = k_out; conv_state = k_st; conv_w = k_w; c = g - dq; C = dk;
+    } else if (g < dq + dk + dv) {
+        in = v_in; out = v_out; conv_state = v_st; conv_w = v_w; c = g - dq - dk; C = dv;
+    } else {
+        return;
+    }
+    const __nv_bfloat16* w = conv_w + (int64_t) c * 4;
+    const float w0 = nc_bf16_to_f32_dev(w[0]), w1 = nc_bf16_to_f32_dev(w[1]), w2 = nc_bf16_to_f32_dev(w[2]), w3 = nc_bf16_to_f32_dev(w[3]);
+    const int t0 = blockIdx.y * kConvRows, t1 = min(T, t0 + kConvRows);
+    __nv_bfloat16* st = conv_state + (int64_t) c * 3;
+    const __nv_bfloat16* col = in + c;
+    float s0, s1, s2;
+    if (t0 == 0) {
+        s0 = nc_bf16_to_f32_dev(st[0]); s1 = nc_bf16_to_f32_dev(st[1]); s2 = nc_bf16_to_f32_dev(st[2]);
+    } else {
+        s0 = nc_bf16_to_f32_dev(col[(int64_t) (t0 - 3) * C]);
+        s1 = nc_bf16_to_f32_dev(col[(int64_t) (t0 - 2) * C]);
+        s2 = nc_bf16_to_f32_dev(col[(int64_t) (t0 - 1) * C]);
+    }
+    for (int t = t0; t < t1; t += 8) {
+        __nv_bfloat16 xb[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xb[i] = col[(int64_t) (t + i < t1 ? t + i : t1 - 1) * C];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (t + i < t1) {
+                const float x = nc_bf16_to_f32_dev(xb[i]);
+                const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+                out[(int64_t) (t + i) * C + c] = nc_f32_to_bf16_dev(d_silu(y));
+                s0 = s1; s1 = s2; s2 = x;
+            }
+        }
+    }
+    if (ro || t0 != 0) return;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) st[i] = nc_f32_to_bf16_dev(nc_bf16_to_f32_dev(col[(int64_t) (T - 3 + i) * C]));
+}
+int g_nano_conv_rows = [] {   // STRATA_NANO_CONV_ROWS=0: the row after row kernel for every length
+    const char* e = std::getenv("STRATA_NANO_CONV_ROWS");
+    return e == nullptr || e[0] != '0' ? 1 : 0;
+}();
+void nano_conv_rows_set(int on) { g_nano_conv_rows = on; }
+
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist, bool ro) {
     int tot = dq + dk + dv;
+    if (g_nano_conv_rows && T >= 16 && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr && q_in != q_out && k_in != k_out && v_in != v_out) {
+        k_nano_conv1d_silu_qkv_rows<<<dim3((unsigned) ((tot + 255) / 256), (unsigned) ((T + kConvRows - 1) / kConvRows)), 256, 0, stream>>>(
+            q_in, q_out, q_st, q_w, dq, k_in, k_out, k_st, k_w, dk, v_in, v_out, v_st, v_w, dv, T, ro);
+        return;
+    }
     ncpdl::launch(k_gdp_conv1d_silu_qkv, dim3((tot + 255) / 256), dim3(256), 0, stream,
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
@@ -5502,6 +5634,10 @@ bool nano_wmma_env() {   // Gemm::bf16's switch: STRATA_WMMA_GEMM on, STRATA_WMM
 }  // namespace
 
 void nano_linear_set_mode(int mode) { g_nano_lin_mode = mode; }
+bool nano_q8x_on() {   // STRATA_NANO_Q8X=0: decode's Q8_0 linears on int8 activations (native_mmvq) again
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_Q8X"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 int nano_linear_mode() { return g_nano_lin_mode; }
 
 void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream) {
@@ -5515,6 +5651,10 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
     const int N = W.N, K = W.K;
     if (K % 32 != 0) return false;
     if (T <= kNanoNarrowT) {
+        if (nano_q8x_on()) {   // bf16 activations, F32 sums, one launch; b.xq is not filled, so what it declines quantises for itself
+            if (stream != nullptr && nano_q8x_linear(A, W.raw, K, N, T, C, Cf, split, stream)) return true;
+            xq_ready = false;
+        }
         if (b.xq == nullptr || (size_t) T * (size_t) (K / 32) * sizeof(NanoQ81) > b.xq_bytes) return false;
         if (Cf == nullptr && (b.f32 == nullptr || (size_t) T * (size_t) N > b.f32_elems)) return false;
         if (stream == nullptr) return false;   // native_mmvq takes an explicit stream only

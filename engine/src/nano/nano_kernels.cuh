@@ -43,6 +43,7 @@ enum class NcQuantType : uint8_t {
     BF16 = 0,
     F32 = 2,
     Q8_0 = 4,   // 32 elems, 34 B
+    F32_IN_BF16 = 5,   // NANO: F32 values that are all exact bf16, stored as bf16 (raw); the F32 kernels' arithmetic and bits
     UNKNOWN = 255
 };
 inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept { return qt == NcQuantType::Q8_0; }
@@ -168,6 +169,17 @@ struct NanoSplit6 { __nv_bfloat16* o[6]; int d[6]; };
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
                     cudaStream_t stream, bool xq_ready = false, const NanoSplit6* split = nullptr);
 void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream);
+/// The router of a prompt chunk on matrix cores (A, W exact bf16, F32 out); false: not taken.  STRATA_NANO_ROUTER_WMMA=0: never
+bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t stream);
+void nano_dsa_v2_set(int bits);     ///< tests: STRATA_NANO_DSA_V2
+void nano_conv_rows_set(int on);   ///< tests: the prompt convolution in slices of T (1) or row after row (0)
+/// nano_q8x.cu: Q8_0 W [N][K] times bf16 A [T][K] in one launch (T <= 8, K a multiple of 128), activations not quantised.  The
+/// output is Cf (F32) when given, else `split`'s buffers, else C (bf16).  false: not taken.
+bool nano_q8x_linear(const __nv_bfloat16* A, const void* W, int K, int N, int T, __nv_bfloat16* C, float* Cf, const NanoSplit6* split,
+                     cudaStream_t stream);
+bool nano_q8x_on();
+int nano_q8x_layout(int K, int N, int M);     ///< the kernel layout for a shape (gfx12, measured by nano_q8x_bench)
+void nano_q8x_force_layout(int layout);       ///< tests: -1 = by shape
 /// -1 (default): T <= 8 native_mmvq, larger T the WMMA GEMM when STRATA_WMMA_GEMM is on; 0: UP's path everywhere (tests);
 /// 1: the Qwen4 kernels everywhere (tests).
 void nano_linear_set_mode(int mode);
