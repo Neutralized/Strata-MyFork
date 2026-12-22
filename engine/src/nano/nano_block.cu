@@ -827,7 +827,11 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
         err = "nano scratch: cudaMalloc of " + std::to_string(bytes >> 20) + " MiB failed";
         return false;
     }
-    cudaMemset(base, 0, bytes);
+    if (cudaMemset(base, 0, bytes) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        cudaFree(base);
+        err = "nano scratch: zeroing it failed";
+        return false;
+    }
     s.base = base;
     carve(s, static_cast<uint8_t*>(base), max_T, max_ctx);
     if (blas != nullptr) {
@@ -847,7 +851,11 @@ bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t 
     s = Scratch{};
     s.max_T = max_T;
     s.max_ctx = max_ctx;
-    cudaMemset(base, 0, need);
+    // done before this returns: the owner may write the region again through another stream (the cache's experts, at start)
+    if (cudaMemset(base, 0, need) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = "nano scratch: zeroing the given region failed";
+        return false;
+    }
     carve(s, static_cast<uint8_t*>(base), max_T, max_ctx);
     s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
     if (blas != nullptr) {

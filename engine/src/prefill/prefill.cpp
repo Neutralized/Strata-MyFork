@@ -1923,6 +1923,7 @@ struct Prefill::NanoPf {
     float* sv_wts = nullptr;
     int64_t sv_cap = 0;
     bool prefetch(int64_t l, std::string& err);
+    int most_missing(int64_t lb, int64_t le) const;   // the most experts one layer of [lb, le) has outside the VRAM cache
     // ---- KV streaming (the session's DSA layers have their K/V in the host copy, ss.nano.kv_streamed()): the Qwen path's
     // staging pool of one layer (take_stage), K and V [cells][256] in the identity layout, a stage call's DSA layers each
     // staged into it in turn; its own copy stream for STRATA_KV_PREFETCH (the Qwen path's kv_copy / kv_released / kv_ready)
@@ -10589,12 +10590,22 @@ size_t nano_slot_stride() { return (size_t) ((kNBlob + 255) / 256 * 256); }
 /// layer's streamed experts stay staged for every sub-chunk of a layer-major super-chunk.
 /// A chunk below 4,096 tokens (a request's planned chunk: a short prompt, read in one step) takes 128: a smaller loan leaves more
 /// experts in VRAM (384 tokens 1.52 -> 1.34 s, 3,000 4.36 -> 4.14 s; 16.6K wants the whole row: 13.0-13.4 s against 14.5 s).
+/// A read of one chunk of up to 4,096 tokens takes 128 too, and one that walks a single super-chunk of fewer than two chunks takes
+/// the whole row (nano_one_pass; without the announced tokens the chunk alone decides).
+bool nano_one_pass(int64_t tokens, int64_t chunk);
+int64_t nano_one_pass_min();
+std::atomic<int64_t> g_nano_req_tokens{0};   // the tokens the next loan is for (Prefill::set_nano_request_rows, from the lend; 0: not known)
+std::atomic<int> g_nano_start_slots{kNExp};   // the start-up layout's staging slots: a loan's experts have copies in RAM up to there
 int nano_slots_wanted(int64_t chunk) {
     static const int v = [] {
         const char* e = std::getenv("STRATA_NANO_PF_SLOTS");
         return e != nullptr && e[0] != '\0' ? std::clamp(std::atoi(e), 16, kNExp) : 0;
     }();
-    return v > 0 ? v : chunk < 4096 ? 128 : kNExp;
+    if (v > 0) return v;
+    const int64_t t = g_nano_req_tokens.load(std::memory_order_relaxed);
+    if (nano_one_pass(t, chunk)) return g_nano_start_slots.load(std::memory_order_relaxed);   // (too few for a layer: nano_run reads chunk by chunk)
+    if (nano_one_pass_min() > 0 && t > 0 && t <= std::min<int64_t>(chunk, 4096)) return 128;
+    return chunk < 4096 ? 128 : kNExp;
 }
 bool nano_hand_single() {
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_HAND_SINGLE"); return e == nullptr || e[0] != '0'; }();
@@ -10624,16 +10635,37 @@ int64_t nano_rows_planned(int64_t chunk, int stages) {
 /// FIX A (STRATA_NANO_LOAN_FIT=0 turns it off): the request's tokens (Prefill::set_nano_request_rows, from the lend).  A read of
 /// fewer than two chunks runs chunk by chunk (nano_run's layer-major test: n >= 2 * chunk), so its wide rows are one chunk's and
 /// the loan the cache gives up - and refills afterwards - shrinks by a super-chunk's rows (~0.44 GB a stage at chunk 512).
-std::atomic<int64_t> g_nano_req_tokens{0};
 bool nano_loan_fit_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_LOAN_FIT"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
+/// The shortest read of more than one chunk that takes the layer-major walk as ONE super-chunk although it has fewer than two
+/// chunks (STRATA_NANO_ONE_PASS_MIN; 0: only reads of two chunks or more walk, each with the planned super-chunk's rows in its
+/// loan).  Read chunk by chunk such a prompt streams nearly every expert twice; the walk streams each once, but borrows a whole
+/// row of staging slots and takes no overlap of the stages.  Measured on a two-stage split, both ways with the early refill, cold and
+/// on a 40K history: 5,000 tokens +2%, 5,500 -1%, 6,000 -3%, 7,000 -9%, 7,600 -10%.
+constexpr int64_t kNanoOnePassMinDefault = 5500;
+int64_t nano_one_pass_min() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_NANO_ONE_PASS_MIN");
+        return e != nullptr && e[0] != '\0' ? std::max<int64_t>(std::atoll(e), 0) : kNanoOnePassMinDefault;
+    }();
+    return v;
+}
+bool nano_one_pass(int64_t tokens, int64_t chunk) {
+    return nano_one_pass_min() > 0 && nano_lm_on(2) && tokens > chunk && tokens >= nano_one_pass_min() && tokens < 2 * chunk &&
+           tokens <= nano_rows_planned(chunk, 2);
+}
+/// The wide rows of the announced read's loan.  A walk of one super-chunk holds the read's own rows (on nano_run's 256-token grid),
+/// a longer one the planned super-chunk's.  Never fewer for more tokens, so a loan priced for a request's longest part covers all.
 int64_t nano_rows_for(int64_t chunk) {
     const int64_t planned = nano_rows_planned(chunk, 2);
     const int64_t t = g_nano_req_tokens.load(std::memory_order_relaxed);
-    if (!nano_loan_fit_on() || t <= 0 || lm_force_env() || t >= 2 * std::max<int64_t>(chunk, 1)) return planned;
-    return std::min(planned, std::max<int64_t>(chunk, 1));
+    chunk = std::max<int64_t>(chunk, 1);
+    if (!nano_loan_fit_on() || t <= 0 || lm_force_env()) return planned;
+    const bool walks = t >= 2 * chunk || nano_one_pass(t, chunk);
+    if (walks && nano_one_pass_min() <= 0) return planned;
+    return walks ? std::min(planned, std::max((t + 255) / 256 * 256, chunk)) : std::min(planned, chunk);
 }
 /// STRATA_NANO_PF_DUMP=<prefix>: after each layer in STRATA_NANO_PF_DUMP_LAYERS (default 0,3,13,14,39) the streams row of
 /// the run's last position goes to <prefix>.L<layer>.f32 (9216 floats, F32 [3][3072]) - the per-layer check against
@@ -10811,7 +10843,8 @@ bool Prefill::nano_refill(core::ExpertCache& cache, const std::vector<std::pair<
     if (p.cpu_fut.valid()) (void) p.cpu_fut.get();
     if (p.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); p.pool_taken = false; }
     // the prompt's kernels and copies read the lent region: they are done before it is written
-    if (cudaStreamSynchronize(p.cs) != cudaSuccess || cudaStreamSynchronize(p.copy) != cudaSuccess) {
+    if (cudaStreamSynchronize(p.cs) != cudaSuccess || cudaStreamSynchronize(p.copy) != cudaSuccess ||
+        (p.kv_copy != nullptr && cudaStreamSynchronize(p.kv_copy) != cudaSuccess)) {
         err = std::string("prefill (nano): refill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -11044,6 +11077,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     // fit (at least 16: a call with more streamed experts than slots runs them in rounds)
     p.slot_stride = nano_slot_stride();
     const int want = nano_slots_wanted(chunk);
+    if (g_nano_req_tokens.load(std::memory_order_relaxed) <= 0) g_nano_start_slots.store(want, std::memory_order_relaxed);
     const uint64_t loan_used = carve_loan ? ((loan_at + 255) & ~uint64_t(255)) : 0;
     if (borrow != nullptr && borrow_bytes >= loan_used + 16 * p.slot_stride) {
         p.slots = (uint8_t*) borrow + loan_used;
@@ -11627,6 +11661,18 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
 /// is routed.  The copies wait on the card for the kernels queued so far (they read the same staging slots), the host's part does
 /// not.  Without it the card stood idle for a quarter of a long prompt (STRATA_NANO_PF_TIMING=3).  Only when one set of slots
 /// holds them all; STRATA_LM_PREFETCH=0 turns it off, as on the Qwen path.
+int Prefill::NanoPf::most_missing(int64_t lb, int64_t le) const {
+    int most = 0;
+    for (int64_t l = lb; l < le; ++l) {
+        if (strata::nano::kLayerTable[(int) l].ffn != strata::nano::Ffn::MoE) continue;
+        int miss = 0;
+        for (int32_t e = 0; e < kNExp; ++e)
+            if (host_res == nullptr || cache == nullptr || host_res[(size_t) l * kNExp + (size_t) e] < 0) ++miss;
+        most = std::max(most, miss);
+    }
+    return most;
+}
+
 bool Prefill::NanoPf::prefetch(int64_t l, std::string& err) {
     static const bool on = [] { const char* e = std::getenv("STRATA_LM_PREFETCH"); return e == nullptr || e[0] != '0'; }();
     pre_layer = -1;
@@ -12144,6 +12190,7 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
                          p.device, (long long) stage_lb_, (long long) stage_le_ - 1, (long long) n, (long long) pos0, ms_stage,
                          ms_stage > 0 ? 1000.0 * (double) n / ms_stage : 0.0, ms_blocks, ms_stage - ms_blocks, stats_.cpu_share);
     }
+    if (next_ != nullptr && on_stage_done) on_stage_done(pos0 + n);
     return true;
 }
 
@@ -12160,7 +12207,12 @@ bool Prefill::nano_run(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     int64_t step = p.chunk;
     if (force_chunk_ > 0 && force_chunk_ < step) step = force_chunk_;
     force_chunk_ = 0;
-    bool lm = hand_in_ == nullptr && nano_lm_on(stage_count()) && (n >= 2 * p.chunk || lm_force_env());
+    // one super-chunk of fewer than two chunks only where every stage's slots hold any of its layers' missing experts at once (else
+    // each sub-chunk streams them again and the walk only loses the overlap of the stages)
+    bool one_pass = nano_one_pass(n, p.chunk);
+    for (const Prefill* q = this; q != nullptr && one_pass; q = q->next_)
+        one_pass = q->nano_->rows_cap >= n && q->nano_->most_missing(q->stage_lb_, q->stage_le_) <= q->nano_->n_slots;
+    bool lm = hand_in_ == nullptr && nano_lm_on(stage_count()) && (n >= 2 * p.chunk || one_pass || lm_force_env());
     if (lm) {
         int64_t cap = nano_rows_planned(p.chunk, stage_count());
         for (const Prefill* q = this; q != nullptr; q = q->next_)   // every stage's own loan holds the rows
