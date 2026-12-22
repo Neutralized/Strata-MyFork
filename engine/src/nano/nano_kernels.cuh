@@ -99,7 +99,7 @@ void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w, __nv_bfloa
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
                             cudaStream_t stream, uint8_t* out_act_q8 = nullptr);
 void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w, const __nv_bfloat16* b, __nv_bfloat16* out, int T,
-                       int H, float eps, cudaStream_t stream, uint8_t* out_act_q8 = nullptr);
+                       int H, float eps, cudaStream_t stream, uint8_t* out_act_q8 = nullptr, bool f16 = false);
 void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cudaStream_t stream,
                               uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t n, cudaStream_t stream);
@@ -165,12 +165,29 @@ struct NanoLinBufs {
 /// q8_1 blocks (T <= 8, the same input as the previous call).
 /// FIX E1 (STRATA_NANO_SPLIT_EPI): the bf16 output's columns scattered into up to 6 row-major buffers (column ranges of
 /// widths d[i] in order, sum = N), the bits nc_split_6_bf16 would copy out of C.
-struct NanoSplit6 { __nv_bfloat16* o[6]; int d[6]; };
+struct NanoSplit6 { __nv_bfloat16* o[6]; int d[6]; unsigned half = 0; };   // half: bit i = part i is stored as fp16 (nano_kv_f16)
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
                     cudaStream_t stream, bool xq_ready = false, const NanoSplit6* split = nullptr);
 void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_t stream);
 /// The router of a prompt chunk on matrix cores (A, W exact bf16, F32 out); false: not taken.  STRATA_NANO_ROUTER_WMMA=0: never
 bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, int M, int N, int K, cudaStream_t stream);
+/// STRATA_NANO_KV_F16: the attention's q, K, V and the indexer's keys and queries as fp16 instead of bf16: the same bytes, 11 bits of
+/// mantissa instead of 8, each rounded once from the F32 product.  Every reader must know the format, so it is on only where the matrix-core
+/// kernels of nano_dsa.cu read them all (per device).
+bool nano_kv_f16();
+/// bf16 rows to fp16 in place (a product the fallback paths left in bf16).
+void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t stream);
+/// A decode window's attention (T <= 8, the position on the device) on matrix cores: 16 splits of the row's cells, then a merge.  false: not taken
+bool nano_mqa_window(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse, int topk, __nv_bfloat16* out,
+                     float* split_o, float* split_ml, const int32_t* pos_d, int T, cudaStream_t stream, const int32_t* page_table);
+bool nano_mqa_window_on();
+void nano_mqa_window_set(int on);   ///< tests: -1 the switch, 0 / 1
+/// The four small steps before a window's selection in one launch: K/V rows into the cache (host copy, resident slot), the indexer key's
+/// LayerNorm into its cache, the indexer query's LayerNorm.  T <= 8.
+void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* slot_k, void* slot_v,
+                         const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
+                         __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
+                         __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t stream);
 void nano_dsa_v2_set(int bits);     ///< tests: STRATA_NANO_DSA_V2
 void nano_conv_rows_set(int on);   ///< tests: the prompt convolution in slices of T (1) or row after row (0)
 /// nano_q8x.cu: Q8_0 W [N][K] times bf16 A [T][K] in one launch (T <= 8, K a multiple of 128), activations not quantised.  The

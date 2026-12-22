@@ -724,12 +724,21 @@ void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
         fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
 }
 
+// NANO: fp16 storage of the attention's K/V side (nano_kv_f16): nearest even, the largest finite value instead of an infinity, a NaN stays one
+__device__ __forceinline__ __half nano_f32_to_half(float x) { return __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x); }
+__device__ __forceinline__ float nano_ld16(const __nv_bfloat16* p, bool f16) {
+    return f16 ? __half2float(*reinterpret_cast<const __half*>(p)) : nc_bf16_to_f32_dev(*p);
+}
+__device__ __forceinline__ void nano_st16(__nv_bfloat16* p, float v, bool f16) {
+    if (f16) *reinterpret_cast<__half*>(p) = nano_f32_to_half(v);
+    else *p = nc_f32_to_bf16_dev(v);
+}
 __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
                                  const __nv_bfloat16* __restrict__ w,
                                  const __nv_bfloat16* __restrict__ b,
                                  __nv_bfloat16* __restrict__ out,
                                  int H, float eps,
-                                 uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
+                                 uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz, bool f16) {   // f16: in and out are fp16 (w, b stay bf16)
     int t = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float s_sum[8];
@@ -737,7 +746,7 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
     const __nv_bfloat16* row = in + (int64_t)t * H;
     float sum = 0.0f, sumsq = 0.0f;
     for (int h = tid; h < H; h += blockDim.x) {
-        float x = nc_bf16_to_f32_dev(row[h]);
+        float x = nano_ld16(row + h, f16);
         sum += x;
         sumsq = fmaf(x, x, sumsq);
     }
@@ -761,12 +770,11 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
     float inv_std = s_sq[0];
     __nv_bfloat16* dst = out + (int64_t)t * H;
     for (int h = tid; h < H; h += blockDim.x) {
-        float x = (nc_bf16_to_f32_dev(row[h]) - mean) * inv_std;
+        float x = (nano_ld16(row + h, f16) - mean) * inv_std;
         float y = fmaf(x, nc_bf16_to_f32_dev(w[h]), nc_bf16_to_f32_dev(b[h]));
-        __nv_bfloat16 ob = nc_f32_to_bf16_dev(y);
-        dst[h] = ob;
+        nano_st16(dst + h, y, f16);
         if (out_act_q8 != nullptr) {
-            d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
+            d_store_q8_block_32x1(nano_ld16(dst + h, f16), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
         }
     }
 }
@@ -774,11 +782,11 @@ __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
 void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        const __nv_bfloat16* b, __nv_bfloat16* out,
                        int T, int H, float eps, cudaStream_t stream,
-                       uint8_t* out_act_q8) {
+                       uint8_t* out_act_q8, bool f16) {
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
     k_layernorm_bf16<<<T, 256, 0, stream>>>(
         in, w, b, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
-        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
+        fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0, f16);
 }
 
 __global__ void k_clamped_relu2_inplace(__nv_bfloat16* __restrict__ x, int64_t n,
@@ -3400,6 +3408,68 @@ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cach
         k_idx, idx_k_cache, pos_start, T, idx_dim, pos_d);
 }
 
+// NANO: a decode window's launches between the input product and the selection, one block a job (256 threads): block 0 appends the K/V
+// rows (k_kv_cache_append_stream; page_table null: the cache holds every cell), blocks 1 .. T the LayerNorm of the indexer keys straight
+// into their cache, blocks T + 1 .. 2 T the LayerNorm of the indexer's query input.  They read the product and x only and write apart.
+// The LayerNorm is k_layernorm_bf16's, step for step (the same bits).  f16: K, V, the key's input and its cache hold fp16.
+struct NanoLn { const __nv_bfloat16 *in, *w, *b; __nv_bfloat16* out; int H; bool in16, out16; };
+__global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __restrict__ k, const uint4* __restrict__ v, uint4* host_k, uint4* host_v,
+                                                             uint4* slot_k, uint4* slot_v, const int32_t* __restrict__ page_table, NanoLn ik, NanoLn x,
+                                                             const int32_t* __restrict__ pos_d, int T, float eps) {
+    const int tid = threadIdx.x, pos = pos_d[0];
+    if (blockIdx.x == 0) {
+        if (tid >= T * 32) return;
+        const int t = tid >> 5, c = tid & 31;
+        const uint4 kk = k[tid], vv = v[tid];
+        const int64_t at = (int64_t) (pos + t) * 32 + c;
+        if (host_k) { host_k[at] = kk; host_v[at] = vv; }
+        const int sl = page_table ? page_table[pos + t] : pos + t;
+        if (sl >= 0) { slot_k[(int64_t) sl * 32 + c] = kk; slot_v[(int64_t) sl * 32 + c] = vv; }
+        return;
+    }
+    const int job = blockIdx.x - 1, t = job % T;
+    const NanoLn& L = job < T ? ik : x;
+    const int H = L.H;
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    const __nv_bfloat16* row = L.in + (int64_t) t * H;
+    float sum = 0.0f, sumsq = 0.0f;
+    for (int h = tid; h < H; h += 256) {
+        const float y = nano_ld16(row + h, L.in16);
+        sum += y;
+        sumsq = fmaf(y, y, sumsq);
+    }
+    sum = warp_reduce_sum(sum);
+    sumsq = warp_reduce_sum(sumsq);
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) { s_sum[wid] = sum; s_sq[wid] = sumsq; }
+    __syncthreads();
+    float ts = (tid < 8) ? s_sum[tid] : 0.0f;
+    float tq = (tid < 8) ? s_sq[tid] : 0.0f;
+    if (wid == 0) { ts = warp_reduce_sum(ts); tq = warp_reduce_sum(tq); }
+    if (tid == 0) {
+        const float mean = ts / (float) H;
+        const float var = fmaxf(0.0f, tq / (float) H - mean * mean);
+        s_sum[0] = mean;
+        s_sq[0] = rsqrtf(var + eps);
+    }
+    __syncthreads();
+    const float mean = s_sum[0], inv_std = s_sq[0];
+    __nv_bfloat16* dst = L.out + (int64_t) (job < T ? pos + t : t) * H;
+    for (int h = tid; h < H; h += 256) {
+        const float y = (nano_ld16(row + h, L.in16) - mean) * inv_std;
+        nano_st16(dst + h, fmaf(y, nc_bf16_to_f32_dev(L.w[h]), nc_bf16_to_f32_dev(L.b[h])), L.out16);
+    }
+}
+void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* slot_k, void* slot_v,
+                         const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
+                         __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
+                         __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t st) {
+    const NanoLn a{ik, ikw, ikb, idx_k_cache, 128, f16, f16}, b{x, xw, xb, qin, H, false, false};
+    k_nano_dsa_window_pre<<<(unsigned) (1 + 2 * T), 256, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
+        static_cast<uint4*>(host_v), static_cast<uint4*>(slot_k), static_cast<uint4*>(slot_v), page_table, a, b, pos_d, T, eps);
+}
+
 // Vectorized 128-bit LDG.E.128 DSA Lightning Indexer scorer (8 keys/block, shared Q_idx, ~850 GB/s at 256K!)
 __global__ void __launch_bounds__(128, 4)
 k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
@@ -5600,7 +5670,13 @@ __global__ void k_nano_f32_to_bf16_split(const float* __restrict__ in, int64_t l
     if (c >= cols || r >= rows) return;
     int col = c0 + c, i = 0;
     while (i < 5 && col >= sp.d[i]) { col -= sp.d[i]; ++i; }
-    sp.o[i][(int64_t) (r0 + r) * sp.d[i] + col] = nc_f32_to_bf16_dev(in[(int64_t) r * ldi + c]);
+    const float v = in[(int64_t) r * ldi + c];
+    if ((sp.half >> i) & 1u) reinterpret_cast<__half*>(sp.o[i])[(int64_t) (r0 + r) * sp.d[i] + col] = nano_f32_to_half(v);
+    else sp.o[i][(int64_t) (r0 + r) * sp.d[i] + col] = nc_f32_to_bf16_dev(v);
+}
+__global__ void k_nano_bf16_to_f16(__nv_bfloat16* x, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) reinterpret_cast<__half*>(x)[i] = nano_f32_to_half(nc_bf16_to_f32_dev(x[i]));
 }
 
 static void nano_f32_rows_to_split(const float* in, int64_t ldi, const NanoSplit6& sp, int r0, int c0, int rows, int cols, cudaStream_t st) {
@@ -5633,6 +5709,7 @@ bool nano_wmma_env() {   // Gemm::bf16's switch: STRATA_WMMA_GEMM on, STRATA_WMM
 }
 }  // namespace
 
+void nano_bf16_to_f16(__nv_bfloat16* x, int64_t n, cudaStream_t st) { k_nano_bf16_to_f16<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n); }
 void nano_linear_set_mode(int mode) { g_nano_lin_mode = mode; }
 bool nano_q8x_on() {   // STRATA_NANO_Q8X=0: decode's Q8_0 linears on int8 activations (native_mmvq) again
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_Q8X"); return e == nullptr || e[0] != '0'; }();

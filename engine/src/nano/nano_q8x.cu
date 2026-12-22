@@ -20,6 +20,12 @@ __device__ __forceinline__ uint16_t qx_to_bf(float x) {   // nc_f32_to_bf16_dev
     const uint32_t i = __float_as_uint(x);
     return ((i & 0x7FFFFFFFu) > 0x7F800000u) ? (uint16_t) ((i >> 16) | 64u) : (uint16_t) ((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16);
 }
+__device__ __forceinline__ uint16_t qx_to_half(float x) {   // nearest even; the largest finite value instead of an infinity, a NaN stays one
+    const half h = __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x);
+    uint16_t r;
+    __builtin_memcpy(&r, &h, 2);
+    return r;
+}
 __device__ __forceinline__ float qx_warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
@@ -105,7 +111,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
     } else {
         int c = col, i = 0;
         while (i < 5 && c >= out.sp.d[i]) c -= out.sp.d[i++];
-        reinterpret_cast<uint16_t*>(out.sp.o[i])[(size_t) m * out.sp.d[i] + c] = qx_to_bf(s);
+        reinterpret_cast<uint16_t*>(out.sp.o[i])[(size_t) m * out.sp.d[i] + c] = (out.sp.half >> i) & 1u ? qx_to_half(s) : qx_to_bf(s);
     }
 }
 

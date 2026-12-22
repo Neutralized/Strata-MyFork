@@ -41,6 +41,10 @@ struct DsaState {
     int64_t idx_bf16_per_token;
     constexpr int64_t bytes_per_token() const { return 2 * (k_bf16_per_token + v_bf16_per_token + idx_bf16_per_token); }
 };
+/// --kv: the 16-bit format of K, V and the indexer keys in every DSA cache of the process.  false: bf16 (the default); true: fp16, 11 bits of
+/// mantissa instead of 8 and values up to 65504.  Set once by set_kv_f16 (nano_dsa.cu) before anything is allocated; the row sizes are the same.
+inline bool g_kv_f16 = false;
+bool set_kv_f16(bool on);   ///< false: a card here has no matrix-core attention, which alone reads fp16 (nothing is changed then)
 inline constexpr DsaState kDsaState{kDsaKvHeads * kDsaHeadDim, kDsaKvHeads * kDsaHeadDim, kIdxDim};
 static_assert(kDsaState.bytes_per_token() == 1280, "nano: 1280 B per DSA layer and token");
 /// All trunk DSA layers, per token: 10 KiB (2.5 GiB at 262144 tokens).

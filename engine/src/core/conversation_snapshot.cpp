@@ -50,7 +50,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         using namespace strata::nano;
         const int64_t page = strata::kernels::qsa_real_shapes().page_size;
         const int64_t cells = std::min((upto + page - 1) / page * page, st.max_cells);
-        constexpr int kFormatNanoDsa = 64;   // no other format's image restores into it, nor the reverse
+        const int kFormatNanoDsa = g_kv_f16 ? 65 : 64;   // no other format's image restores into it, nor the reverse; 65: fp16 cells
         l = {kFormatNanoDsa, cells, 0, page, 0, 0, 0, 0, 0};
         using conversation_detail::product;
         if (!product(l.data, {(uint64_t) cells, (uint64_t) kDsaState.k_bf16_per_token, 2}) ||

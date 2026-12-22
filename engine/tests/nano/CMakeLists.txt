@@ -21,7 +21,7 @@ set(_up_flags -w -O3 -freciprocal-math -ffp-contract=fast -fno-math-errno -fgpu-
 
 # ---- ours: src/nano kernels + blocks, main engine include tree and hip_compat
 file(TO_CMAKE_PATH "${_engine}/include/strata/hip_compat/cuda_runtime.h" _nano_force)
-set(_nano_srcs ${_engine}/src/nano/nano_kernels.cu ${_engine}/src/nano/nano_block.cu ${_engine}/src/nano/nano_dsa.cu)
+set(_nano_srcs ${_engine}/src/nano/nano_kernels.cu ${_engine}/src/nano/nano_block.cu ${_engine}/src/nano/nano_dsa.cu ${_engine}/src/nano/nano_q8x.cu)
 set_source_files_properties(${_nano_srcs} PROPERTIES LANGUAGE HIP)
 add_library(nano_layers STATIC ${_nano_srcs})
 target_include_directories(nano_layers BEFORE PUBLIC "${_engine}/include/strata/hip_compat")

@@ -5338,13 +5338,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-    // NemoChonk-Nano (WP7): the DSA K/V and indexer keys are bf16, as UP (state.hpp kDsaState); the Qwen QSA K/V modes
-    // (int8, fp8, q4_0, k8v4) do not exist here.  --kv bf16 (or fp16, the Qwen spelling of "16-bit") is the only choice.
-    if (o.kv == "bf16") o.kv = "fp16";
-    if (o.kv != "fp16") {
-        std::fprintf(stderr, "strata-nano: --kv %s: NemoChonk-Nano keeps its DSA K/V in bf16 (--kv bf16)\n", o.kv.c_str());
+    // NemoChonk-Nano: --kv bf16 (the default, as UP) or --kv fp16 for the DSA K/V and indexer keys, the same bytes either way (state.hpp
+    // g_kv_f16); the Qwen QSA K/V modes (int8, fp8, q4_0, k8v4) do not exist here.  From here on o.kv only says "16-bit".
+    if (!o.kv_given || o.kv == "bf16") o.kv = "fp16";
+    else if (o.kv != "fp16") {
+        std::fprintf(stderr, "strata-nano: --kv %s: NemoChonk-Nano keeps its DSA K/V in 16 bits (--kv bf16 or --kv fp16)\n", o.kv.c_str());
+        return 2;
+    } else if (o.max_context % 4 != 0) {   // the window's selection kernel walks 4 keys at a time; only bf16 has another one
+        std::fprintf(stderr, "strata-nano: --kv fp16 needs a --max-context divisible by 4 (%lld is not)\n", (long long) o.max_context);
+        return 2;
+    } else if (!strata::nano::set_kv_f16(true)) {
+        std::fprintf(stderr, "strata-nano: --kv fp16 is not available here; use --kv bf16\n");
         return 2;
     }
+    std::fprintf(stderr, "strata-nano: K/V cache format %s\n", strata::nano::g_kv_f16 ? "fp16" : "bf16");
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
@@ -14951,7 +14958,7 @@ int main(int argc, char** argv) {
 #else
                 c.backend = "cuda";
 #endif
-                c.kv = o.kv;
+                c.kv = strata::nano::g_kv_f16 ? "nano-fp16" : o.kv;   // bf16 keeps its old word (and its saved files)
                 c.max_context = o.max_context;
                 c.kv_resident = o.kv_resident;
                 c.mtp_window = o.mtp.empty() ? -1 : o.mtp_window;
@@ -17223,7 +17230,7 @@ int main(int argc, char** argv) {
 #else
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
 #endif
-                        (long long) o.max_context, o.kv.c_str(),
+                        (long long) o.max_context, strata::nano::g_kv_f16 ? "fp16" : "bf16",
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                         (long long) slots_all, (long long) (g.n_layers * g.n_expert), (long long) mib_all,
@@ -17254,7 +17261,11 @@ int main(int argc, char** argv) {
                 M.engine("version", STRATA_VERSION);
                 M.engine("engine", stages.empty() ? "native-single-gpu" : "native-layer-split");
                 M.engine("stages", std::to_string(stages.size() + 1));
+                #if defined(STRATA_NANO)
+                M.engine("kv_format", strata::nano::g_kv_f16 ? "fp16" : "bf16");
+#else
                 M.engine("kv_format", o.kv);
+#endif
                 M.engine("drafter", !o.mtp.empty() ? "mtp" : "none-or-lookup");
                 M.engine("spec_window", std::to_string(o.spec));
                 M.engine("pipeline_windows", std::to_string(o.pipeline_windows));
