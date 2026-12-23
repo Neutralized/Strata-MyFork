@@ -6046,10 +6046,10 @@ class Service:
         return fetched
 
     def encode_nano(self, messages, tools, kwargs, req=None) -> tuple[list[int], str]:
-        """NemoChonk-Nano's prompt ids and the effort it was built with.  An OpenAI chat request the server did not change (no MCP
-        tools added, no response_format instruction) is read from the request itself, exactly as the upstream server reads it
-        (nano_dialect.encode_request: the ids are upstream's); any other route (Anthropic, Responses, a changed request) from the
-        server's own message form (nano_dialect.messages_from_internal)."""
+        """NemoChonk-Nano's prompt ids and the effort it was built with.  `req`: an OpenAI chat request, None on any other route.  One
+        the server did not change (no MCP tools added, no response_format instruction) is read from the request itself, exactly as the
+        upstream server reads it (nano_dialect.encode_request: the ids are upstream's); a changed one and the other routes (Anthropic,
+        Responses) from the server's own message form (nano_dialect.messages_from_internal)."""
         default = self.effort_default() or nano_dialect.DEFAULT_EFFORT
         if (isinstance(req, dict) and isinstance(req.get("messages"), list) and not req.get("strata_mcp")
                 and req.get("response_format") in (None, {"type": "text"})
@@ -6069,10 +6069,12 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None, openai_chat=False):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        # `openai_chat`: `req` is an OpenAI chat request (/v1/chat/completions).  Only its `messages` may be read as OpenAI's:
+        # an Anthropic request has a `messages` list too, in another form (system, tool_use and tool_result apart)
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -6097,7 +6099,7 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         if self.family == nano_kind.FAMILY:           # NemoChonk-Nano: the prompt as upstream builds it, as ids (serve/nano_dialect.py)
-            ids, effort = self.encode_nano(messages, tools, kwargs, req)
+            ids, effort = self.encode_nano(messages, tools, kwargs, req if openai_chat else None)
             encoded_ids = ids
             kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
             kwargs["reasoning_effort"] = effort       # (the effort the prompt was built with: thinking_enabled below reads it)
@@ -8963,7 +8965,7 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel, openai_chat=True)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
