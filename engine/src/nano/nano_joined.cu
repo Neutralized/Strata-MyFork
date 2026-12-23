@@ -484,6 +484,24 @@ struct PickRow {   // a row's part of argmax_rows' scratch: the counter at its p
     unsigned pad[3];
     uint64_t key[kPickBlocks];                        // value key << 32 | (0x7fffffff - index) << 1 | the block holds a NaN or an infinity
 };
+// block r: row r of h, two values a word; `expo`: the exponent bits of both
+__global__ void __launch_bounds__(256) k_nano_finite_rows16(const uint32_t* __restrict__ h, int words, uint32_t expo, uint32_t* flags) {
+    constexpr int F = strata::kernels::kNonfiniteBlocks;
+    const int tid = (int) threadIdx.x;
+    __shared__ uint32_t s_bad;
+    if (tid == 0) s_bad = 0u;
+    __syncthreads();
+    const uint32_t* r = h + (size_t) blockIdx.x * words;
+    bool bad = false;
+    for (int i = tid; i < words; i += 256) {
+        const uint32_t e = r[i] & expo;
+        bad = bad || (e & 0xffffu) == (expo & 0xffffu) || (e >> 16) == (expo >> 16);
+    }
+    if (bad) atomicOr(&s_bad, 1u);
+    __syncthreads();
+    if (tid < F) *(volatile uint32_t*) (flags + (size_t) blockIdx.x * F + tid) = tid == 0 ? s_bad : 0u;
+    __threadfence_system();
+}
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row; the row's last block picks and writes the flags, each of
 // `per_flag` blocks
 __global__ void __launch_bounds__(256) k_nano_argmax_finite_rows(const float* __restrict__ logits, int n, int per_block, int per_flag, uint8_t* __restrict__ scratch,
@@ -674,6 +692,13 @@ void nano_argmax_finite_rows(const float* logits, int T, int n, uint32_t* flags,
     k_nano_argmax_finite_rows<<<dim3((unsigned) (F * per_flag), (unsigned) T), 256, 0, (cudaStream_t) stream>>>(logits, n, per_block, per_flag,
                                                                                                              static_cast<uint8_t*>(scratch), scratch_row, flags, out);
     jn_check("nano_argmax_finite_rows");
+}
+
+void nano_finite_rows16(const uint16_t* h, int T, int H, uint32_t* flags, void* stream) {
+    if (T < 1) return;
+    if (H % 2 != 0 || T > 65535) { std::fprintf(stderr, "[nano] FATAL: nano_finite_rows16: %d rows of %d\n", T, H); std::abort(); }
+    k_nano_finite_rows16<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const uint32_t*>(h), H / 2, nano_act_f16() ? 0x7c007c00u : 0x7f807f80u, flags);
+    jn_check("nano_finite_rows16");
 }
 
 }  // namespace strata::nano::nk

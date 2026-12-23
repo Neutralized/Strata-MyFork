@@ -71,5 +71,8 @@ void nano_token_streams(const void* rows, float* streams, int T, int H, const in
 void nano_argmax_finite_rows(const float* logits, int T, int n, uint32_t* flags, void* scratch, int32_t* out, void* stream);
 /// where that launch leaves the maxima of its blocks in `scratch` (until the next one on it); no keys where it takes the two launches
 strata::kernels::RowBlockMaxima nano_argmax_finite_maxima(const void* scratch, int n);
+/// The same flags for a window without logits, from the rows its head would read: h [T][H] in the activations' format; a row's first
+/// flag says that it holds a NaN or an infinity, its others are cleared
+void nano_finite_rows16(const uint16_t* h, int T, int H, uint32_t* flags, void* stream);
 
 }  // namespace strata::nano::nk

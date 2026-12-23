@@ -9,6 +9,7 @@
 #include "strata/core/window_groups.hpp"
 #include "strata/nano/act16.hpp"
 #include "strata/nano/load_convert.hpp"
+#include "strata/nano/prompt_experts.hpp"
 #include "strata/platform/tick.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -290,6 +291,134 @@ void test_prompt_groups() {
         for (int b = 0; b < kE; b += 64)
             strata::core::scan::each_bit(strata::core::scan::positive_bits(cnt0.data() + b, std::min(64, kE - b)), b, [&](int e) { used.push_back(e); });
         check(order0 == order1 && used0 == used, "the prompt's grouping");
+    }
+}
+
+// ---- the order of a layer's copies (copy_ready_first): each blob once, the ring's in order, the end word at the first failure; and on a
+// model of the card's link and the host threads the last copy lands no later than in the order of the ids, where a blob that was not
+// prepared yet held every pinned one behind it
+struct CopyModel {
+    static constexpr int kRing = 16, kThreads = 8;
+    double link_ms, host_ms, call_ms;        // one blob over the link, one host copy, queueing one copy
+    double now = 0, link = 0;                // the launching thread's clock; the link is busy until
+    std::vector<double> landed, ready, threads = std::vector<double>(kThreads, 0.0), ends;
+    CopyModel(double l, double h, double c) : link_ms(l), host_ms(h), call_ms(c) {}
+    double ready_at(int j) {                 // (blob j - 1 has been queued: every buffer this one can need has its end)
+        while ((int) ready.size() <= j) {
+            const size_t i = ready.size();
+            auto th = std::min_element(threads.begin(), threads.end());
+            *th = std::max(*th, i >= (size_t) kRing ? landed[i - kRing] : 0.0) + host_ms;
+            ready.push_back(*th);
+        }
+        return ready[(size_t) j];
+    }
+    void queue() { now += call_ms; link = std::max(link, now) + link_ms; ends.push_back(link); }
+    void ring(int j) { now = std::max(now, ready_at(j)); queue(); landed.push_back(link); }
+};
+void test_copy_order() {
+    double sum_old = 0, sum_new = 0, worst = 0;
+    for (int it = 0; it < 1500; ++it) {
+        const int n = (int) pick(1, 460), p = it % 6 == 0 ? 0 : it % 6 == 1 ? 100 : (int) pick(1, 99);
+        std::vector<char> pin((size_t) n);
+        int n_ring = 0, n_pin = 0;
+        for (auto& x : pin) { x = pick(0, 99) < p; ++(x ? n_pin : n_ring); }
+        const double link = 0.06 + 0.02 * (double) pick(0, 12), host = 0.3 + 0.1 * (double) pick(0, 25), call = 0.002 * (double) pick(1, 5);
+        CopyModel a(link, host, call), b(link, host, call);
+        int j = 0;
+        for (const char x : pin) { if (x) a.queue(); else a.ring(j++); }
+        int next_ring = 0, next_pin = 0, waits = 0;
+        bool order = true;
+        const bool done = strata::nano::copy_ready_first(
+            n_ring, n_pin, [&](int k) { return b.ready_at(k) <= b.now; }, [&] { return b.ends.size() < 4 || b.ends[b.ends.size() - 4] <= b.now; },
+            [&](int k) { order = order && k == next_ring++; b.ring(k); return true; }, [&](int k) { order = order && k == next_pin++; b.queue(); return true; },
+            [&] { b.now += 0.001; ++waits; });
+        check(done && order && next_ring == n_ring && next_pin == n_pin, "copy order: every blob once, each kind in its order");
+        if (n_ring == 0 || n_pin == 0) check(a.link == b.link && waits == 0, "copy order: one kind only, as before");
+        check(b.link <= a.link + 0.02, "copy order: the last copy lands later than in the ids' order");
+        sum_old += a.link;
+        sum_new += b.link;
+        worst = std::max(worst, b.link - a.link);
+        // a failure ends it at once
+        const int stop = (int) pick(1, n);
+        int calls = 0;
+        auto one = [&](int) { return ++calls < stop; };
+        check(!strata::nano::copy_ready_first(n_ring, n_pin, [&](int) { return rng() % 2 == 0; }, [&] { return rng() % 2 == 0; }, one, one, [] {}) && calls == stop, "copy order: a failure ends it");
+    }
+    std::printf("  model of a layer's copies: %.1f -> %.1f ms on average, at worst %.2f ms later\n", sum_old / 1500, sum_new / 1500, worst);
+}
+
+// ---- a prompt's group tables: the groups of the old tables, those on the card first, the others in the old order
+void test_group_tables() {
+    constexpr int kE = 512, kK = 10;
+    static uint8_t mem[kE];
+    for (int it = 0; it < 1500; ++it) {
+        const int64_t ne = pick(1, 700) * kK;
+        const int n_rounds = it % 3 == 0 ? 1 : (int) pick(1, 5);
+        const bool landed = rng() % 2 == 0;
+        std::vector<int32_t> ids((size_t) ne), cnt(kE), off(kE + 1), order((size_t) ne), used, rnd(kE);
+        std::vector<int8_t> kind(kE);
+        std::vector<const uint8_t*> eptr(kE);
+        const int64_t range = it % 4 == 0 ? pick(1, 12) : kE;
+        const int only = it % 5 == 0 ? (int) pick(1, 4) : 0;
+        for (auto& x : ids) { x = (int32_t) pick(0, range - 1); ++cnt[(size_t) x]; }
+        for (int e = 0; e < kE; ++e) {
+            off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
+            eptr[(size_t) e] = mem + e;
+            if (cnt[(size_t) e] == 0) continue;
+            used.push_back(e);
+            kind[(size_t) e] = (int8_t) (only ? only : pick(1, 4));
+            if (kind[(size_t) e] == 3) rnd[(size_t) e] = (int32_t) pick(0, n_rounds - 1);
+        }
+        std::vector<int32_t> at(off.begin(), off.end() - 1);
+        for (int64_t i = 0; i < ne; ++i) order[(size_t) at[(size_t) ids[(size_t) i]]++] = (int32_t) i;
+        struct Tab { std::vector<unsigned long long> p; std::vector<int32_t> s, c, t, d, first; };
+        const size_t cap = (size_t) ne + kE + 2;
+        auto tab = [&] { return Tab{std::vector<unsigned long long>(cap), std::vector<int32_t>(cap), std::vector<int32_t>((size_t) n_rounds + 1), std::vector<int32_t>(cap), std::vector<int32_t>(cap), {}}; };
+        Tab o = tab(), w = tab();
+        int64_t g = 0, ei = 0;   // the old loop
+        o.first.assign((size_t) n_rounds + 1, 0);
+        for (int r = 0; r < n_rounds; ++r) {
+            o.first[(size_t) r] = (int32_t) g;
+            for (const int32_t e : used) {
+                const int8_t k = kind[(size_t) e];
+                if (k == 4) continue;
+                if (r == 0 ? (k == 3 && rnd[(size_t) e] != 0) : (k != 3 || rnd[(size_t) e] != r)) continue;
+                for (int32_t a = off[(size_t) e]; a < off[(size_t) e + 1]; a += 8) {
+                    const int32_t b = std::min(a + 8, off[(size_t) e + 1]);
+                    o.p[(size_t) g] = (unsigned long long) (uintptr_t) eptr[(size_t) e];
+                    o.s[(size_t) g] = (int32_t) ei;
+                    ++g;
+                    for (int32_t q = a; q < b; ++q, ++ei) { o.t[(size_t) ei] = order[(size_t) q] / kK; o.d[(size_t) ei] = order[(size_t) q]; }
+                }
+            }
+            o.c[(size_t) r] = (int32_t) (g - o.first[(size_t) r]);
+        }
+        o.first[(size_t) n_rounds] = (int32_t) g;
+        o.s[(size_t) g] = (int32_t) ei;
+        const strata::nano::PromptGroups t{w.p.data(), w.s.data(), w.c.data(), w.t.data(), w.d.data()};
+        const int32_t n = strata::nano::group_prompt_experts(used, kind.data(), rnd.data(), off.data(), order.data(), eptr.data(), n_rounds, landed, kK, t, w.first);
+        check(n == ei && w.first.back() == g && w.s[(size_t) g] == ei, "group tables: as many groups and entries");
+        const int32_t early = w.first[0];
+        check(w.c[(size_t) n_rounds] == early && w.c[0] + early == o.c[0], "group tables: the groups in front of round 0 and round 0's");
+        auto group = [&](const Tab& x, int64_t i) {
+            std::vector<int64_t> v{(int64_t) x.p[(size_t) i]};
+            for (int32_t q = x.s[(size_t) i]; q < x.s[(size_t) i + 1]; ++q) { v.push_back(x.t[(size_t) q]); v.push_back(x.d[(size_t) q]); }
+            return v;
+        };
+        std::vector<std::vector<int64_t>> a, b;
+        for (int64_t i = 0; i < o.first[1]; ++i) {   // the old round 0 in its order: first what is there, then the rest
+            const int8_t k = kind[(size_t) (o.p[(size_t) i] - (unsigned long long) (uintptr_t) mem)];
+            if (k == 1 || (k == 2 && landed)) a.push_back(group(o, i));
+        }
+        check((int64_t) a.size() == early, "group tables: only blobs on the card in front");
+        for (int64_t i = 0; i < o.first[1]; ++i) {
+            const int8_t k = kind[(size_t) (o.p[(size_t) i] - (unsigned long long) (uintptr_t) mem)];
+            if (!(k == 1 || (k == 2 && landed))) a.push_back(group(o, i));
+        }
+        for (int64_t i = o.first[1]; i < g; ++i) a.push_back(group(o, i));
+        for (int64_t i = 0; i < g; ++i) b.push_back(group(w, i));
+        check(a == b, "group tables: the same groups");
+        for (int r = 1; r < n_rounds; ++r) check(w.first[(size_t) r] == o.first[(size_t) r] && w.c[(size_t) r] == o.c[(size_t) r], "group tables: the later rounds");
     }
 }
 
@@ -816,7 +945,7 @@ int main(int argc, char** argv) {
     }
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
-        {"q8row", test_q8_row}, {"product", test_token_product}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
+        {"q8row", test_q8_row}, {"product", test_token_product}, {"narrow", test_narrow}, {"prompt", test_prompt_groups}, {"copyorder", test_copy_order}, {"grouptables", test_group_tables},
         {"load", test_load}, {"packed", test_packed}, {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking}, {"draftids", test_draft_ids},
     };
     for (const auto& p : parts) {

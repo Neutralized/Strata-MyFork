@@ -743,9 +743,19 @@ void nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long lo
                         int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
                         float clamp, void* stream) {
     if (cap_groups <= 0) return;
+    nano_mxfp4_grouped_on(nano_experts_path_for(cap_groups, n_in, n_ff, n_out), grp_up, grp_down, down_off, grp_start, n_groups, ent_tok,
+                          ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, stream);
+}
+
+void nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
+                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
+                           int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
+                           float clamp, void* stream) {
+    if (cap_groups <= 0) return;
     cudaStream_t s = (cudaStream_t) stream;
+    (void) path;
 #if defined(NX_FAST_PATHS)
-    switch (nano_experts_path_for(cap_groups, n_in, n_ff, n_out)) {
+    switch (path) {
     case kNanoPathWmma:   // prompt: 128 rows a step (8 warps x 1 tile), up 4 row chunks a block, tiles of <= 32 entries (4 merged groups)
         fast_launch<0, 8, 2, 4, 1, 8, 1, 4>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in,
                                          n_ff, n_out, clamp, s);

@@ -714,6 +714,24 @@ void experts() {
             release();
         }
         before::nx::nano_experts_force_path(sk::kNanoPathAuto); sk::nano_experts_force_path(sk::kNanoPathAuto);
+        // a prompt's round in one launch against the same groups in two, some experts first, both on the whole round's path (81 groups and more: tiles)
+        for (int f16 = 0; f16 < 2; ++f16) for (int kind = 0; kind < 4; ++kind) for (int groups : {2, 60, 80, 81, 82, 100, 300}) for (int share : {1, 30, 50, 99}) {
+            g_act_f16 = f16 != 0; g_f32_mid = f16;
+            struct G { int e; std::vector<int32_t> tok, dst; };
+            std::vector<G> a, b; std::vector<char> first((size_t) EX); for (auto& f : first) f = (int) (rng() % 100) < share; first[0] = 1; first[1] = 0;
+            int ne = 0; for (int g = 0, e = 0; g < groups; ++e) { const int m = std::min(groups - g, e < 2 ? 1 : 1 + (int) (rng() % (unsigned) (2 * groups / EX + 1))); for (int k = 0; k < m; ++k, ++g) { G x{e % EX, {}, {}}; const int n = k + 1 < m ? 8 : 1 + (int) (rng() % 8); for (int i = 0; i < n; ++i) { x.tok.push_back((int32_t) (rng() % RT)); x.dst.push_back(ne++); } a.push_back(x); } }
+            std::vector<int32_t> pl((size_t) ne); for (int i = 0; i < ne; ++i) pl[(size_t) i] = i; std::shuffle(pl.begin(), pl.end(), rng); for (auto& x : a) for (auto& d : x.dst) d = pl[(size_t) d];
+            for (int w1 = 1; w1 >= 0; --w1) for (const auto& x : a) if (first[(size_t) x.e] == w1) b.push_back(x);
+            int early = 0; for (const auto& x : a) early += first[(size_t) x.e];
+            struct T { unsigned long long* p; int32_t *s, *t, *d; };
+            auto table = [&](const std::vector<G>& v) { std::vector<unsigned long long> p; std::vector<int32_t> s, t, d; for (const auto& x : v) { p.push_back((unsigned long long) (uintptr_t) (dw + (size_t) x.e * eb)); s.push_back((int32_t) t.size()); t.insert(t.end(), x.tok.begin(), x.tok.end()); d.insert(d.end(), x.dst.begin(), x.dst.end()); } s.push_back((int32_t) t.size()); return T{up(p), up(s), up(t), up(d)}; };
+            const T ta = table(a), tb = table(b); int32_t* pn = up(std::vector<int32_t>{groups, early, groups - early});
+            uint16_t *x = up(to16(gen((size_t) RT * IO, 1.0f, kind), f16 != 0)), *in = (uint16_t*) alloc((size_t) ne * FF * 2); float* o = (float*) alloc((size_t) ne * IO * 4);
+            const int path = sk::nano_experts_path_for(groups, IO, FF, IO); const std::string at = label("groups", groups); const char* tm = at_if(f16 && kind == 0 && !scales && share == 50, at);
+            check("experts, a round in two launches", {out(o, (size_t) ne * IO * 4, F32)}, [&] { before::nx::nano_mxfp4_grouped(ta.p, nullptr, ub, ta.s, pn, ta.t, ta.d, groups, x, in, o, IO, FF, IO, 16.0f, st); },
+                  [&] { sk::nano_mxfp4_grouped_on(path, tb.p, nullptr, ub, tb.s, pn + 1, tb.t, tb.d, early, x, in, o, IO, FF, IO, 16.0f, st); sk::nano_mxfp4_grouped_on(path, tb.p + early, nullptr, ub, tb.s + early, pn + 2, tb.t, tb.d, groups - early, x, in, o, IO, FF, IO, 16.0f, st); }, tm);
+            release();
+        }
         CK(cudaFree(dw));
     }
     report();

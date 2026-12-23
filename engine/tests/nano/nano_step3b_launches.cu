@@ -276,6 +276,24 @@ void picks() {
         }
         release();
     }
+    // a window without logits: the flags from the head's input rows, against a look at every value on the host
+    for (const bool half : {true, false}) for (int kind = 0; kind < 6; ++kind) {
+        g_act_f16 = half;
+        const int R = 16, F = sk::kNonfiniteBlocks;
+        const float lim = half ? 65504.0f : 3e38f;
+        std::vector<float> f = gen((size_t) R * kHidden, 1.0f, kind == 3 ? 3 : kind == 5 ? 0 : kind);
+        for (auto& x : f) if (std::isfinite(x)) x = std::min(std::max(x, -lim), lim);                                       // the largest finite values stay finite
+        for (int r = 0; r < R && kind >= 4; r += kind - 3) f[(size_t) r * kHidden + (r == 0 ? 0 : r == 2 ? kHidden - 1 : (int) (rng() % (unsigned) kHidden))] = r % 3 == 0 ? nan : r % 3 == 1 ? inf : -inf;
+        const auto h16 = to16(f, half);
+        std::vector<uint32_t> want((size_t) R * F, 0u);
+        const uint16_t expo = half ? 0x7c00 : 0x7f80;
+        for (size_t i = 0; i < h16.size(); ++i) if ((h16[i] & expo) == expo) want[i / kHidden * F] = 1u;
+        const uint16_t* h = up(h16); const uint32_t* w = up(want); uint32_t* fl = up(std::vector<uint32_t>((size_t) R * F, 5u));
+        for (int T : {1, 2, 3, 4, 8, 16})
+            check("finite check without logits", {out(fl, (size_t) T * F * 4)},
+                  [&] { CK(cudaMemcpyAsync(fl, w, (size_t) T * F * 4, cudaMemcpyDeviceToDevice, st)); }, [&] { nano_finite_rows16(h, T, kHidden, fl, st); }, nullptr);
+        release();
+    }
     report();
 }
 }  // namespace

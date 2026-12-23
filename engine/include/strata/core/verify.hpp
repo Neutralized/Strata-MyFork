@@ -218,7 +218,14 @@ public:
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
-    void set_head_sampling(bool on) { head_sampling_ = on; fl_sample_stale_ = true; if (next_) next_->set_head_sampling(on); }
+    /// `logits` false (with `on` false): nobody reads the windows' logits either; a Nano window then ends at the head's input rows
+    /// (final_R, #879's check on them).  The other builds compute them all the same.
+    void set_head_sampling(bool on, bool logits = true) {
+        head_sampling_ = on;
+        head_logits_wanted_ = on || logits;
+        fl_sample_stale_ = true;
+        if (next_) next_->set_head_sampling(on, logits);
+    }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -669,6 +676,7 @@ private:
     int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
+    bool head_logits_wanted_ = true;     ///< set_head_sampling's `logits`
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
@@ -692,8 +700,8 @@ private:
     bool nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* out, std::string& err);
     bool nano_commit(int n_keep, std::string& err);
     void nano_free();
-    bool nano_record(int T, std::string& err);
-    bool nano_capture(int T, std::string& err);
+    bool nano_record(int T, bool head, std::string& err);    ///< head false: a last stage without logits and picks
+    bool nano_capture(int T, bool head, std::string& err);
     bool nano_record_commit(int keep, std::string& err);
     bool nano_commit_exec(int keep, std::string& err);
     bool nano_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);

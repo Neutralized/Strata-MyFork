@@ -51,6 +51,12 @@ inline constexpr int kNanoPathAuto = 0, kNanoPathScalar = 1, kNanoPathDp4a = 2, 
 inline constexpr int kNanoWmmaMinGroups = 81;
 /// The path nano_mxfp4_grouped takes for this call on the current device.
 int nano_experts_path_for(int64_t cap_groups, int n_in, int n_ff, int n_out);
+/// nano_mxfp4_grouped on a given path (nano_experts_path_for's answer for this shape): the parts of a round launched one after the
+/// other all take the whole round's, so every row gets the bits of one launch.
+void nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
+                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
+                           int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
+                           float clamp, void* stream);
 /// Tests / A-B: force a path (kNanoPathAuto = the rule above); a fast path still needs gfx12 and the shapes.
 void nano_experts_force_path(int path);
 /// Tests: 0 = both kernels, 1 = the fast paths' up kernel only, 2 = their down kernel only (timing split).

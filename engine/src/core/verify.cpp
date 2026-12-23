@@ -7276,6 +7276,7 @@ struct Verifier::NanoWin {
     // ---- the window graphs: one per window size; the commit graphs: one per kept-row count
     bool graphs = false;
     cudaGraphExec_t exec[strata::kernels::kWindowMaxT + 1] = {};
+    cudaGraphExec_t exec_nh[strata::kernels::kWindowMaxT + 1] = {};   ///< the last stage's without logits and picks (set_head_sampling)
     cudaGraphExec_t cexec[strata::kernels::kWindowMaxT + 1] = {};
     int ring_n[strata::kernels::kWindowMaxT + 1] = {};                       ///< rings (doorbells) per window size
     bool amax_joined[strata::kernels::kWindowMaxT + 1] = {};                 ///< the recorded window's arg-max is nano_argmax_finite_rows
@@ -7409,6 +7410,8 @@ void Verifier::nano_free() {
     const OnDevice on_device(device_ >= 0 ? device_ : 0);
     if (cs_ != nullptr) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : n->exec)
+        if (e != nullptr) cudaGraphExecDestroy(e);
+    for (cudaGraphExec_t& e : n->exec_nh)
         if (e != nullptr) cudaGraphExecDestroy(e);
     for (cudaGraphExec_t& e : n->cexec)
         if (e != nullptr) cudaGraphExecDestroy(e);
@@ -7643,7 +7646,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
 
 // The whole window on cs_ (captured into a graph, or enqueued eagerly): positions and inputs from the mapped staging,
 // the stage's blocks with the doorbell expert tier, the hand-off or the head (+ argmax into the mapped picks).
-bool Verifier::nano_record(int T, std::string& err) {
+bool Verifier::nano_record(int T, bool head, std::string& err) {
     using namespace strata::nano;
     NanoWin* n = nano_;
     SessionState& ss = *ss_;
@@ -7702,10 +7705,14 @@ bool Verifier::nano_record(int T, std::string& err) {
     } else {
         uint8_t* act = T <= 6 ? n->scratch.act_q8 : nullptr;   // UP head_q8: the act image for short windows
         head_read(st, n->w->head, n->streams, T, n->h_d, act);
-        if (!head_logits(st, n->scratch, n->w->head, n->h_d, act, T, n->logits, err)) return false;
-        // the picks, and #879: a row with a NaN or an infinity is reported by note_nonfinite (n_vocab_ is kVocab)
-        n->amax_joined[T] = nan_guard_on() && m_nf_ != nullptr;
-        if (n->amax_joined[T]) strata::nano::nk::nano_argmax_finite_rows(n->logits, T, (int) n_vocab_, m_nf_, n->amax, m_out_, st);
+        if (head && !head_logits(st, n->scratch, n->w->head, n->h_d, act, T, n->logits, err)) return false;
+        // the picks, and #879: a row with a NaN or an infinity is reported by note_nonfinite (n_vocab_ is kVocab).  Without the head its
+        // input rows are looked at: the flags are this window's either way, and finite rows give finite logits
+        const bool guard = nan_guard_on() && m_nf_ != nullptr;
+        if (head) n->amax_joined[T] = guard;   // (the window without logits has no sampler behind it)
+        if (!head) {
+            if (guard) strata::nano::nk::nano_finite_rows16(n->h_d, T, kHidden, m_nf_, st);
+        } else if (guard) strata::nano::nk::nano_argmax_finite_rows(n->logits, T, (int) n_vocab_, m_nf_, n->amax, m_out_, st);
         else strata::kernels::argmax_rows(n->logits, T, (int) n_vocab_, n->amax, m_out_, st);
         NanoWin::wstamp_tag(121, st);
     }
@@ -7714,15 +7721,16 @@ bool Verifier::nano_record(int T, std::string& err) {
     return true;
 }
 
-bool Verifier::nano_capture(int T, std::string& err) {
+bool Verifier::nano_capture(int T, bool head, std::string& err) {
     NanoWin* n = nano_;
-    if (n->exec[T] != nullptr) return true;
+    cudaGraphExec_t& exec = head ? n->exec[T] : n->exec_nh[T];
+    if (exec != nullptr) return true;
     const OnDevice on_device(device_);
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = std::string("capture begin: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    const bool rec = nano_record(T, err);
+    const bool rec = nano_record(T, head, err);
     cudaGraph_t graph = nullptr;
     const cudaError_t ee = cudaStreamEndCapture(cs_, &graph);
     if (!rec || ee != cudaSuccess || graph == nullptr) {
@@ -7731,10 +7739,10 @@ bool Verifier::nano_capture(int T, std::string& err) {
         (void) cudaGetLastError();
         return false;
     }
-    const cudaError_t ie = cudaGraphInstantiate(&n->exec[T], graph, nullptr, nullptr, 0);
+    const cudaError_t ie = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
-        n->exec[T] = nullptr;
+        exec = nullptr;
         err = std::string("instantiate: ") + cudaGetErrorString(ie);
         (void) cudaGetLastError();
         return false;
@@ -7855,22 +7863,24 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
     }
     n->h_launch = host_ns();
     n->h_ring.clear();
-    if (n->graphs && n->exec[T] == nullptr && !nano_capture(T, err)) {
+    // (the diagnostics read the logits, and the stamps belong to the whole window)
+    const bool head = le_ < kLayers || head_logits_wanted_ || n->sd != nullptr || nano_dbg() || nano_trace_on();
+    if (n->graphs && !nano_capture(T, head, err)) {
         std::fprintf(stderr, "strata verify (nano): the %d-token window graph was not captured (%s): the windows run eagerly\n", T, err.c_str());
         err.clear();
         (void) cudaGetLastError();
         n->graphs = false;
     }
     if (n->graphs) {
-        const cudaError_t le = cudaGraphLaunch(n->exec[T], cs_);
+        const cudaError_t le = cudaGraphLaunch(head ? n->exec[T] : n->exec_nh[T], cs_);
         if (le != cudaSuccess) { err = std::string("verify (nano): launch: ") + cudaGetErrorString(le); return false; }
-    } else if (!nano_record(T, err)) {
+    } else if (!nano_record(T, head, err)) {
         return false;
     }
     // The request's sampler right behind the head (not inside the graph: its parameters change per request), so the picks are
     // there when the window ends.  Penalties, a bias and the draft judge keep their own path after the window.
     fl_sampled_ = fl_sample_stale_ = false;
-    if (le_ == kLayers && head_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && hist_d_ == nullptr &&
+    if (le_ == kLayers && head && head_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && hist_d_ == nullptr &&
         sampling_.penalty_last_n <= 0 && sampling_.logit_bias == nullptr && !spec_measure_ && (spec_q_ == nullptr || spec_nq_ <= 0)) {
         // no submit asked for here: the runtime sends what follows one only after that batch has ended, so the sampler and the end mark
         // would reach the card late.  The query behind them submits (the runtime also does by itself, every 256 commands).
@@ -8101,7 +8111,7 @@ bool Verifier::nano_capture_all(std::string& err) {
     if (!n->graphs) return true;   // the eager record serves pipelined windows as well
     const OnDevice on_device(device_);
     for (int T = 1; T <= max_t_; ++T)
-        if (!nano_capture(T, err)) return false;
+        if (!nano_capture(T, true, err) || (le_ == strata::nano::kLayers && !nano_capture(T, false, err))) return false;
     for (int k = 1; k <= max_t_; ++k)
         if (n->cexec[k] == nullptr) {
             if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
