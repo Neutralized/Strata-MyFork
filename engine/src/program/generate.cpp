@@ -23435,7 +23435,8 @@ int main(int argc, char** argv) {
                 // waiting for the stages' events) would queue copies behind windows that need this loop, beside it.
                 adapt_fence = [&]() {
                     stage_record(fence_ev);
-                    while (!stage_passed(fence_ev)) std::this_thread::yield();
+                    // (asleep between two questions: asked without a pause, the wait took a core for up to two windows)
+                    while (!stage_passed(fence_ev)) std::this_thread::sleep_for(std::chrono::microseconds(500));
                 };
                 src.prepare_overrides();
                 // The swaps land in two steps.  Once their copies are done, the incoming experts are resident (the plans
