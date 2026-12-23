@@ -9,12 +9,14 @@
 // head reads A + D, 18 bytes of 34, as many as a Q4_0 copy has: q' = the middle of the 16 values q can have there.
 #include "nano_kernels.cuh"
 #include "nano_planes.hpp"
+#include "../kernels/cuda/lane_ops.cuh"
 
 #include <cstdio>
 #include <type_traits>
 
 namespace strata::nano::nk {
 namespace {
+namespace lanes = strata::kernels::lanes;
 
 constexpr int kBlkA = 16, kBlkD = 2;   // bytes a block: a row of the first part is A, D; of the second L
 constexpr int kMaxT = 8;                     // activation rows a launch
@@ -113,13 +115,11 @@ __global__ void __launch_bounds__(128) k_px_act(const uint16_t* __restrict__ A, 
     for (int blk = wid; blk < K / 32; blk += 4) planes_act_block(px_act<H16>(A[(size_t) t * K + blk * 32 + lane]), blk, lane, out[t]);
 }
 
-// all N rows from A + D in int8.  A lane takes 16 values of a block, two words of A.
+// M activation rows times the ROWS weight rows at p (A + D) in int8, on NW warps.  A lane takes 16 values of a block, two words of A.
+// part: the block's shared memory.  Every head from the upper half goes through here: the same bits for a row wherever it stands.
 template <int M, int ROWS, int NW, int U>
-__global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int K, int N) {
-    static_assert(M * ROWS <= NW * 32);   // a thread writes one result
-    __shared__ float part[NW][M][ROWS];
-    const int row0 = (int) blockIdx.x * ROWS, nblk = K >> 5, units = K >> 4;
-    const size_t row_bytes = (size_t) nblk * (kBlkA + kBlkD);
+__device__ __forceinline__ void px_upper_rows(const uint8_t* const (&p)[ROWS], const PlanesAct* __restrict__ act, int K, float (*part)[M][ROWS]) {
+    const int nblk = K >> 5, units = K >> 4;
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     float acc[M][ROWS] = {};
     for (int g = threadIdx.x; g < units; g += NW * 32 * U) {
@@ -138,9 +138,8 @@ __global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict_
                 }
 #pragma unroll
                 for (int r = 0; r < ROWS; ++r) {
-                    const uint8_t* p = W + (size_t) (row0 + (row0 + r < N ? r : 0)) * row_bytes;
-                    a[u][r] = *reinterpret_cast<const uint2*>(p + i * 8);
-                    d[u][r] = reinterpret_cast<const half*>(p + nblk * kBlkA)[blk];
+                    a[u][r] = *reinterpret_cast<const uint2*>(p[r] + i * 8);
+                    d[u][r] = reinterpret_cast<const half*>(p[r] + nblk * kBlkA)[blk];
                 }
             }
         }
@@ -168,6 +167,21 @@ __global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict_
             const float v = px_warp_sum(acc[m][r]);
             if (lane == 0) part[wid][m][r] = v;
         }
+}
+// the launch's shape: rows, warps and blocks of weights read ahead a block
+constexpr int kUpRows = 2, kUpWarps = 2, kUpAhead = 3;
+
+// all N rows
+template <int M, int ROWS, int NW, int U>
+__global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int K, int N) {
+    static_assert(M * ROWS <= NW * 32);   // a thread writes one result
+    __shared__ float part[NW][M][ROWS];
+    const int row0 = (int) blockIdx.x * ROWS;
+    const size_t row_bytes = (size_t) (K >> 5) * (kBlkA + kBlkD);
+    const uint8_t* p[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) p[r] = W + (size_t) (row0 + (row0 + r < N ? r : 0)) * row_bytes;
+    px_upper_rows<M, ROWS, NW, U>(p, act, K, part);
     __syncthreads();
     const int e = threadIdx.x;
     if (e >= M * ROWS) return;
@@ -177,6 +191,83 @@ __global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict_
 #pragma unroll
     for (int i = 1; i < NW; ++i) v += part[i][m][e % ROWS];
     out[(size_t) m * N + col] = v;
+}
+
+// ---- the short head (nano_planes.hpp): the slots' rows
+__device__ __forceinline__ int px_slots(int first, const int32_t* count, int max_list) { return first + (max_list > 0 ? min(max(*count, 0), max_list) : 0); }
+template <int ROWS, int NW, int U>
+__global__ void __launch_bounds__(NW * 32) k_px_upper_short(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int K, int N,
+                                                            int first, const int32_t* __restrict__ list, const int32_t* __restrict__ count, int max_list) {
+    __shared__ float part[NW][1][ROWS];
+    const int slot0 = (int) blockIdx.x * ROWS, n = px_slots(first, count, max_list);
+    if (slot0 >= n) return;
+    const size_t row_bytes = (size_t) (K >> 5) * (kBlkA + kBlkD);
+    const uint8_t* p[ROWS];
+    bool in[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int slot = slot0 + (slot0 + r < n ? r : 0), row = slot < first ? slot : list[slot - first];
+        in[r] = row >= 0 && row < N;
+        p[r] = W + (size_t) (in[r] ? row : 0) * row_bytes;
+    }
+    px_upper_rows<1, ROWS, NW, U>(p, act, K, part);
+    __syncthreads();
+    const int e = threadIdx.x;
+    if (e >= ROWS || slot0 + e >= n) return;
+    float v = part[0][0][e];
+#pragma unroll
+    for (int i = 1; i < NW; ++i) v += part[i][0][e];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) if (r == e && !in[r]) v = __int_as_float(0xff800000);
+    out[slot0 + e] = v;
+}
+
+// The pick and its probability, one block: the largest value first, then the sum of exp(value - largest) and the lowest id that has it.
+// A thread takes four slots at a time.
+__global__ void __launch_bounds__(1024) k_px_short_pick(const float* __restrict__ logits, int first, const int32_t* __restrict__ list, const int32_t* __restrict__ count,
+                                                        int max_list, int32_t* __restrict__ id, float* __restrict__ prob) {
+    constexpr int kWarps = 32, kNone = 0x7fffffff;
+    __shared__ float s_max[kWarps], s_sum[kWarps];
+    __shared__ int s_id[kWarps];
+    const int n = px_slots(first, count, max_list), tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const float ninf = __int_as_float(0xff800000);
+    float m = ninf;
+#pragma unroll 4
+    for (int v = 4 * tid; v < n; v += 4 * 32 * kWarps) {
+        const float4 x = *reinterpret_cast<const float4*>(logits + v);
+        if (x.x > m) m = x.x;                       // (a NaN never)
+        if (v + 1 < n && x.y > m) m = x.y;
+        if (v + 2 < n && x.z > m) m = x.z;
+        if (v + 3 < n && x.w > m) m = x.w;
+    }
+    m = lanes::lane_fmax(m);
+    if (lane == 0) s_max[wid] = m;
+    __syncthreads();
+    m = lanes::lane_fmax(s_max[lane]);
+    float sum = 0.0f;
+    int best = kNone;
+    const auto take = [&](int slot, float x) {
+        sum += __expf(x - m);
+        if (x == m) best = min(best, slot < first ? slot : list[slot - first]);
+    };
+#pragma unroll 4
+    for (int v = 4 * tid; v < n; v += 4 * 32 * kWarps) {
+        const float4 x = *reinterpret_cast<const float4*>(logits + v);
+        take(v, x.x);
+        if (v + 1 < n) take(v + 1, x.y);
+        if (v + 2 < n) take(v + 2, x.z);
+        if (v + 3 < n) take(v + 3, x.w);
+    }
+    sum = lanes::lane_sum(sum);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, o));
+    if (lane == 0) { s_sum[wid] = sum; s_id[wid] = best; }
+    __syncthreads();
+    if (tid != 0) return;
+    float all = 0.0f;
+    for (int w = 0; w < kWarps; ++w) { all += s_sum[w]; best = min(best, s_id[w]); }
+    *id = m > ninf ? best : 0;
+    *prob = n > 0 ? 1.0f / all : 0.0f;
 }
 
 // all N rows from all planes: the Q8_0 head's own bits
@@ -236,6 +327,10 @@ bool px_by_t(int T, F&& f) {
     default: return false;
     }
 }
+void px_act_rows(const uint16_t* A, int K, int T, PlanesAct* z, cudaStream_t st) {
+    if (nano_act_f16()) k_px_act<true><<<(unsigned) T, 128, 0, st>>>(A, K, z);
+    else k_px_act<false><<<(unsigned) T, 128, 0, st>>>(A, K, z);
+}
 void px_clear() { if (cudaPeekAtLastError() == cudaErrorNotReady) cudaGetLastError(); }   // a stream query's answer, not a failure of what follows
 bool px_ok(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -270,13 +365,32 @@ bool nano_planes_upper(const void* W, const uint16_t* A, float* out, int K, int 
     if (!nano_planes_shape(K, N) || T < 1 || T > kMaxT) return false;
     PlanesAct* z = static_cast<PlanesAct*>(act);
     const uint8_t* w = static_cast<const uint8_t*>(W);
-    if (act_ready) {}
-    else if (nano_act_f16()) k_px_act<true><<<(unsigned) T, 128, 0, st>>>(A, K, z);
-    else k_px_act<false><<<(unsigned) T, 128, 0, st>>>(A, K, z);
+    if (!act_ready) px_act_rows(A, K, T, z, st);
     (void) px_by_t(T, [&](auto m) {
-        k_px_upper<decltype(m)::value, 2, 2, 3><<<(unsigned) ((N + 1) / 2), 64, 0, st>>>(w, z, out, K, N);
+        k_px_upper<decltype(m)::value, kUpRows, kUpWarps, kUpAhead><<<(unsigned) ((N + kUpRows - 1) / kUpRows), kUpWarps * 32, 0, st>>>(w, z, out, K, N);
     });
     return px_ok("upper half");
+}
+
+static bool px_short_shape(int first, const int32_t* list, const int32_t* count, int max_list) {
+    return first >= 0 && max_list >= 0 && max_list <= 0x7fffff00 - first && first + max_list > 0 && (max_list == 0 || (list != nullptr && count != nullptr));
+}
+int nano_planes_short_slots(int first, int max_list) { return (first + max_list + 3) & ~3; }
+bool nano_planes_upper_short(const void* W, const uint16_t* A, float* out, int K, int N, int first, const int32_t* list, const int32_t* count, int max_list,
+                             void* act, cudaStream_t st, bool act_ready) {
+    px_clear();
+    if (!nano_planes_shape(K, N) || first > N || !px_short_shape(first, list, count, max_list)) return false;
+    PlanesAct* z = static_cast<PlanesAct*>(act);
+    if (!act_ready) px_act_rows(A, K, 1, z, st);
+    k_px_upper_short<kUpRows, kUpWarps, kUpAhead><<<(unsigned) ((first + max_list + kUpRows - 1) / kUpRows), kUpWarps * 32, 0, st>>>(
+        static_cast<const uint8_t*>(W), z, out, K, N, first, list, count, max_list);
+    return px_ok("short head");
+}
+bool nano_planes_short_pick(const float* logits, int first, const int32_t* list, const int32_t* count, int max_list, int32_t* id, float* prob, cudaStream_t st) {
+    px_clear();
+    if (!px_short_shape(first, list, count, max_list) || (reinterpret_cast<uintptr_t>(logits) & 15u) != 0) return false;
+    k_px_short_pick<<<1, 1024, 0, st>>>(logits, first, list, count, max_list, id, prob);
+    return px_ok("short head's pick");
 }
 
 }  // namespace strata::nano::nk

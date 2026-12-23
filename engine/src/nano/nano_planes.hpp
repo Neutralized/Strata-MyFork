@@ -17,6 +17,18 @@ bool nano_planes_full(const void* W, const uint16_t* A, float* out, int K, int N
 size_t nano_planes_act_bytes(int T);
 bool nano_planes_upper(const void* W, const uint16_t* A, float* out, int K, int N, int T, void* act, cudaStream_t st, bool act_ready = false);
 
+/// The short head: nano_planes_upper for one activation row and some of the N rows, slot by slot.  Slots 0 .. first - 1 are the rows of
+/// those ids, slot first + i is row list[i] (any order, each id once and not below `first`) for i < *count, at most max_list.  list and
+/// count are device memory read when the kernels run, so a captured graph takes another count.  out[slot]: the bits nano_planes_upper gives
+/// that row (-infinity for an id outside 0 .. N - 1); slots from first + *count on are not written.
+int nano_planes_short_slots(int first, int max_list);   ///< the floats `out` needs
+bool nano_planes_upper_short(const void* W, const uint16_t* A, float* out, int K, int N, int first, const int32_t* list, const int32_t* count, int max_list,
+                             void* act, cudaStream_t st, bool act_ready = false);
+/// Behind it, one launch without scratch: *id = argmax_rows' pick among the slots, as a token id (ties to the lowest id, a NaN never, 0
+/// when nothing is above -infinity); *prob = its softmax over the slots only.  The other rows' share s is missing from the sum:
+/// *prob = p / (1 - s), never below the whole head's p for the same pick.  No slots at all: id 0, probability 0.
+bool nano_planes_short_pick(const float* logits, int first, const int32_t* list, const int32_t* count, int max_list, int32_t* id, float* prob, cudaStream_t st);
+
 /// The activations of the drafter's head: blocks of 32 as scale * int8.
 struct PlanesAct { int8_t q[3072]; float s[96]; };
 /// One block, v: this lane's value (a warp a block)
