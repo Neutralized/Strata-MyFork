@@ -6253,6 +6253,11 @@ int main(int argc, char** argv) {
         nopt.split_layer = split_at.empty() ? strata::nano::kLayers : (int) split_at.front();
         nopt.mtp_path = o.mtp;
         nopt.head_planes = !o.mtp.empty() && strata::core::MtpDrafter::nano_shares_head();
+        // Only a drafter on the first card reads the token table there (0.8 GiB; the windows and the prompt read the host's rows): not
+        // one on the split's second card.  Left on the card where that is settled later: a split that can still be given up (auto), and
+        // a drafter that may go first (mtp_first needs its draft vocabulary)
+        const bool drafter_second = !split_auto && nopt.devices[1] != nopt.devices[0] && o.mtp_draft_vocab.empty();
+        nopt.embd_on_device = !o.mtp.empty() && !drafter_second;
         const auto nano_t0 = std::chrono::steady_clock::now();
         if (!strata::nano::load_weights(o.native_preset, nopt, strata::nano::g_weights, err)) {
             std::fprintf(stderr, "strata-nano: load: %s%s\n", err.c_str(), vram_free_note().c_str());
