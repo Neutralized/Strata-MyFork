@@ -2,6 +2,7 @@
 // random and hostile inputs.  Needs no card:
 //   g++ -std=c++20 -O2 -Iinclude tests/nano/nano_host_parity.cpp src/spec/suffix_drafter.cpp -o nano_host_parity -lpthread   (from engine/)
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/draft_ids.hpp"
 #include "strata/core/host_scan.hpp"
 #include "strata/core/profile_rank.hpp"
 #include "strata/core/token_list.hpp"
@@ -764,6 +765,49 @@ void test_packed() {
 }
 }  // namespace
 
+// ---- the short draft head's list (draft_ids.hpp) against a plain one, and the card's copy as the messages build it
+void test_draft_ids() {
+    using Ids = strata::core::DraftIds;
+    check(Ids::fits(262144) && Ids::fits(131072) && !Ids::fits(131071) && !Ids::fits(32000), "draft ids: fits");
+    Ids l;
+    for (const int64_t vocab : {262144ll, 131073ll}) {
+        l.init(vocab);
+        for (int it = 0; it < 40; ++it) {   // requests one after the other on one list
+            const size_t n = it % 8 == 0 ? 0 : (size_t) pick(1, it % 5 == 0 ? 400000 : 20000);
+            std::vector<int64_t> p(n);
+            for (auto& x : p) x = pick(0, vocab - 1);
+            std::vector<int32_t> want;
+            std::vector<char> in((size_t) vocab, 0);
+            auto add = [&](int64_t id, int room) {
+                if (id < Ids::kFirst || id >= vocab || in[(size_t) id] || (int) want.size() >= room) return;
+                in[(size_t) id] = 1;
+                want.push_back((int32_t) id);
+            };
+            for (size_t i = n; i-- > 0;) add(p[i], Ids::kRoom - Ids::kReply);
+            l.begin(p.data(), n);
+            std::vector<int32_t> card((size_t) (Ids::kHead + Ids::kRoom), -1), msg((size_t) Ids::kMessage);
+            const int32_t* im = l.image();
+            std::copy_n(im, l.image_words(), card.begin());
+            const int rounds = it % 5 == 0 ? 120 : 30;
+            for (int r = 0; r < rounds; ++r) {
+                for (int k = (int) pick(0, it % 5 == 0 ? 120 : 9); k > 0; --k) { const int64_t id = rng() % 50 == 0 ? pick(-3, vocab + 3) : pick(0, vocab - 1); add(id, Ids::kRoom); l.add(id); }
+                l.message(msg.data());
+                check(msg[1] >= 0 && msg[1] <= Ids::kMessage - Ids::kHead && msg[0] + msg[1] <= Ids::kRoom && msg[0] == card[0], "draft ids: message");
+                std::copy_n(msg.begin() + Ids::kHead, msg[1], card.begin() + Ids::kHead + msg[0]);
+                card[0] = msg[0] + msg[1];
+            }
+            while (card[0] < l.size()) {
+                l.message(msg.data());
+                std::copy_n(msg.begin() + Ids::kHead, msg[1], card.begin() + Ids::kHead + msg[0]);
+                if (msg[1] == 0) { check(false, "draft ids: ids that are never sent"); break; }
+                card[0] = msg[0] + msg[1];
+            }
+            check(l.size() == (int) want.size() && card[0] == l.size() && std::equal(want.begin(), want.end(), l.ids()) && std::equal(want.begin(), want.end(), card.begin() + Ids::kHead), "draft ids: list");
+            for (int k = 0; k < 2000; ++k) { const int64_t id = pick(-2, vocab + 1); check(l.has(id) == (id >= 0 && id < vocab && (id < Ids::kFirst || in[(size_t) id])), "draft ids: has"); }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::string only;
     for (int i = 1; i < argc; ++i) {
@@ -773,7 +817,7 @@ int main(int argc, char** argv) {
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
         {"q8row", test_q8_row}, {"product", test_token_product}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
-        {"load", test_load}, {"packed", test_packed}, {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking},
+        {"load", test_load}, {"packed", test_packed}, {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking}, {"draftids", test_draft_ids},
     };
     for (const auto& p : parts) {
         if (!only.empty() && only != p.name) continue;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/sampler.hpp"
 
 namespace strata::nano::nk {
@@ -55,6 +56,11 @@ void nano_add2_rmsnorm(const uint16_t* x, const uint16_t* y, const uint16_t* z, 
 /// fence), then its force_token (tok = force[j] when that is >= 0).  out_p, out, force: mapped host memory; force[j] is read first, so
 /// after out[j] nothing of the step touches host memory.
 void nano_select_force(const int32_t* id, const float* prob, int32_t* tok, float* out_p, int32_t* out, const int32_t* force, int j, void* stream);
+
+/// copy_from_mapped_multi of n <= 3 copies, and a round's new ids for the short head: message (mapped, `words` long) = {start, n, 0, 0, ids}
+/// (core/draft_ids.hpp) -> list[start + i] = id i, *count = start + n, nothing past `room`.  All in all at most 128 words
+void nano_round_inputs(const strata::kernels::MappedCopy* copies, int n, const int32_t* message, int words, int32_t* list, int32_t* count, int room,
+                       void* stream);
 
 /// Q8_0 rows (the tokens' own, H / 32 blocks of an fp16 scale and 32 int8, one after the other; 16-byte aligned) into the three streams:
 /// streams [T][3][H] = scale * value, which F32 holds exactly.  The rows may lie in mapped memory.  `pos_d` (or null) gets the T words of

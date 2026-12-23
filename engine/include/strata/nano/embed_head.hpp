@@ -56,5 +56,10 @@ bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const vo
                        float* logits, std::string& err, bool act_ready = false);
 /// MtpCtx::h_act for a one-row draft_head_logits right behind the block; null: that call quantizes h itself (no head in two halves)
 void* draft_head_act(const Scratch& s, const HeadWeights& hw);
+/// One row's draft from some rows of a head in two halves (nano_planes.hpp nano_planes_upper_short, _pick): the ids below `first` and list[0 ..
+/// *count - 1], at most `room` (device memory, read when it runs).  *id: the best of them; *prob: its softmax over them.  logits: by
+/// slot, not by id, nano_planes_short_slots(first, room) floats.  Only where draft_head_act gives a buffer
+bool draft_head_short(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t* h, int first, const int32_t* list, const int32_t* count, int room,
+                      float* logits, int32_t* id, float* prob, std::string& err, bool act_ready = false);
 
 }  // namespace strata::nano

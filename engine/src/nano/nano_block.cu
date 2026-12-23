@@ -1022,6 +1022,18 @@ void* draft_head_act(const Scratch& s, const HeadWeights& hw) {
     return hw.output.type == kHeadPlanes && nano_planes_shape(hw.output.cols, hw.output.rows) && s.lin_xq != nullptr && nano_planes_act_bytes(1) <= s.lin_xq_bytes ? s.lin_xq : nullptr;
 }
 
+bool draft_head_short(void* stream, Scratch& s, const HeadWeights& hw, const uint16_t* h, int first, const int32_t* list, const int32_t* count, int room,
+                      float* logits, int32_t* id, float* prob, std::string& err, bool act_ready) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    void* act = draft_head_act(s, hw);
+    if (act == nullptr || !nano_planes_upper_short(hw.output.d, h, logits, hw.output.cols, hw.output.rows, first, list, count, room, act, st, act_ready) ||
+        !nano_planes_short_pick(logits, first, list, count, room, id, prob, st)) {
+        err = "nano::draft_head_short: reading some of the head's rows failed";
+        return false;
+    }
+    return true;
+}
+
 // ---- Scratch (UP GpuCtx buffers, nc_engine.cu:3460-3540)
 namespace {
 struct Carve {

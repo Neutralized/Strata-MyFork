@@ -419,6 +419,31 @@ __global__ void __launch_bounds__(32) k_nano_select_force(const int32_t* __restr
     __threadfence_system();   // as mtp_select_kernel: the store must not wait in the L2 for the stream's sync
 #endif
 }
+// ---- elementwise.cu copy_from_mapped_multi_kernel for a few words, and the short head's new ids.  A thread reads one mapped word, so the
+// block waits for the bus once.
+struct JnCopies { strata::kernels::MappedCopy c[3]; };
+__global__ void __launch_bounds__(128) k_nano_round_inputs(JnCopies in, const int32_t* message, int words, int32_t* list, int32_t* count, int room) {
+    __shared__ int32_t s_head[2];
+    const int tid = threadIdx.x;
+    const int32_t* src = nullptr;
+    int32_t* dst = nullptr;
+    int at = 0;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int i = tid - at, n = (int) in.c[k].words;
+        if (i >= 0 && i < n) { src = static_cast<const int32_t*>(in.c[k].src) + i; dst = static_cast<int32_t*>(in.c[k].dst) + i; }
+        at += n;
+    }
+    const int m = tid - at;
+    if (m >= 0 && m < words) src = message + m;
+    const int32_t v = src != nullptr ? *lanes::global_mem((const volatile int32_t*) src) : 0;
+    if (dst != nullptr) *lanes::global_mem(dst) = v;
+    if (m == 0 || m == 1) s_head[m] = v;
+    lanes::lds_barrier();
+    const int start = s_head[0], n = s_head[1], i = m - 4;
+    if (i >= 0 && i < n && m < words && start + i < room) list[start + i] = v;
+    if (m == 0) *count = min(start + n, room);
+}
 void jn_norm_shape(int H) {
     if (H < 1 || H > 256 * kNormK) { std::fprintf(stderr, "[nano] FATAL: a joined norm of %d values\n", H); std::abort(); }
 }
@@ -599,6 +624,16 @@ void nano_add2_rmsnorm(const uint16_t* x, const uint16_t* y, const uint16_t* z, 
 void nano_select_force(const int32_t* id, const float* prob, int32_t* tok, float* out_p, int32_t* out, const int32_t* force, int j, void* stream) {
     k_nano_select_force<<<1, 1, 0, (cudaStream_t) stream>>>(id, prob, tok, out_p, out, force, j);
     jn_check("nano_select_force");
+}
+
+void nano_round_inputs(const strata::kernels::MappedCopy* copies, int n, const int32_t* message, int words, int32_t* list, int32_t* count, int room,
+                       void* stream) {
+    JnCopies in{};
+    int64_t all = words;
+    for (int k = 0; k < n && k < 3; ++k) { in.c[k] = copies[k]; all += copies[k].words; }
+    if (n > 3 || words < 4 || all > 128) { std::fprintf(stderr, "[nano] FATAL: a round's inputs: %d copies, %lld words\n", n, (long long) all); std::abort(); }
+    k_nano_round_inputs<<<1, 128, 0, (cudaStream_t) stream>>>(in, message, words, list, count, room);
+    jn_check("nano_round_inputs");
 }
 
 void nano_token_streams(const void* rows, float* streams, int T, int H, const int32_t* pos, int32_t* pos_d, void* stream) {

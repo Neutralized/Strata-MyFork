@@ -4,14 +4,21 @@
 //   pick:  the whole head's token wherever it is listed, else the best listed one (host); equal rows: the lower id
 //   prob:  the softmax over the listed rows (host, double); how far it lies above the whole head's, and what that does to --spec-min-p
 //   graph: one captured graph, another count on the card for each launch
+//   ids:   rounds as the drafter runs them: the request's list copied once, then each round's new ids and inputs from mapped memory
+//          (nano_round_inputs, core/draft_ids.hpp) in front of the head, in one graph; the list on the card against the host's
 //   time:  both ways, medians, the variants in turn
 // The rows are made up on the card: Q8_0 of the real shape, about 1 GiB with the outputs.  Random rows spread the probability of the
 // unlikely tokens evenly over all ids, so the listed rows miss far more of it here than on text.
+#include "nano_joined.hpp"
 #include "nano_kernels.cuh"
 #include "nano_pass2.hpp"
 #include "nano_planes.hpp"
+#include "strata/core/draft_ids.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/nano/act16.hpp"
+
+#include <atomic>
+
 
 using namespace strata::nano::nk;
 namespace sk = strata::kernels;
@@ -200,6 +207,68 @@ struct Head {
         std::printf("shorthead graph: 6 counts, %zu launches differ from the ones without a graph\n", wrong);
     }
 
+    // the drafter's rounds
+    void rounds() {
+        using Ids = strata::core::DraftIds;
+        struct Map { int32_t *h, *d; };
+        auto map = [](int words) { Map m; CK(cudaHostAlloc((void**) &m.h, (size_t) words * 4, cudaHostAllocMapped)); std::memset(m.h, 0, (size_t) words * 4); CK(cudaHostGetDevicePointer((void**) &m.d, m.h, 0)); return m; };
+        const Map tok = map(8), row = map(3), pos = map(1), news = map(Ids::kMessage);
+        const size_t in_words = 8 + 4 + 4;   // tokens, {row, -}, {position, -}
+        int32_t* dst = static_cast<int32_t*>(g.alloc(in_words * 4));
+        int32_t* image = static_cast<int32_t*>(g.alloc((size_t) (Ids::kHead + Ids::kRoom) * 4));
+        const uint16_t* A = g.up(towards(150001, 0.15f));
+        whole(A, false);
+        const auto f = read(full, (size_t) N);
+        const sk::MappedCopy in[3] = {{dst, tok.d, 5}, {dst + 8, row.d, 3}, {dst + 12, pos.d, 1}};
+        auto round = [&] {
+            nano_round_inputs(in, 3, news.d, Ids::kMessage, image + Ids::kHead, image, Ids::kRoom, st);
+            ok(nano_planes_upper_short(W, A, part, K, N, Ids::kFirst, image + Ids::kHead, image, Ids::kRoom, act, st, true), "the short head refused");
+            ok(nano_planes_short_pick(part, Ids::kFirst, image + Ids::kHead, image, Ids::kRoom, ids, ps, st), "the short head's pick refused");
+        };
+        cudaGraph_t gr;
+        cudaGraphExec_t ex;
+        CK(cudaStreamSynchronize(st));
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); round(); CK(cudaStreamEndCapture(st, &gr));
+        CK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0)); CK(cudaGraphDestroy(gr));
+        Ids l;
+        l.init(N);
+        size_t wrong_list = 0, wrong_in = 0, wrong_pick = 0, n_rounds = 0;
+        for (const int prompt : {0, 20000, 400000}) {   // the last one fills the prompt's part of the list, its reply the rest
+            std::vector<int64_t> p((size_t) prompt);
+            for (auto& x : p) x = (int64_t) (g.rng() % N);
+            CK(cudaStreamSynchronize(st));
+            l.begin(p.data(), p.size());
+            const int32_t* im = l.image();
+            CK(cudaMemcpyAsync(image, im, l.image_words() * 4, cudaMemcpyHostToDevice, st));
+            int on_card = l.size();
+            for (int i = 0; i < 90; ++i, ++n_rounds) {
+                const int more = prompt == 400000 ? 100 : i % 5 == 0 ? 0 : i % 7 == 0 ? 150 : (int) (g.rng() % 9);   // more than a message holds: carried over
+                for (int k = 0; k < more; ++k) l.add((int64_t) (g.rng() % N));
+                for (int k = 0; k < 8; ++k) tok.h[k] = (int32_t) g.rng();
+                for (int k = 0; k < 3; ++k) row.h[k] = (int32_t) g.rng();
+                pos.h[0] = (int32_t) g.rng();
+                l.message(news.h);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                on_card = std::min(l.size(), on_card + Ids::kMessage - Ids::kHead);
+                CK(cudaGraphLaunch(ex, st));
+                const Pick s = got(ids, ps);   // (waits: the mapped words are free again)
+                const auto d = read(dst, in_words);
+                wrong_in += std::memcmp(d.data(), tok.h, 20) != 0 || d[5] != 0 || std::memcmp(&d[8], row.h, 12) != 0 || d[12] != pos.h[0];
+                if (i % 10 != 9 && i != 0) continue;
+                const auto c = read(image, (size_t) (Ids::kHead + Ids::kRoom));
+                wrong_list += c[0] != on_card || (on_card > 0 && std::memcmp(&c[Ids::kHead], l.ids(), (size_t) on_card * 4) != 0);
+                int best = 0;
+                for (int r = 1; r < Ids::kFirst; ++r) if (f[(size_t) r] > f[(size_t) best]) best = r;
+                for (int k = 0; k < c[0]; ++k) { const int r = c[(size_t) (Ids::kHead + k)]; if (f[(size_t) r] > f[(size_t) best] || (f[(size_t) r] == f[(size_t) best] && r < best)) best = r; }
+                wrong_pick += s.id != best;
+            }
+        }
+        CK(cudaGraphExecDestroy(ex));
+        for (const Map& m : {tok, row, pos, news}) CK(cudaFreeHost(m.h));
+        bad += wrong_list != 0 || wrong_in != 0 || wrong_pick != 0;
+        ok(l.size() == Ids::kRoom, "the last list did not fill up");
+        std::printf("shorthead ids: %zu rounds: %zu wrong inputs, %zu wrong lists, %zu wrong picks\n", n_rounds, wrong_in, wrong_list, wrong_pick);
+    }
     // how the missing rows move the probability
     void probability() {
         const int R = 96;
@@ -264,6 +333,7 @@ int nano_short_head_parity() {
         h.make();
         h.cases();
         h.graph();
+        h.rounds();
         h.probability();
         h.times();
         bad = h.bad;

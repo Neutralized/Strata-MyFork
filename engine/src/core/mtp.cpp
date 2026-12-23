@@ -8,7 +8,8 @@
 //
 //   round (graph per T):  inputs from mapped memory (tokens, {a, 0, p + a}, row 0's position) -> token_embd rows (Q8_0 ->
 //                         bf16) -> mtp_block over the T window rows (DSA K/V at p..p+T-1) -> row a's normed h to row 0
-//                         -> Q8_0 output head (full Tekken vocab) -> argmax + its probability -> draft 0 to the mapped
+//                         -> Q8_0 output head (the rows below an id and those of the conversation's ids, draft_ids.hpp; else
+//                         the full Tekken vocab, as the steps) -> argmax + its probability -> draft 0 to the mapped
 //                         outputs, its h and token kept on the device for step 1 (mtp_select) -> force token 0
 //   step j (graph per j): its cell from mapped memory -> embedding of the device token -> mtp_block (T = 1) on the
 //                         previous step's h -> head -> draft j (device token feed, no host round trip)
@@ -20,6 +21,7 @@
 // drafter's, and the drafts are greedy (the verify window decides every emitted token: spec output == no-spec output).
 // Not on Nano: --mtp-q4, a draft-vocabulary subset, coupled / probabilistic draft sampling, --batch-mtp fused slots
 // (draft_slots: each slot drafts on its own), the KVA cell floor, KV streaming of the drafter's cache.
+#include "strata/core/draft_ids.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/progress.hpp"
@@ -153,12 +155,21 @@ struct MtpDrafter::NanoMtp {
     uint16_t* emb = nullptr;    ///< [kNanoPfT][3072] of 16 bits: a picture's rows of a prompt's piece, each at its place
     uint16_t* hwin = nullptr;   ///< [max_t][3072] the round's input rows (staged from the verifier's h)
     uint16_t* hout = nullptr;   ///< [max_t][3072] row 0: the block's normed output h (a round's: of its row a), the next step's input
-    float* logits = nullptr;    ///< [1][kVocab]
+    float* logits = nullptr;    ///< [1][kVocab]; behind a round with the short head by its slots, not by id
     // HQ (STRATA_NANO_DRAFT_HEAD): the drafts' own lower-bit head copy on this card (nullptr: the trunk's Q8_0 head)
     const void* dhead = nullptr;
     int dhead_type = 0;
     void* amax = nullptr;       ///< argmax_rows scratch
     void* top = nullptr;        ///< row_top_prob_split scratch
+    // the round's short head: the host's list, its image on the card {count, 0, 0, 0, ids}, a round's new ids (mapped)
+    bool short_fits = false;    ///< this drafter has the buffers
+    bool short_on = false;      ///< the request gave its ids
+    bool decoding = false;      ///< a round has run since: prefill() rows are accepted tokens, not the prompt's
+    DraftIds listed;
+    int32_t* list = nullptr;
+    int32_t *h_new = nullptr, *m_new = nullptr;
+    cudaGraphExec_t short_exec[16] = {};
+    bool graph_bad_short[16] = {};
     int32_t* pf_tok = nullptr;  ///< device tokens of a prefill call
     int64_t pf_cap = 0;
     // mapped: [0] the round's p, [j] step j's cell (1..max_t-2)
@@ -177,6 +188,7 @@ void MtpDrafter::nano_free() {
     nano_ = nullptr;
     const OnDevice on_device(device_);
     if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
+    for (cudaGraphExec_t e : n->short_exec) if (e) cudaGraphExecDestroy(e);
     if (n->runner != nullptr) strata::nano::gpu_expert_runner_destroy(n->runner);
     if (n->scratch_ok) strata::nano::scratch_destroy(n->scratch);
     if (n->own_experts && n->experts != nullptr) cudaFree(n->experts);
@@ -499,6 +511,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (!ok) return fail("mtp (nano): mapped staging failed");
     n->host.push_back(n->h_pos);
     for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    // ---- the short head of the rounds: only on the upper half of the trunk's rows, one conversation a drafter (slot drafters: the whole head)
+    if (shared == nullptr && n->head->output.type == kHeadPlanes && draft_head_act(n->scratch, *n->head) != nullptr && DraftIds::fits(n_vocab_)) {
+        if (dev((size_t) (DraftIds::kHead + DraftIds::kRoom) * 4, (void**) &n->list)) {
+            if (nano_mapped(DraftIds::kMessage * 4, (void**) &n->h_new, (void**) &n->m_new) &&
+                cudaMemsetAsync(n->list, 0, DraftIds::kHead * 4, cs_) == cudaSuccess) {
+                n->listed.init(n_vocab_);
+                n->short_fits = true;
+            }
+            if (n->h_new != nullptr) n->host.push_back(n->h_new);
+        }
+        (void) cudaGetLastError();
+        if (n->short_fits) std::fprintf(stderr, "strata mtp (nano): a round's first draft reads the head's rows below %d and up to %d more, of the conversation's ids\n", DraftIds::kFirst, DraftIds::kRoom);
+        else std::fprintf(stderr, "strata mtp (nano): no memory for the list of the conversation's ids: every draft reads the whole head\n");
+    }
     if (cudaStreamSynchronize(cs_) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return fail("mtp (nano): load failed on the device");
     std::fprintf(stderr, "strata mtp (nano): draft block loaded on CUDA%d, %.0f MiB of VRAM (experts %.0f%s, DSA cache %lld cells), "
                          "token_embd %s, %d-row windows, %s, %.2f s\n",
@@ -588,11 +614,13 @@ bool MtpDrafter::nano_head(bool act_ready, std::string& err) {
 }
 
 // The round for T window rows: rows p..p+T-1 through the block (their DSA cells), row a's output h -> draft 0.
-bool MtpDrafter::nano_enqueue_round(int T, std::string& err) {
+bool MtpDrafter::nano_enqueue_round(int T, bool short_head, std::string& err) {
     using namespace strata::kernels;
     NanoMtp* n = nano_;
     const MappedCopy in[3] = {{n->tok, m_tok_, T}, {n->row, m_row_, 3}, {n->pos, n->m_pos, 1}};
-    copy_from_mapped_multi(in, 3, cs_);
+    int32_t* const list = short_head ? n->list + DraftIds::kHead : nullptr;
+    if (short_head) strata::nano::nk::nano_round_inputs(in, 3, n->m_new, DraftIds::kMessage, list, n->list, DraftIds::kRoom, cs_);
+    else copy_from_mapped_multi(in, 3, cs_);
     strata::nano::MtpCtx c;
     c.stream = cs_;
     c.w = n->lw;
@@ -609,9 +637,14 @@ bool MtpDrafter::nano_enqueue_round(int T, std::string& err) {
     c.experts = n->er;
     if (n->dhead != nullptr) c.h_act = strata::nano::draft_head_act(n->scratch, *n->head);
     if (!strata::nano::mtp_block(c, T, 0, n->pos, err)) return false;
-    if (!nano_head(c.h_act != nullptr, err)) return false;
-    argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
-    row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
+    if (short_head) {
+        if (!strata::nano::draft_head_short(cs_, n->scratch, *n->head, n->hout, DraftIds::kFirst, list, n->list, DraftIds::kRoom, n->logits, n->ids, n->prob, err,
+                                            c.h_act != nullptr)) return false;
+    } else {
+        if (!nano_head(c.h_act != nullptr, err)) return false;
+        argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
+        row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
+    }
     // draft 0 out; its token stays for step 1 (row_ + 1 holds 0: row 0 of ids), its h where it is (0 floats to copy)
     if (force_on_) strata::nano::nk::nano_select_force(n->ids, n->prob, n->tok, m_prob_, m_out_, m_force_, 0, cs_);   // chain_launch: step 1's input
     else mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, 0, cs_, n->prob, m_prob_);
@@ -669,23 +702,48 @@ bool nano_capture(cudaStream_t cs, cudaGraphExec_t& exec, F&& rec, std::string& 
 }
 }  // namespace
 
-bool MtpDrafter::nano_launch_round(int T, std::string& err) {
+cudaGraphExec_t MtpDrafter::nano_round_graph(int T, bool short_head) {
     NanoMtp* n = nano_;
-    if (nano_graphs_env() && !n->graph_bad_round[T]) {
-        if (round_exec_[T] == nullptr) {
-            std::string e;
-            if (!nano_capture(cs_, round_exec_[T], [&](std::string& ee) { return nano_enqueue_round(T, ee); }, e)) {
-                n->graph_bad_round[T] = true;
-                std::fprintf(stderr, "strata mtp (nano): the round graph for %d rows did not capture%s%s: eager\n", T,
-                             e.empty() ? "" : ": ", e.c_str());
-            }
-        }
-        if (round_exec_[T] != nullptr) {
-            if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess) { err = std::string("mtp (nano) round: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-            return true;
-        }
+    cudaGraphExec_t& exec = short_head ? n->short_exec[T] : round_exec_[T];
+    bool& bad = short_head ? n->graph_bad_short[T] : n->graph_bad_round[T];
+    if (!nano_graphs_env() || bad || exec != nullptr) return exec;
+    std::string e;
+    if (!nano_capture(cs_, exec, [&](std::string& ee) { return nano_enqueue_round(T, short_head, ee); }, e)) {
+        bad = true;
+        std::fprintf(stderr, "strata mtp (nano): the round graph for %d rows did not capture%s%s: eager\n", T, e.empty() ? "" : ": ", e.c_str());
     }
-    return nano_enqueue_round(T, err);
+    return exec;
+}
+
+bool MtpDrafter::nano_launch_round(int T, std::string& err) {
+    const bool short_head = nano_->short_on;
+    nano_->decoding = true;
+    if (const cudaGraphExec_t exec = nano_round_graph(T, short_head); exec != nullptr) {
+        if (cudaGraphLaunch(exec, cs_) != cudaSuccess) { err = std::string("mtp (nano) round: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        return true;
+    }
+    return nano_enqueue_round(T, short_head, err);
+}
+
+void MtpDrafter::begin_request(const int64_t* ids, int64_t n_ids) {
+    NanoMtp* n = nano_;
+    if (n == nullptr || !n->short_fits) return;
+    const OnDevice on_device(device_);
+    n->decoding = false;
+    n->short_on = cudaStreamSynchronize(cs_) == cudaSuccess;   // the last request's copy and rounds are done with the list
+    n->listed.begin(ids, (size_t) std::max<int64_t>(n_ids, 0));
+    const int32_t* image = n->listed.image();
+    // (in the stream, so in front of this request's rounds)
+    n->short_on = n->short_on && cudaMemcpyAsync(n->list, image, n->listed.image_words() * 4, cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+    if (!n->short_on) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata mtp (nano): the conversation's ids did not reach the card: this request's drafts read the whole head\n");
+    }
+}
+
+void MtpDrafter::nano_note(const int32_t* tokens, int64_t n_tokens) {
+    if (!nano_->short_on) return;
+    for (int64_t t = 0; t < n_tokens; ++t) nano_->listed.add(tokens[t]);
 }
 
 bool MtpDrafter::nano_launch_step(int j, std::string& err) {
@@ -770,6 +828,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     if (cell0 < 0 || cell0 + n_rows > n->dsa.capacity) { err = "mtp (nano) prefill: cells past the DSA cache"; return false; }
     const OnDevice on_device(device_);
     const NClock::time_point t0 = NClock::now();
+    if (n->decoding) nano_note(next_tokens, n_rows);
     if (!reserve_prefill(n_rows, err)) return false;
     // a picture's rows in place of its marker tokens' own (row t takes position cell + 1): those tokens go to the card as -1
     const auto row_at = [&](int64_t t) -> const float* {
@@ -864,6 +923,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), n->dsa.capacity - (p + a)));
     const NClock::time_point t0 = NClock::now();
     for (int t = 0; t < T; ++t) h_tok_[t] = tokens[t];
+    nano_note(tokens, a + 1);
+    if (max_steps > 0 && n->short_on) n->listed.message(n->h_new);
     n->h_pos[0] = (int32_t) p;
     for (int j = 1; j < max_steps; ++j) n->h_pos[j] = (int32_t) (p + a + j);
     for (int j = 0; j < std::max(max_steps, 1); ++j) { ((volatile int32_t*) h_out_)[j] = -1; ((volatile float*) h_prob_)[j] = 0.0f; }
@@ -965,14 +1026,8 @@ bool MtpDrafter::prepare_chain(std::string& err) {
     const OnDevice on_device(device_);
     if (!force_on_ || h_force_ == nullptr || nano_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
     // capture now (a capture syncs the drafter's stream): the round for every T and every step
-    for (int T = 1; T <= max_t_; ++T) {
-        if (!nano_graphs_env() || nano_->graph_bad_round[T] || round_exec_[T] != nullptr) continue;
-        std::string e;
-        if (!nano_capture(cs_, round_exec_[T], [&](std::string& ee) { return nano_enqueue_round(T, ee); }, e)) {
-            nano_->graph_bad_round[T] = true;
-            std::fprintf(stderr, "strata mtp (nano): the round graph for %d rows did not capture%s%s: eager\n", T, e.empty() ? "" : ": ", e.c_str());
-        }
-    }
+    // (with the short head: its graphs; the whole head's at their first use, if a request's ids ever fail to reach the card)
+    for (int T = 1; T <= max_t_; ++T) (void) nano_round_graph(T, nano_->short_fits);
     for (int j = 1; j <= max_t_ - 2; ++j) {
         if (!nano_graphs_env() || nano_->graph_bad_step[j] || step_exec_[j] != nullptr) continue;
         std::string e;
@@ -1003,6 +1058,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!nano_catchup_all()) T = a + 1;   // as draft(): the rejected rows' cells are written again first
     const NClock::time_point t0 = NClock::now();
     for (int t = 0; t < T; ++t) h_tok_[t] = tokens[t];
+    nano_note(tokens, a + 1);
+    if (nano_->short_on) nano_->listed.message(nano_->h_new);   // (the last chain is over: its round has read the words before)
     nano_->h_pos[0] = (int32_t) p;
     for (int j = 1; j < max_t_ - 1; ++j) nano_->h_pos[j] = (int32_t) (p + a + j);   // also the steps chain_extend adds
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;

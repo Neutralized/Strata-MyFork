@@ -137,6 +137,9 @@ public:
     /// [n_embd]) for prefill(): a cell whose next position is a picture's takes that row in place of the token's own.
     /// `n` positions; nullptr: no pictures.  The rows stay valid until the next call.
     void set_embd_rows(const float* const* rows, int64_t n) { embd_rows_ = rows; embd_rows_n_ = rows ? n : 0; }
+    /// A request's whole prompt, whatever of it is resumed or restored: the ids its rounds' first drafts choose from, with those of the
+    /// accepted tokens (draft_ids.hpp).  Before the prompt is read, nothing in flight.  Without it the rounds read the whole head.
+    void begin_request(const int64_t* ids, int64_t n);
     /// Test only (STRATA_NANO_MTP_KV_HASH): FNV-1a of the draft layer's DSA K, V and indexer keys over cells [0, cells), its
     /// stream synchronized first (FIX D2's check that the prompt pass on its own stream writes the same cells).  0: failed.
     uint64_t nano_kv_hash(int64_t cells);
@@ -468,7 +471,9 @@ private:
     const float* const* embd_rows_ = nullptr;   ///< set_embd_rows
     int64_t embd_rows_n_ = 0;
     bool nano_head(bool act_ready, std::string& err);                   ///< HQ: the drafts' head (copy or Q8_0) on hout row 0
-    bool nano_enqueue_round(int T, std::string& err);                    ///< catch-up over T rows + draft 0
+    bool nano_enqueue_round(int T, bool short_head, std::string& err);   ///< catch-up over T rows + draft 0
+    cudaGraphExec_t nano_round_graph(int T, bool short_head);            ///< captured at its first use; null: eager
+    void nano_note(const int32_t* tokens, int64_t n);                    ///< accepted tokens, for the short head's list
     bool nano_enqueue_step(int j, std::string& err);                     ///< draft step j (1..max_t-2)
     bool nano_launch_round(int T, std::string& err);                     ///< the graph if captured, else eager
     bool nano_launch_step(int j, std::string& err);
