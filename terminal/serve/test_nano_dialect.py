@@ -349,6 +349,37 @@ class Chat(unittest.TestCase):
         self.assertEqual(self.text(ND.encode_request(self.Tok(), {"messages": [{"role": "user", "content": "u"}]})),
                          '<s>[SET]{"reasoning_effort": "high"}[/SET][INST]u[/INST]')
 
+    def test_system_append(self):
+        """The server's own text (config "system_append") ends the client's system prompt, only when the request has both a
+        system prompt and tools."""
+        from serve import system_append
+        user, tools = {"role": "user", "content": "u"}, [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        def first(messages, append="T", **req):
+            text = self.text(ND.encode_request(self.Tok(), {"messages": messages, **req}, append=append))
+            return text.split("[TOOLS]")[0].split("[SET]")[0]
+        def system(text, role="system"):
+            return {"role": role, "content": text}
+        self.assertEqual(first([system("S"), user], tools=tools), "<s>[SYS]S\n\nT[/SYS]")
+        self.assertEqual(first([system("S"), system("D", "developer"), user], tools=tools), "<s>[SYS]S[/SYS][SYS]D\n\nT[/SYS]")
+        self.assertEqual(first([system("S"), system(""), user], tools=tools), "<s>[SYS]S\n\nT[/SYS]")
+        self.assertEqual(first([user], tools=tools), "<s>")                                                   # no system prompt
+        self.assertEqual(first([system(""), user], tools=tools), "<s>")
+        self.assertEqual(first([system(" \n"), user], tools=tools), "<s>[SYS] \n[/SYS]")
+        self.assertEqual(first([user, system("L"), user], tools=tools), "<s>")
+        self.assertEqual(first([system("S\n\nT\n\nmore"), user], tools=tools), "<s>[SYS]S\n\nT\n\nmore[/SYS]")   # already there
+        self.assertEqual(first([system("S"), user]), "<s>[SYS]S[/SYS]")                                       # no tools
+        self.assertEqual(first([system("S"), user], append="", tools=tools), "<s>[SYS]S[/SYS]")
+        later = [system("S"), user, {"role": "assistant", "content": "a"}, system("L"), user]                  # a later system turn stays
+        text = self.text(ND.encode_request(self.Tok(), {"messages": later, "tools": tools}, append="T"))
+        self.assertIn("[SYS]S\n\nT[/SYS]", text)
+        self.assertIn("[SYS]L[/SYS]", text)
+        self.assertEqual(later[0], system("S"))                                                               # the request is not changed
+        for value, want in ((None, system_append.DEFAULT), (True, system_append.DEFAULT), (False, ""), ("", ""), (" x\n", "x")):
+            self.assertEqual(system_append.from_config({"system_append": value}), want)
+        self.assertEqual(system_append.from_config({}), system_append.DEFAULT)
+        for bad in (1, ["x"], {}):
+            self.assertRaises(ValueError, system_append.from_config, {"system_append": bad})
+
     def test_systems_stay_where_they_are(self):
         """Each system / developer turn is its own block where it stands (_aggregate_system_messages, encode_system_message); the
         tools and settings come before the first user turn; a system turn between two user turns keeps them apart."""

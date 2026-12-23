@@ -346,6 +346,7 @@ from serve import qwen4_kind  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve import nano_kind  # noqa: E402   (NemoChonk-Nano: this branch's model, serve/nano_kind.py)
 from serve import nano_dialect  # noqa: E402   (its prompt as token ids, its output parser)
+from serve import system_append  # noqa: E402   (config "system_append": the server's own text for requests with tools)
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -4693,6 +4694,7 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.system_append = ""                          # config "system_append": ends the client's system prompt when the request has tools
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -6053,10 +6055,10 @@ class Service:
                 and req.get("response_format") in (None, {"type": "text"})
                 # (a picture the server took out of `messages`, one it cannot read, is a note in their text: read those then)
                 and nano_dialect.request_pictures(req) == len(images_of(messages))):
-            return nano_dialect.encode_request(self.tok, req, default), nano_dialect.request_effort(req, default)
+            return nano_dialect.encode_request(self.tok, req, default, self.system_append), nano_dialect.request_effort(req, default)
         msgs, tools_json = nano_dialect.messages_from_internal(messages, tools)
         effort = "none" if kwargs.get("enable_thinking") is False else kwargs.get("reasoning_effort") or default
-        return nano_dialect.encode(self.tok, msgs, effort, tools_json, kwargs.get("json_schema")), effort
+        return nano_dialect.encode(self.tok, msgs, effort, tools_json, kwargs.get("json_schema"), self.system_append), effort
 
     def format_settings(self, kwargs: dict) -> dict | None:
         """Where prepare_format puts a reply's JSON schema: the prompt's own settings (NemoChonk-Nano), None: the system message."""
@@ -10512,6 +10514,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.loop_direct_t1 and int((getattr(engine, "info", None) or {}).get("loop_passes") or 0) >= 2:
         print("[strata] loop_direct_t1: non-thinking requests (enable_thinking=false) run stock single-pass "
               "(loop_passes=1) unless overridden", flush=True)
+    if svc.family == nano_kind.FAMILY:
+        try:
+            svc.system_append = system_append.from_config(cfg)
+        except ValueError as e:
+            raise SystemExit(f"[strata] config {e}")
+        if svc.system_append:
+            which = "default" if svc.system_append == system_append.DEFAULT else "configured"
+            print(f"[strata] system prompt: the {which} text is added to requests with a system prompt and tools "
+                  f'({len(svc.system_append)} characters; "system_append": false turns it off)', flush=True)
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True
         try:

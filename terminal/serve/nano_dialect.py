@@ -446,7 +446,23 @@ def written_ids(m: dict) -> list[int] | None:
         return got.tolist()
 
 
-def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: str = "", schema: dict | None = None) -> list[int]:
+def append_system(messages: list[dict], text: str) -> list[dict]:
+    """The messages with `text` at the end of the client's system prompt (the last of the system turns the conversation starts
+    with).  Without a system prompt nothing is added (the model called as it is, outside a coding harness); a prompt that
+    already holds the text stays as it is."""
+    n = 0
+    while n < len(messages) and _kind(messages[n]["role"]) == "system":
+        n += 1
+    if not text or any(text in m["content"] for m in messages[:n]):
+        return messages
+    for k in range(n - 1, -1, -1):
+        if messages[k]["content"].strip():
+            return [*messages[:k], {**messages[k], "content": messages[k]["content"] + "\n\n" + text}, *messages[k + 1:]]
+    return messages
+
+
+def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: str = "", schema: dict | None = None,
+           append: str = "") -> list[int]:
     """The prompt ids of InstructTokenizerV15.encode_instruct for a message list (messages_from_request / _internal):
 
     <s>, then per turn: system [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] where it stands; user [INST]..[/INST], the first one after
@@ -458,6 +474,8 @@ def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: 
 
     `schema`: the JSON schema the reply must follow, a setting of its own before the effort (mistral_common's ModelSettings:
     `{"json_schema": {..}, "reasoning_effort": "E"}`, its keys in the order given).
+
+    `append`: the server's own text at the end of the system prompt of a request with tools (serve/system_append.py), "": none.
 
     A turn's pictures come first in it, before its text (upstream puts them right after [INST]), each as one [IMG] here;
     expand_pictures writes their token grids once the picture reader has given their sizes."""
@@ -473,7 +491,7 @@ def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: 
         settings.append('"reasoning_effort": ' + _dump_str("max" if effort == "xhigh" else effort))
     if settings:
         head += [ID_SETTINGS, *enc("{" + ", ".join(settings) + "}"), ID_SETTINGS_END]
-    norm = normalize(messages)
+    norm = normalize(append_system(messages, append) if tools_json else messages)
     for m in norm:
         pics = [ID_IMG] * m.get("pictures", 0)
         if m["role"] == "system":                   # a system turn's pictures are not read (mistral_common refuses them)
@@ -500,10 +518,10 @@ def encode(tok, messages: list[dict], effort: str = DEFAULT_EFFORT, tools_json: 
     return ids
 
 
-def encode_request(tok, req: dict, default_effort: str | None = None) -> list[int]:
-    """An OpenAI chat request -> its prompt ids, as the upstream server builds them."""
+def encode_request(tok, req: dict, default_effort: str | None = None, append: str = "") -> list[int]:
+    """An OpenAI chat request -> its prompt ids, as the upstream server builds them (`append`: see encode)."""
     msgs, tools_json = messages_from_request(req)
-    return encode(tok, msgs, request_effort(req, default_effort), tools_json)
+    return encode(tok, msgs, request_effort(req, default_effort), tools_json, append=append)
 
 
 def request_pictures(req: dict) -> int:
