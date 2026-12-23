@@ -326,7 +326,7 @@ class Chat(unittest.TestCase):
         names sorted, the schema's own keys in the order given."""
         schema = {"type": "object", "properties": {"z\u00e1": {"type": "string"}, "a": {"enum": [1, 2.5, None, True]}}, "required": ["a"]}
         msgs, tools = ND.messages_from_internal([{"role": "user", "content": "x"}], None)
-        for effort, written in (("high", "high"), ("xhigh", "max"), ("none", None)):
+        for effort, written in (("high", "high"), ("max", "max"), ("xhigh", "max"), ("none", None)):
             settings = {"json_schema": schema, **({"reasoning_effort": written} if written else {})}
             want = "<s>[SET]" + json.dumps(settings, ensure_ascii=False) + "[/SET][INST]x[/INST]" + ("" if written else "[THINK][/THINK]")
             self.assertEqual(self.text(ND.encode(self.Tok(), msgs, effort, tools, schema)), want)

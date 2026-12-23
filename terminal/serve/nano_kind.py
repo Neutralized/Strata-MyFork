@@ -4,7 +4,7 @@
 * the model is recognised by the config's "arch" ("nemochonk", the GGUF's general.architecture), by an engine program named
   strata-nano*, or by its tokenizer (tokenizer.ggml.pre "tekken-num3");
 * sampling: the MTP GGUF's general.sampling (temp 1.0, top_p 1.0, min_p 0.005), both thinking states;
-* reasoning effort: low / high / xhigh (upstream writes "max" for xhigh), "none" for no thinking; /props reports the levels;
+* reasoning effort: low / high / max (xhigh is taken as max), "none" for no thinking; /props reports the levels;
 * pictures: the config's "vision" section (strata-vision-nano-hip, serve/server.py Vision) with "stream": true;
 * the chat template is not rendered: NanoTemplate stands in for frontend.ChatTemplate (its text for /props, its capabilities),
   and the server never falls back to the Qwen template.

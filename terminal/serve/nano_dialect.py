@@ -55,9 +55,9 @@ THINK, THINK_END, TOOL_CALLS, ARGS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[AR
 MARKER_IDS = {THINK: ID_THINK, THINK_END: ID_THINK_END, TOOL_CALLS: ID_TOOL_CALLS, ARGS: ID_ARGS}
 
 # ------------------------------------------------------------------ reasoning effort
-#: the levels the model card names (the GGUF's template: low | high | max); "xhigh" is upstream's spelling of max (it writes "max"),
+#: the levels the model card names (the GGUF's template: low | high | max); "xhigh" is upstream's spelling of max: still taken, and written "max";
 #: "none" is no thinking ([THINK][/THINK] at the end of the prompt).  /props reports these (Pi narrows its thinking levels to them).
-EFFORT_LEVELS = ("low", "high", "xhigh")
+EFFORT_LEVELS = ("low", "high", "max")
 DEFAULT_EFFORT = "high"     # the model's own default (tekken.json model_settings_builder; upstream's --reasoning default is low)
 
 
