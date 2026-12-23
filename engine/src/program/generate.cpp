@@ -14047,7 +14047,7 @@ int main(int argc, char** argv) {
                                      "no longer resident)\n", p.dev < 0 ? 0 : p.dev,
                              (long long) (p.cache->slots() - first_s), (long long) S, (long long) n);
             }
-            if (evicted > 0) {
+            if (evicted > 0 && strata::core::Verifier::kReadsDeviceResidency) {
                 if (d_res != nullptr)
                     res_put(d_res);
                 for (auto& st : stages) {
@@ -16131,7 +16131,7 @@ int main(int argc, char** argv) {
                 for (int64_t l = 0; l <= g.n_layers; ++l) agate.ticks[(size_t) l] = {&agate.landed, (int32_t) l};
                 agate.has.assign((size_t) g.n_layers, 0);
                 agate.peer_has.assign((size_t) g.n_layers, 0);
-                if (!ver.set_adapt_gate(&agate)) aov_why = "the device-planned layers (STRATA_VERIFY_DEVICE_PLAN) are on";
+                if (!ver.set_adapt_gate(&agate)) aov_why = strata::core::Verifier::kReadsDeviceResidency ? "the device-planned layers (STRATA_VERIFY_DEVICE_PLAN) are on" : "this model's windows do not wait for the copies";
                 // #2188: on Windows the default is the host function.  Under WDDM a stream's work sits in the driver's
                 // command buffer until something flushes it, and nothing does while the host only spins on the pinned
                 // int: the first request stopped with "copies for layer 45 never landed".  STRATA_ADAPT_SIGNAL=copy asks
@@ -16177,6 +16177,7 @@ int main(int argc, char** argv) {
                          aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
+            if (!strata::core::Verifier::kReadsDeviceResidency) return cudaSuccess;   // host_res is the table
             cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
@@ -16237,6 +16238,7 @@ int main(int argc, char** argv) {
         //   --pipeline-windows is exempt: its verifiers always publish, and the tier fences the windows in flight
         //   before it overwrites a slot (adapt_fence).  --adapt-async uploads at each of its steps.
         // STRATA_ADAPT_CHECKRES=1 reads the tables back at each launch and compares them with the host's.
+        // Where no window reads the tables (Verifier::kReadsDeviceResidency) none of this runs: nothing is uploaded or checked.
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
@@ -16245,7 +16247,8 @@ int main(int argc, char** argv) {
             ver.set_always_publish(true);
             for (auto& st : stages) st->ver.set_always_publish(true);
         }
-        const bool res_checking = std::getenv("STRATA_ADAPT_CHECKRES") != nullptr && serial_windows;
+        const bool res_checking = std::getenv("STRATA_ADAPT_CHECKRES") != nullptr && serial_windows &&
+                                  strata::core::Verifier::kReadsDeviceResidency;
         std::vector<int32_t> res_back;
         int64_t res_windows = 0, res_bad = 0, res_bad_windows = 0;
         if (res_checking) {
@@ -16258,7 +16261,7 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        int32_t* res_pairs = (strata::core::Verifier::kReadsDeviceResidency && serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
@@ -16504,12 +16507,14 @@ int main(int argc, char** argv) {
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
-            if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
+            // Without the overlap too: copies nobody submitted wait for whatever driver call comes next, and run beside its window
+            if (!swaps.empty()) (void) cudaStreamQuery(adapt_stream);
             (void) main_live;
             for (auto& st : stages)
                 if (st->adapt_live) {
                     const strata::core::OnDevice on(st->dev);
                     cudaEventRecord(st->adapt_ev, st->adapt_stream);
+                    (void) cudaStreamQuery(st->adapt_stream);   // submitted now, as the first card's above
                 }
             if (peer.valid()) {                   // multi-GPU: the peer takes the next most-routed CPU misses
                 std::vector<int32_t> r0 = host_res;

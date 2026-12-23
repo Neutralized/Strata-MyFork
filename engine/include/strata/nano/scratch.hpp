@@ -30,6 +30,7 @@ struct Scratch {
     size_t deq_elems;
     // the dense linears on the Qwen4 kernels (nano_q8_linear): FP32 product rows before the bf16 rounding
     // (min(max_T, 1024) rows of the widest N, 18528; with fp16 rows of the widest up projection, 12288) and the q8_1 blocks of up to 8 activation rows of the widest K (12288)
+    // (lin_f32 also holds a short window's F32 inner rows of the shared expert and the dense layer)
     float* lin_f32;
     size_t lin_f32_elems;
     uint8_t* lin_xq;

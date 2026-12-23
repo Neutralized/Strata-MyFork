@@ -104,6 +104,13 @@ struct VerifyHits {
 
 class Verifier {
 public:
+    /// This build's windows read VerifyHits::d_res on the card.  NemoChonk-Nano's take the plan the host publishes, so the
+    /// serve loop need not keep the cards' tables current.
+#if defined(STRATA_NANO)
+    static constexpr bool kReadsDeviceResidency = false;
+#else
+    static constexpr bool kReadsDeviceResidency = true;
+#endif
     Verifier() = default;
     ~Verifier();
     Verifier(const Verifier&) = delete;
@@ -421,8 +428,11 @@ public:
         if (on) { device_plan_ = false; device_hits_ = false; }
     }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
-    /// which never ask the host.  The pointer must outlive the verifier's windows.
+    /// which never ask the host, and on NemoChonk-Nano, whose service does not wait on it.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
+#if defined(STRATA_NANO)
+        if (g != nullptr) return false;
+#endif
         if (g != nullptr && (device_plan_ || device_hits_)) return false;
         adapt_gate_ = g;
         return true;

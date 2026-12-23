@@ -7872,7 +7872,8 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
     fl_sampled_ = fl_sample_stale_ = false;
     if (le_ == kLayers && head_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && hist_d_ == nullptr &&
         sampling_.penalty_last_n <= 0 && sampling_.logit_bias == nullptr && !spec_measure_ && (spec_q_ == nullptr || spec_nq_ <= 0)) {
-        (void) cudaStreamQuery(cs_);   // WDDM: the window starts now, the launches below do not hold it
+        // no submit asked for here: the runtime sends what follows one only after that batch has ended, so the sampler and the end mark
+        // would reach the card late.  The query behind them submits (the runtime also does by itself, every 256 commands).
         strata::kernels::SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;   // row t draws Philox(seed, pos0 + t), as run()
         strata::kernels::RowBlockMaxima maxima;   // the window's arg-max just wrote them, on this stream

@@ -4,6 +4,7 @@
 //               (cards and CPU alike), rounded once at the end
 //   windows and prompts (matrix cores): the layers' updates of the residual streams, the SSM's decay / beta inputs and its output stay F32, and the
 //               shared expert's activation runs inside its up projection
+//   windows (up to 8 rows): the inner rows of the shared expert and the dense layer stay F32 between their two products
 #pragma once
 #include <cstdlib>
 

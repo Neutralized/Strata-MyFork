@@ -6,7 +6,7 @@
 // The Nano build keeps MtpDrafter's API and machinery and swaps the draft layer: the Qwen hyper-connection / QSA /
 // fc_embedding head is replaced by the Nano MTP block (nano::mtp_block, bit-exact vs UP run_mtp_batch).
 //
-//   round (graph per T):  inputs from mapped memory (tokens, {a, 0}, row 0's position) -> token_embd rows (Q8_0 ->
+//   round (graph per T):  inputs from mapped memory (tokens, {a, 0, p + a}, row 0's position) -> token_embd rows (Q8_0 ->
 //                         bf16) -> mtp_block over the T window rows (DSA K/V at p..p+T-1) -> row a's normed h to row 0
 //                         -> Q8_0 output head (full Tekken vocab) -> argmax + its probability -> draft 0 to the mapped
 //                         outputs, its h and token kept on the device for step 1 (mtp_select) -> force token 0
@@ -147,7 +147,7 @@ struct MtpDrafter::NanoMtp {
     // device buffers
     int32_t* tok = nullptr;     ///< [kNanoPfT] the rows' tokens (round / step: row 0 = the device token feed)
     int32_t* pos = nullptr;     ///< [1] the position of row 0 (mtp_block's device position)
-    int32_t* row = nullptr;     ///< [2] {a, 0}
+    int32_t* row = nullptr;     ///< [3] {a, 0, p + a}
     int32_t* ids = nullptr;     ///< [1] the head's argmax
     float* prob = nullptr;      ///< [1] its probability
     uint16_t* emb = nullptr;    ///< [kNanoPfT][3072] of 16 bits: a picture's rows of a prompt's piece, each at its place
@@ -486,7 +486,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                  n->dhead == nullptr ? "Q8_0 (the trunk's)" : n->dhead == n->head->output.d ? "= the upper half of the trunk's" : n->dhead_type == 2 ? "Q4_0 copy" : "Q5_0 copy",
                  (double) (n->dhead == nullptr ? n->head->output.bytes() : draft_head_bytes(*n->head, n->dhead_type)) / 1048576.0,
                  (double) n->head->output.bytes() / 1048576.0, n->dhead != nullptr && shared != nullptr ? " (shared)" : "");
-    // mapped staging (the Qwen drafter's names): tokens, outputs, probabilities, {a, 0}, forced tokens, positions
+    // mapped staging (the Qwen drafter's names): tokens, outputs, probabilities, {a, 0, p + a}, forced tokens, positions
     auto mp = [&](size_t bytes, void** h, void** d) {
         if (*h != nullptr) return true;   // a reload keeps them
         return nano_mapped(bytes, h, d);
