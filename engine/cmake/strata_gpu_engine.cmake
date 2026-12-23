@@ -572,7 +572,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     list(FILTER _strata_nano_hip_sources INCLUDE REGEX "\\.cu$")
     list(APPEND _strata_nano_hip_sources "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_experts_before.cu" "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3_before.cu"
          "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3b_kernels_before.cu"
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3b_probe_nano.cu")
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3b_probe_nano.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_pass2_gdp.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_drafter_before.cu")
     set_source_files_properties(${_strata_nano_hip_sources} PROPERTIES COMPILE_OPTIONS "-freciprocal-math;-ffp-contract=fast;-fno-math-errno;-fgpu-flush-denormals-to-zero")
     set_target_properties(strata PROPERTIES OUTPUT_NAME strata-nano)
     # WP3a: the routed experts + sigmoid router against UP's kernels (tests/nano/nano_experts_parity.cu), built on request
@@ -584,7 +586,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(nano_q8x_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nano ${_strata_gpu_include_directories})
     target_link_libraries(nano_q8x_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     # the kernels that must give the same bits as the ones they replace (tests/nano/nano_bits_parity.cu), on request
-    add_executable(nano_bits_parity EXCLUDE_FROM_ALL tests/nano/nano_bits_parity.cu tests/nano/nano_experts_before.cu tests/nano/nano_step3_parity.cu tests/nano/nano_step3_before.cu tests/nano/nano_step3_before_std.cu tests/nano/nano_upload_parity.cu src/nano/nano_rows.cu src/nano/nano_kernels.cu src/nano/nano_q8x.cu src/nano/nano_planes.cu src/nano/nano_dsa.cu tests/nano/nano_step3b_launches.cu src/nano/nano_joined.cu tests/nano/nano_step3b_kernels.cu tests/nano/nano_step3b_kernels_before.cu tests/nano/nano_step3b_kernels_before_std.cu tests/nano/nano_step3b_probe_nano.cu tests/nano/nano_step3b_probe_std.cu)
+    add_executable(nano_bits_parity EXCLUDE_FROM_ALL tests/nano/nano_bits_parity.cu tests/nano/nano_experts_before.cu tests/nano/nano_step3_parity.cu tests/nano/nano_step3_before.cu tests/nano/nano_step3_before_std.cu tests/nano/nano_upload_parity.cu src/nano/nano_rows.cu src/nano/nano_kernels.cu src/nano/nano_q8x.cu src/nano/nano_planes.cu src/nano/nano_dsa.cu tests/nano/nano_step3b_launches.cu src/nano/nano_joined.cu tests/nano/nano_step3b_kernels.cu tests/nano/nano_step3b_kernels_before.cu tests/nano/nano_step3b_kernels_before_std.cu tests/nano/nano_step3b_probe_nano.cu tests/nano/nano_step3b_probe_std.cu tests/nano/nano_pass2_topk.cu tests/nano/nano_pass2_sampler.cu tests/nano/nano_pass2_gdp.cu tests/nano/nano_borders_parity.cu src/nano/nano_block.cu tests/nano/nano_moe_parity.cu tests/nano/nano_drafter_parity.cu tests/nano/nano_drafter_before.cu)
     target_include_directories(nano_bits_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nano ${_strata_gpu_include_directories})
     target_link_libraries(nano_bits_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     # WP3c: the VRAM tier's slot plan over Nano's expert table (no GPU; tests/nano/nano_expert_slots_test.cpp), built on request

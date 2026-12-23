@@ -189,11 +189,11 @@ bool nano_mqa_window(const __nv_bfloat16* q, const void* k_cache, const void* v_
 bool nano_mqa_window_on();
 void nano_mqa_window_set(int on);   ///< tests: -1 the switch, 0 / 1
 /// The four small steps before a window's selection in one launch: K/V rows into the cache (host copy, resident slot), the indexer key's
-/// LayerNorm into its cache, the indexer query's LayerNorm.  T <= 8.
+/// LayerNorm into its cache, the indexer query's LayerNorm.  T <= 8.  queries: only so many rows go on to the selection, x's first (-1: all T).
 void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* slot_k, void* slot_v,
                          const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
                          __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
-                         __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t stream);
+                         __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t stream, int queries = -1);
 /// The same for a prompt, all T rows in one launch: the K/V rows into the host copy, the staging pool and the cache (a null pointer: none;
 /// page_table null: the cache holds every cell), the indexer key's LayerNorm (128 values a row) into its cache.
 void nano_dsa_prompt_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* stage_k, void* stage_v, void* slot_k,
@@ -205,6 +205,12 @@ void nano_conv_rows_set(int on);   ///< tests: the prompt convolution in slices 
 /// output is Cf (F32) when given, else `split`'s buffers, else C (bf16).  false: not taken.
 bool nano_q8x_linear(const __nv_bfloat16* A, const void* W, int K, int N, int T, __nv_bfloat16* C, float* Cf, const NanoSplit6* split,
                      cudaStream_t stream, float act_clamp = 0.0f);
+/// nano_q8x_linear on F32 rows A [T][K], F32 out.  false: not taken.
+bool nano_q8x_linear_from_f32(const float* A, const void* W, int K, int N, int T, float* C, cudaStream_t stream);
+/// Two products of the same fp16 rows A [T][K] in one launch, T <= 6 (more rows: nc_linear_f32 has the more exact matrix cores): the bits of
+/// nc_linear_f32 (WB bf16 [NB][K] -> CB F32) and of nano_q8x_linear (W Q8_0 [N][K] -> C fp16).  false: not taken.
+bool nano_bf16_q8x_linear(const __nv_bfloat16* A, const void* WB, int NB, float* CB, const void* W, int N, __nv_bfloat16* C, int K, int T,
+                          cudaStream_t stream);
 bool nano_q8x_on();
 int nano_q8x_layout(int K, int N, int M);     ///< the kernel layout for a shape (gfx12, measured by nano_q8x_bench)
 void nano_q8x_force_layout(int layout);       ///< tests: -1 = by shape
@@ -230,6 +236,13 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* dt_bias, float* ssm_state, __nv_bfloat16* out, int T, int n_heads, int dk, int dv,
                        int n_hh, float decay_lower_bound, cudaStream_t stream, float* ssm_hist = nullptr,
                        bool neg_exp_a_prebaked = false, bool hh_outer = false, bool ro = false, unsigned f32 = 0);
+/// A window's nc_gdp_recurrence (state not written, F32 gates and output, fp16 q / k / v, -exp(a) stored, heads x reflectors inside) and
+/// nc_gdp_o_norm_gated of its output in one launch.  o [T][H][dv]: F32, written as before.  arrived [H]: the launch's own, 0 at first,
+/// kept from call to call.  False: nothing launched, take the two.
+bool nano_gdp_recurrence_norm(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, const float* decay, const float* beta,
+                              const float* neg_exp_a, const float* dt_bias, float* ssm_state, float* o, const __nv_bfloat16* z,
+                              const __nv_bfloat16* w, __nv_bfloat16* out, uint32_t* arrived, int T, int n_heads, int dk, int dv, int n_hh,
+                              float decay_lower_bound, float eps, cudaStream_t stream);
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes, const __nv_bfloat16* q,
                        const __nv_bfloat16* k, const __nv_bfloat16* v, const __nv_bfloat16* decay_raw,

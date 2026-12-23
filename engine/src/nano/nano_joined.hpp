@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strata/kernels/sampler.hpp"
+
 namespace strata::nano::nk {
 
 /// nc_wide_write (u + extra; null: u alone; F32 when u32, else bf16), then nc_wide_read2_rmsnorm of the streams it wrote.  Prebaked
@@ -13,6 +15,12 @@ namespace strata::nano::nk {
 void nano_wide_write_read2(float* streams, const void* u, const void* extra, bool u32, const float* write, const float* mix,
                            const float* read_a, const uint16_t* norm_a, uint16_t* out_a, const float* read_b, const uint16_t* norm_b,
                            uint16_t* out_b, int T, int H, float eps, void* stream);
+/// copy_from_mapped of the hand-off's rows into the streams, then nc_wide_read2_rmsnorm of them; rows_in: mapped (16-byte aligned), uncached
+void nano_hand_read2(const float* rows_in, float* streams, const float* read_a, const uint16_t* norm_a, uint16_t* out_a, const float* read_b,
+                     const uint16_t* norm_b, uint16_t* out_b, int T, int H, float eps, void* stream);
+/// nc_wide_write, then the copy of the streams to the mapped rows_out (16-byte aligned); the streams on the card keep their old values
+void nano_wide_write_out(const float* streams, const void* u, const void* extra, bool u32, const float* write, const float* mix, float* rows_out,
+                         int T, int H, void* stream);
 
 /// The GDP convolution's parts q, k, v: input rows, output rows, state [d][3], weights [d][4], channels
 struct NanoConvPart { const uint16_t* in; uint16_t* out; uint16_t* state; const uint16_t* w; int d; };
@@ -27,16 +35,35 @@ void nano_gdp_conv_unpack(const NanoConvPart (&p)[3], void* decay, void* beta, i
 /// Two nc_rmsnorm_bf16 of different rows, side by side: out [T][2 H] = normed a, normed b (nc_concat_bf16's order)
 void nano_rmsnorm_concat(const uint16_t* a, const uint16_t* wa, const uint16_t* b, const uint16_t* wb, uint16_t* out, int T, int H, float eps,
                          void* stream);
+/// nano_rmsnorm_concat with a = the tokens' own rows, exact (as nano_token_streams): row t is row tokens[t] of the Q8_0 `table`, whose rows lie
+/// one after the other (16-byte aligned, on the card or mapped); where tokens[t] is below 0, row t of `a` (null: no such token)
+void nano_token_rmsnorm_concat(const void* table, const int32_t* tokens, const uint16_t* a, const uint16_t* wa, const uint16_t* b, const uint16_t* wb,
+                               uint16_t* out, int T, int H, float eps, void* stream);
 /// Two nc_rmsnorm_bf16 of the same rows with different weights
 void nano_rmsnorm_two(const uint16_t* in, const uint16_t* wa, uint16_t* out_a, const uint16_t* wb, uint16_t* out_b, int T, int H, float eps,
                       void* stream);
 /// nc_rmsnorm_bf16 of the one row *row (read when the kernel runs), into out [H]
 void nano_rmsnorm_row(const uint16_t* in, const int32_t* row, const uint16_t* w, uint16_t* out, int H, float eps, void* stream);
+/// x = x + y (nc_add_bf16), then nc_rmsnorm_bf16 of x into out.  Rows [T][H]
+void nano_add_rmsnorm(uint16_t* x, const uint16_t* y, const uint16_t* w, uint16_t* out, int T, int H, float eps, void* stream);
+/// nc_rmsnorm_bf16 of x + (y + z), each sum rounded as nc_add_bf16 stores it (none is stored).  row null: T rows; else the one row *row, read
+/// when the kernel runs, as row 0 of out.  act (one row out, nano_planes_shape's K): also that row's int8 activations for nano_planes_upper
+void nano_add2_rmsnorm(const uint16_t* x, const uint16_t* y, const uint16_t* z, const int32_t* row, const uint16_t* w, uint16_t* out, int T, int H,
+                       float eps, void* stream, void* act = nullptr);
 
-/// iq_embed_rows of a Q8_0 table, then act16_rows / f32_to_bf16_bulk: out [T][H]
-void nano_embed_rows16(const void* table, size_t row_bytes, const int32_t* tokens, int T, int H, uint16_t* out, void* stream);
+/// A draft step's end, one thread: verify_kernels' mtp_select with no h row to copy (tok = id, out_p[j] = prob, then out[j] = id behind a
+/// fence), then its force_token (tok = force[j] when that is >= 0).  out_p, out, force: mapped host memory; force[j] is read first, so
+/// after out[j] nothing of the step touches host memory.
+void nano_select_force(const int32_t* id, const float* prob, int32_t* tok, float* out_p, int32_t* out, const int32_t* force, int j, void* stream);
+
+/// Q8_0 rows (the tokens' own, H / 32 blocks of an fp16 scale and 32 int8, one after the other; 16-byte aligned) into the three streams:
+/// streams [T][3][H] = scale * value, which F32 holds exactly.  The rows may lie in mapped memory.  `pos_d` (or null) gets the T words of
+/// `pos` in the same launch.  H a multiple of 256, at most 3840.
+void nano_token_streams(const void* rows, float* streams, int T, int H, const int32_t* pos, int32_t* pos_d, void* stream);
 
 /// logits_nonfinite_rows and argmax_rows in one read of the logits.  scratch: argmax_rows' own (zero at first)
 void nano_argmax_finite_rows(const float* logits, int T, int n, uint32_t* flags, void* scratch, int32_t* out, void* stream);
+/// where that launch leaves the maxima of its blocks in `scratch` (until the next one on it); no keys where it takes the two launches
+strata::kernels::RowBlockMaxima nano_argmax_finite_maxima(const void* scratch, int n);
 
 }  // namespace strata::nano::nk

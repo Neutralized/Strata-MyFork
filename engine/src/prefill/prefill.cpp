@@ -1849,7 +1849,7 @@ struct Prefill::NanoPf {
     // ---- rows
     float* streams = nullptr;            ///< device F32 [rows_cap][9216]: the wide residual of a chunk / super-chunk
     int64_t rows_cap = 0;
-    uint16_t* emb_d = nullptr;           ///< device bf16 [chunk][3072]
+    uint16_t* emb_d = nullptr;           ///< device [chunk][3072] of 16 bits: token rows as Q8_0 (kTokenRowBytes each) or a picture's rows
     uint16_t* emb_h = nullptr;           ///< pinned
     uint16_t* h_d = nullptr;             ///< last stage: device bf16 [rows_cap][3072], the final normed h (on_chunk's rows)
     float* hand[2] = {};                 ///< pinned F32 [hand_cap][9216]: the hand-off to the next stage, used in turn
@@ -10557,42 +10557,12 @@ constexpr int64_t kNRow = strata::nano::kHandoffFloatsPerToken;   // 9216 floats
 constexpr uint64_t kNBlob = strata::core::kNanoUpBytes + strata::core::kNanoDownBytes;
 constexpr int kNExp = strata::nano::kExperts;
 
-float nano_half_to_float(uint16_t h) {
-    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (man == 0) bits = sign;
-        else {
-            exp = 127 - 15 + 1;
-            while ((man & 0x400u) == 0) { man <<= 1; --exp; }
-            man &= 0x3FFu;
-            bits = sign | (exp << 23) | (man << 13);
-        }
-    } else if (exp == 31) bits = sign | 0x7F800000u | (man << 13);
-    else bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
 uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bfloat16); NaN kept quiet
     uint32_t b;
     std::memcpy(&b, &f, 4);
     if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x7FFFFFu) != 0) return (uint16_t) ((b >> 16) | 0x40u);
     b += 0x7FFFu + ((b >> 16) & 1u);
     return (uint16_t) (b >> 16);
-}
-/// One Q8_0 row to bf16: d * q in F32, rounded once (the verify window's embedding, verify.cpp NanoWin).
-void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {   // (to fp16 with f32_mid.hpp g_act_f16)
-    if (strata::nano::g_act_f16) { strata::nano::act16_q8_0_row(row, n, out); return; }
-    for (int b = 0; b < n / 32; ++b) {
-        const uint8_t* blk = row + (size_t) b * 34;
-        uint16_t dh;
-        std::memcpy(&dh, blk, 2);
-        const float d = nano_half_to_float(dh);
-        const int8_t* q = (const int8_t*) (blk + 2);
-        for (int j = 0; j < 32; ++j) out[b * 32 + j] = nano_float_to_bf16(d * (float) q[j]);
-    }
 }
 size_t nano_slot_stride() { return (size_t) ((kNBlob + 255) / 256 * 256); }
 /// The staging slots a prompt path asks for: STRATA_NANO_PF_SLOTS, else one whole expert row (512 blobs, 1.6 GiB) so a
@@ -10969,7 +10939,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
             return false;
         }
     }
-    if (stage_lb_ == 0 && (w->embd.host == nullptr || w->embd.row_bytes != (size_t) kHidden / 32 * 34)) {
+    if (stage_lb_ == 0 && (w->embd.host == nullptr || w->embd.row_bytes != kTokenRowBytes)) {
         err = "prefill (nano): the first stage needs the mapped Q8_0 token_embd rows";
         return false;
     }
@@ -11841,29 +11811,36 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
         if (core::scan::first_outside(tokens, (size_t) n, kVocab) != (size_t) n) { err = "prefill (nano): token id out of range"; return false; }
         for (int64_t a = 0; a < n; a += sub) {
             const int64_t T = std::min(sub, n - a);
-            constexpr int64_t kPiece = 512;   // the card takes a piece while the host converts the next one
-            for (int64_t t0p = 0; t0p < T; t0p += kPiece) {
-                const int64_t m = std::min(kPiece, T - t0p);
+            constexpr int64_t kPiece = 512;   // the card takes a piece while the host writes the next one
+            const auto picture = [&](int64_t t) -> const float* { return embd_rows != nullptr ? embd_rows[pos0 + a + t] : nullptr; };
+            for (int64_t t0p = 0, m = 0; t0p < T; t0p += m) {
+                // a piece holds token rows, as the file has them (the card turns them into F32), or a picture's rows (the picture
+                // reader's output, bf16 values held as float32) in 16 bits
+                const bool pic = picture(t0p) != nullptr;
+                m = 1;
+                while (m < std::min(kPiece, T - t0p) && (picture(t0p + m) != nullptr) == pic) ++m;
                 uint16_t* const rows_h = p.emb_h + (size_t) t0p * kHidden;
                 uint16_t* const rows_d = p.emb_d + (size_t) t0p * kHidden;
+                const size_t rb = pic ? (size_t) kHidden * 2 : kTokenRowBytes;
                 for (int64_t t = 0; t < m; ++t) {
-                    const int64_t at = a + t0p + t, id = tokens[at];
-                    uint16_t* e = rows_h + (size_t) t * kHidden;
-                    if (const float* pic = embd_rows != nullptr ? embd_rows[pos0 + at] : nullptr; pic != nullptr) {
-                        // a picture's row (the picture reader's output, bf16 values held as float32) in place of the token's own
-                        if (strata::nano::g_act_f16) strata::nano::act16_narrow(pic, (size_t) kHidden, e);
-                        else for (int64_t j = 0; j < kHidden; ++j) e[j] = nano_float_to_bf16(pic[j]);
+                    if (!pic) {
+                        std::memcpy(reinterpret_cast<uint8_t*>(rows_h) + (size_t) t * rb, p.w->embd.host + (size_t) tokens[a + t0p + t] * rb, rb);
                         continue;
                     }
-                    nano_q8_0_row_to_bf16(p.w->embd.host + (size_t) id * p.w->embd.row_bytes, kHidden, e);
+                    const float* r = picture(t0p + t);
+                    uint16_t* e = rows_h + (size_t) t * kHidden;
+                    if (strata::nano::g_act_f16) strata::nano::act16_narrow(r, (size_t) kHidden, e);
+                    else for (int64_t j = 0; j < kHidden; ++j) e[j] = nano_float_to_bf16(r[j]);
                 }
-                if (cudaMemcpyAsync(rows_d, rows_h, (size_t) m * kHidden * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                if (cudaMemcpyAsync(rows_d, rows_h, (size_t) m * rb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
                     err = "prefill (nano): embedding upload failed";
                     (void) cudaStreamSynchronize(st);   // the pieces before it still read emb_h
                     return false;
                 }
                 if (cudaPeekAtLastError() == cudaErrorNotReady) (void) cudaGetLastError();   // a query's answer, not a failure
-                embed_to_streams(st, rows_d, p.streams + (size_t) (a + t0p) * kNRow, (int) m);
+                float* const s = p.streams + (size_t) (a + t0p) * kNRow;
+                if (pic) embed_to_streams(st, rows_d, s, (int) m);
+                else token_rows_to_streams(st, reinterpret_cast<const uint8_t*>(rows_d), s, (int) m);
                 if (cudaPeekAtLastError() != cudaSuccess) {   // before the query below, whose answer would replace it
                     err = std::string("prefill (nano): embedding: ") + cudaGetErrorString(cudaGetLastError());
                     (void) cudaStreamSynchronize(st);
@@ -11980,6 +11957,10 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     p.kv_pending = -1;
     if (!kv_prefetch_after(stage_lb_)) return false;
     NanoWaitClock& kc = NanoWaitClock::of(p.device);   // STRATA_NANO_PF_KINDS (measurement only)
+    // a call of one piece: a block's last write of the streams is done by the next one's first read (BlockCtx::carry); the stage's last
+    // block writes its own, and every block does when the dump reads them
+    StreamWrite carry;
+    const bool carry_on = n <= sub && dump == nullptr;
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         const NanoLayer& row = kLayerTable[(int) l];
         const bool kv_layer = kv_staged && row.mixer == Mixer::DSA;
@@ -12025,6 +12006,7 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
             c.w = &(*p.w)[(int) l];
             c.scratch = &p.scratch;
             c.streams.d = p.streams + (size_t) a * kNRow;
+            if (carry_on) { c.carry = &carry; c.carry_out = l + 1 < stage_le_; }
             if (row.mixer == Mixer::GDP) c.gdp = ss.nano.gdp(row.mixer_ord);
             else c.dsa = ss.nano.dsa(row.mixer_ord);
             if (kv_layer) {

@@ -13,7 +13,12 @@
 
 namespace strata::nano {
 
-/// streams[t][r][:] = emb[t][:] for every stream r (F32).  emb: bf16 [T][3072] (Q8_0 token_embd rows dequantized).
+/// streams[t][r][:] = the token's row for every stream r, exact in F32.  rows: the T tokens' Q8_0 token_embd rows as the file has them,
+/// one after the other (kTokenRowBytes each, 16-byte aligned, on the card or mapped).  `pos_d` (or null) gets the T words of `pos`
+/// (mapped) in the same launch.
+inline constexpr size_t kTokenRowBytes = (size_t) kHidden / 32 * 34;
+void token_rows_to_streams(void* stream, const uint8_t* rows, float* streams, int T, const int32_t* pos = nullptr, int32_t* pos_d = nullptr);
+/// streams[t][r][:] = emb[t][:] for every stream r (F32).  emb: [T][3072] in the activations' 16-bit format (a picture's rows).
 void embed_to_streams(void* stream, const uint16_t* emb, float* streams, int T);
 
 /// out_h = rmsnorm(wide_read(streams, hc_head_read), output_norm), bf16 [T][3072].  `out_act_q8` (optional, T <= 6):
@@ -46,8 +51,10 @@ bool head_planes_make(void* stream, HeadWeights& hw, std::string& err);
 size_t draft_head_bytes(const HeadWeights& hw, int type);
 bool draft_head_make(void* stream, const HeadWeights& hw, int type, void* dst, std::string& err);
 /// head_logits on the copy: h's q8_1 blocks into s.lin_xq, native_mmvq(type).  Enqueue-only, graph-capturable.  A head in two
-/// halves needs no copy: `w` is not read, the activations go to s.lin_xq.
+/// halves needs no copy: `w` is not read, the activations go to s.lin_xq.  act_ready (T 1): mtp_block left them there (draft_head_act).
 bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const void* w, int type, const uint16_t* h, int T,
-                       float* logits, std::string& err);
+                       float* logits, std::string& err, bool act_ready = false);
+/// MtpCtx::h_act for a one-row draft_head_logits right behind the block; null: that call quantizes h itself (no head in two halves)
+void* draft_head_act(const Scratch& s, const HeadWeights& hw);
 
 }  // namespace strata::nano

@@ -13,7 +13,7 @@ inline bool f32_mid() {
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_F32_MID"); return e == nullptr || e[0] != '0'; }();
     return g_f32_mid < 0 ? on : g_f32_mid != 0;
 }
-/// STRATA_NANO_ACT_F16: the 16-bit rows between the kernels (the inputs of every matrix product, the convolution's state, the embeddings, the
+/// STRATA_NANO_ACT_F16: the 16-bit rows between the kernels (the inputs of every matrix product, the convolution's state, a picture's embeddings, the
 /// final h) hold fp16 instead of bf16 - the same bytes, 11 bits of mantissa instead of 8 - and a prompt's Q8_0 weights are dequantized to fp16.
 /// Set once by set_act_f16 (nano_dsa.cu) before anything is allocated; false: bf16, the old bits.
 inline bool g_act_f16 = false;

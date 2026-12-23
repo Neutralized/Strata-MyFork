@@ -44,6 +44,19 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// What an arg-max over the same logits left behind on the device: row t, block b (`span` logits from b * span on) has the key of its
+// largest logit (lanes::order_key; a NaN is none) in the high half of `keys[t * row_words + b]`.
+struct RowBlockMaxima {
+    const uint64_t* keys = nullptr;
+    size_t row_words = 0;
+    int blocks = 0;   // a row's
+    int span = 0;
+};
+// sample_tokens without a history, for callers that have those maxima, written before this launch on the same stream.  With min_p in
+// (0, 1], top_p off and no bias it leaves out the logits min_p cuts anyway: the same picks.  Every other request is sample_tokens.
+void sample_tokens_known_max(const float* logits, int n_tokens, int n_vocab, const RowBlockMaxima& maxima, const SamplerParams& p, int* out,
+                             void* stream);
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.

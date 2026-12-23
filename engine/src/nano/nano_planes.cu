@@ -106,19 +106,11 @@ __device__ __forceinline__ int px_dot4(uint32_t a, uint32_t b, int c) {   // fou
 #endif
 }
 
-// the activations of the drafter's head: blocks of 32 as scale * int8
-struct PlanesAct { int8_t q[3072]; float s[96]; };
+// the activations of the drafter's head
 template <bool H16>
 __global__ void __launch_bounds__(128) k_px_act(const uint16_t* __restrict__ A, int K, PlanesAct* __restrict__ out) {
     const int t = blockIdx.x, lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    for (int blk = wid; blk < K / 32; blk += 4) {   // a warp a block
-        const float v = px_act<H16>(A[(size_t) t * K + blk * 32 + lane]);
-        float mx = fabsf(v), bad = v * 0.0f;        // (a NaN or an infinity makes the scale, and so every logit, a NaN)
-        for (int o = 16; o > 0; o >>= 1) { const float y = __shfl_xor_sync(0xFFFFFFFFu, mx, o); mx = y > mx ? y : mx; bad += __shfl_xor_sync(0xFFFFFFFFu, bad, o); }
-        const float s = mx * (1.0f / 127.0f), q = mx > 0.0f ? rintf(fminf(fmaxf(v / s, -127.0f), 127.0f)) : 0.0f;
-        out[t].q[blk * 32 + lane] = (int8_t) (int) q;
-        if (lane == 0) out[t].s[blk] = s + bad;
-    }
+    for (int blk = wid; blk < K / 32; blk += 4) planes_act_block(px_act<H16>(A[(size_t) t * K + blk * 32 + lane]), blk, lane, out[t]);
 }
 
 // all N rows from A + D in int8.  A lane takes 16 values of a block, two words of A.
@@ -273,12 +265,13 @@ bool nano_planes_full(const void* W, const uint16_t* A, float* out, int K, int N
     });
     return ok && px_ok("read");
 }
-bool nano_planes_upper(const void* W, const uint16_t* A, float* out, int K, int N, int T, void* act, cudaStream_t st) {
+bool nano_planes_upper(const void* W, const uint16_t* A, float* out, int K, int N, int T, void* act, cudaStream_t st, bool act_ready) {
     px_clear();
     if (!nano_planes_shape(K, N) || T < 1 || T > kMaxT) return false;
     PlanesAct* z = static_cast<PlanesAct*>(act);
     const uint8_t* w = static_cast<const uint8_t*>(W);
-    if (nano_act_f16()) k_px_act<true><<<(unsigned) T, 128, 0, st>>>(A, K, z);
+    if (act_ready) {}
+    else if (nano_act_f16()) k_px_act<true><<<(unsigned) T, 128, 0, st>>>(A, K, z);
     else k_px_act<false><<<(unsigned) T, 128, 0, st>>>(A, K, z);
     (void) px_by_t(T, [&](auto m) {
         k_px_upper<decltype(m)::value, 2, 2, 3><<<(unsigned) ((N + 1) / 2), 64, 0, st>>>(w, z, out, K, N);

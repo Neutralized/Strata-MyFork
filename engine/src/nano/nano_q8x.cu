@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace strata::nano::nk {
 namespace lanes = strata::kernels::lanes;
@@ -44,25 +45,26 @@ struct QxOut {
     float inv_act;       ///< 1 / act
 };
 // which of QxOut's outputs a kernel has as a constant; kAny reads them
-enum QxTo { kAny, kF32, kHalf, kHalfAct, kSplit };
+enum QxTo { kAny, kF32, kHalf, kHalfAct, kSplit, kF32Act, kFromF32 };   // kFromF32: as kF32, and the activations are F32 rows
 
 template <int M, int ROWS, int NW, int U, bool H16, QxTo TO>   // H16: the activations are fp16
-__global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, const QxOut out,
-                                                      int K, int N) {
+__device__ __forceinline__ void qx_rows(const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, const QxOut& out, int K, int N, int block) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    const int row0 = (int) blockIdx.x * ROWS;
+    const int row0 = block * ROWS;
     const int bundles = K >> 7;                       // K is a multiple of 128
     const size_t row_bytes = (size_t) (K >> 5) * 34;
     const int sub = lane >> 3, word = lane & 7;
     const uint8_t* wr[ROWS];                          // the lane's first byte of row r and activation of token m
     const uint16_t* am[M];
+    constexpr bool A32 = TO == kFromF32;
+    using X = std::conditional_t<A32, float4, uint2>;  // 4 activations
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) wr[r] = W + (size_t) (row0 + (row0 + r < N ? r : 0)) * row_bytes;
 #pragma unroll
-    for (int m = 0; m < M; ++m) am[m] = A + (size_t) m * K;
+    for (int m = 0; m < M; ++m) am[m] = A + (size_t) m * K * (A32 ? 2 : 1);
     float acc[M][ROWS] = {};
     for (int b = w; b < bundles; b += NW * U) {
-        uint2 x[U][M];
+        X x[U][M];
         uint32_t q[U][ROWS];
         half d[U][ROWS];
 #pragma unroll
@@ -72,7 +74,7 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
                 const int blk = bb * 4 + sub;
 #pragma unroll
                 for (int m = 0; m < M; ++m)
-                    x[u][m] = *reinterpret_cast<const uint2*>(am[m] + (unsigned) (blk * 32 + word * 4));
+                    x[u][m] = *reinterpret_cast<const X*>(am[m] + (unsigned) (blk * 32 + word * 4) * (A32 ? 2 : 1));
 #pragma unroll
                 for (int r = 0; r < ROWS; ++r) {
                     const uint8_t* p = wr[r] + (unsigned) (blk * 34);
@@ -92,10 +94,14 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
                     const float df = __half2float(d[u][r]);
 #pragma unroll
                     for (int m = 0; m < M; ++m) {
-                        float t = q0 * (H16 ? qx_half(x[u][m].x) : qx_bf(x[u][m].x & 0xFFFFu));
-                        t = fmaf(q1, (H16 ? qx_half(x[u][m].x >> 16) : __uint_as_float(x[u][m].x & 0xFFFF0000u)), t);
-                        t = fmaf(q2, (H16 ? qx_half(x[u][m].y) : qx_bf(x[u][m].y & 0xFFFFu)), t);
-                        t = fmaf(q3, (H16 ? qx_half(x[u][m].y >> 16) : __uint_as_float(x[u][m].y & 0xFFFF0000u)), t);
+                        float t;
+                        if constexpr (A32) t = fmaf(q3, x[u][m].w, fmaf(q2, x[u][m].z, fmaf(q1, x[u][m].y, q0 * x[u][m].x)));
+                        else {
+                            t = q0 * (H16 ? qx_half(x[u][m].x) : qx_bf(x[u][m].x & 0xFFFFu));
+                            t = fmaf(q1, (H16 ? qx_half(x[u][m].x >> 16) : __uint_as_float(x[u][m].x & 0xFFFF0000u)), t);
+                            t = fmaf(q2, (H16 ? qx_half(x[u][m].y) : qx_bf(x[u][m].y & 0xFFFFu)), t);
+                            t = fmaf(q3, (H16 ? qx_half(x[u][m].y >> 16) : __uint_as_float(x[u][m].y & 0xFFFF0000u)), t);
+                        }
                         acc[m][r] = fmaf(df, t, acc[m][r]);
                     }
                 }
@@ -117,11 +123,11 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
     float s = part[0][e];
 #pragma unroll
     for (int i = 1; i < NW; ++i) s += part[i][e];
-    if (TO == kHalfAct || (TO == kAny && out.act > 0.0f)) {
+    if (TO == kHalfAct || TO == kF32Act || (TO == kAny && out.act > 0.0f)) {
         const float c = s > 0.0f ? out.act * tanhf(s * out.inv_act) : 0.0f;
         s = c * c;
     }
-    if (TO == kF32 || (TO == kAny && out.f32 != nullptr)) {
+    if (TO == kF32 || TO == kF32Act || TO == kFromF32 || (TO == kAny && out.f32 != nullptr)) {
         out.f32[(size_t) m * N + col] = s;
     } else if (TO == kHalf || TO == kHalfAct || (TO == kAny && out.bf16 != nullptr)) {
         out.bf16[(size_t) m * N + col] = TO != kAny || out.half ? qx_to_half(s) : qx_to_bf(s);
@@ -133,11 +139,59 @@ __global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict_
     }
 }
 
+template <int M, int ROWS, int NW, int U, bool H16, QxTo TO>
+__global__ void __launch_bounds__(NW * 32) k_nano_q8x(const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, const QxOut out,
+                                                      int K, int N) {
+    qx_rows<M, ROWS, NW, U, H16, TO>(W, A, out, K, N, (int) blockIdx.x);
+}
+
+// k_nano_f32_gemv_b16 (nano_kernels.cu) on fp16 activations: a bf16 matrix, a row a warp, 4 rows a block; the same order of the same FMAs
+template <int M>
+__device__ __forceinline__ void qx_bf16_rows(const uint16_t* __restrict__ W, const uint16_t* __restrict__ A, float* __restrict__ C, int K, int N, int block) {
+    const int lane = threadIdx.x & 31, row = block * 4 + (threadIdx.x >> 5), K4 = K >> 2;
+    if (row >= N) return;
+    constexpr int U = M <= 3 ? 8 : 4;   // steps in flight: 16 waves of a card's SIMD have 96 registers each
+    const uint2* wr = reinterpret_cast<const uint2*>(W + (size_t) row * K);
+    float acc[lanes::pow2_ceil(M)] = {};
+    for (int i = lane; i < K4; i += 32 * U) {
+        uint2 w[U], x[U][M];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int j = i + 32 * u;
+            if (j < K4) {
+                w[u] = wr[j];
+#pragma unroll
+                for (int m = 0; m < M; ++m) x[u][m] = reinterpret_cast<const uint2*>(A + (size_t) m * K)[j];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (i + 32 * u < K4) {
+                const float w0 = qx_bf(w[u].x & 0xFFFFu), w1 = __uint_as_float(w[u].x & 0xFFFF0000u), w2 = qx_bf(w[u].y & 0xFFFFu), w3 = __uint_as_float(w[u].y & 0xFFFF0000u);
+#pragma unroll
+                for (int m = 0; m < M; ++m)
+                    acc[m] = fmaf(qx_half(x[u][m].y >> 16), w3, fmaf(qx_half(x[u][m].y), w2, fmaf(qx_half(x[u][m].x >> 16), w1, fmaf(qx_half(x[u][m].x), w0, acc[m]))));
+            }
+        }
+    }
+    constexpr int P = lanes::pow2_ceil(M), SH = lanes::tshift<P>();
+    const float s = lanes::tsum<P>(acc, lane);
+    if ((lane & ((1 << SH) - 1)) == 0 && (lane >> SH) < M) C[(size_t) (lane >> SH) * N + row] = s;
+}
+// blocks 0 .. gb - 1: the bf16 matrix WB [NB][K] into F32; the others: k_nano_q8x's rows of W into fp16
+template <int M>
+__global__ void __launch_bounds__(128) k_nano_bf16_q8x(const uint16_t* __restrict__ WB, const uint8_t* __restrict__ W, const uint16_t* __restrict__ A,
+                                                       float* __restrict__ CB, const QxOut out, int K, int NB, int N, int gb) {
+    const int b = (int) blockIdx.x;
+    if (b < gb) qx_bf16_rows<M>(WB, A, CB, K, NB, b);
+    else qx_rows<M, 2, 4, 2, true, kHalf>(W, A, out, K, N, b - gb);
+}
+
 template <int M, int ROWS, int NW, int U>
 void qx_go(const uint8_t* W, const uint16_t* A, const QxOut& o, int K, int N, cudaStream_t st) {
     auto k = o.half ? k_nano_q8x<M, ROWS, NW, U, true, kAny> : k_nano_q8x<M, ROWS, NW, U, false, kAny>;
     if constexpr (ROWS == 2 && NW == 4 && U == 2) {   // nano_q8x_layout's
-        if (o.half && o.f32 != nullptr && !(o.act > 0.0f)) k = k_nano_q8x<M, ROWS, NW, U, true, kF32>;
+        if (o.half && o.f32 != nullptr) k = o.act > 0.0f ? k_nano_q8x<M, ROWS, NW, U, true, kF32Act> : k_nano_q8x<M, ROWS, NW, U, true, kF32>;
         else if (o.half && o.f32 == nullptr && o.bf16 != nullptr) k = o.act > 0.0f ? k_nano_q8x<M, ROWS, NW, U, true, kHalfAct> : k_nano_q8x<M, ROWS, NW, U, true, kHalf>;
         else if (o.half && o.f32 == nullptr && !(o.act > 0.0f)) k = k_nano_q8x<M, ROWS, NW, U, true, kSplit>;
     }
@@ -187,6 +241,38 @@ bool nano_q8x_linear(const __nv_bfloat16* A, const void* W, int K, int N, int T,
     const cudaError_t e = cudaPeekAtLastError();
     if (clean && e != cudaSuccess) { (void) cudaGetLastError();   // reported here; the caller's other path is judged by its own launch
         std::fprintf(stderr, "[nano] q8x (N %d K %d T %d): %s\n", N, K, T, cudaGetErrorString(e)); return false; }
+    return true;
+}
+
+bool nano_q8x_linear_from_f32(const float* A, const void* W, int K, int N, int T, float* C, cudaStream_t st) {
+    if (T < 1 || T > 8 || K % 128 != 0 || N < 1) return false;
+    QxOut o{};
+    o.f32 = C;
+    const auto k = T == 1 ? k_nano_q8x<1, 2, 4, 2, true, kFromF32> : T == 2 ? k_nano_q8x<2, 2, 4, 2, true, kFromF32> : T == 3 ? k_nano_q8x<3, 2, 4, 2, true, kFromF32>
+                 : T == 4 ? k_nano_q8x<4, 2, 4, 2, true, kFromF32> : T == 5 ? k_nano_q8x<5, 2, 4, 1, true, kFromF32> : T == 6 ? k_nano_q8x<6, 2, 4, 1, true, kFromF32>
+                 : T == 7 ? k_nano_q8x<7, 2, 4, 1, true, kFromF32> : k_nano_q8x<8, 2, 4, 1, true, kFromF32>;   // (the order of the adds does not depend on U)
+    const bool clean = cudaPeekAtLastError() == cudaSuccess;
+    k<<<(unsigned) ((N + 1) / 2), 128, 0, st>>>(static_cast<const uint8_t*>(W), reinterpret_cast<const uint16_t*>(A), o, K, N);
+    const cudaError_t e = cudaPeekAtLastError();
+    if (clean && e != cudaSuccess) { (void) cudaGetLastError();
+        std::fprintf(stderr, "[nano] q8x of F32 rows (N %d K %d T %d): %s\n", N, K, T, cudaGetErrorString(e)); return false; }
+    return true;
+}
+
+bool nano_bf16_q8x_linear(const __nv_bfloat16* A, const void* WB, int NB, float* CB, const void* W, int N, __nv_bfloat16* C, int K, int T,
+                          cudaStream_t st) {
+    if (T < 1 || T > 6 || K % 128 != 0 || N < 1 || NB < 1 || !nano_act_f16() || g_layout >= 0) return false;
+    QxOut o{};
+    o.half = true;
+    o.bf16 = reinterpret_cast<uint16_t*>(C);
+    const auto k = T == 1 ? k_nano_bf16_q8x<1> : T == 2 ? k_nano_bf16_q8x<2> : T == 3 ? k_nano_bf16_q8x<3>
+                 : T == 4 ? k_nano_bf16_q8x<4> : T == 5 ? k_nano_bf16_q8x<5> : k_nano_bf16_q8x<6>;
+    const int gb = (NB + 3) / 4;
+    const bool clean = cudaPeekAtLastError() == cudaSuccess;
+    k<<<(unsigned) (gb + (N + 1) / 2), 128, 0, st>>>(static_cast<const uint16_t*>(WB), static_cast<const uint8_t*>(W), reinterpret_cast<const uint16_t*>(A), CB, o, K, NB, N, gb);
+    const cudaError_t e = cudaPeekAtLastError();
+    if (clean && e != cudaSuccess) { (void) cudaGetLastError();
+        std::fprintf(stderr, "[nano] bf16 + q8x (N %d + %d K %d T %d): %s\n", NB, N, K, T, cudaGetErrorString(e)); return false; }
     return true;
 }
 

@@ -53,3 +53,9 @@ inline bool strata_pf_padded_gemm_available() { return false; }
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream = nullptr);
+
+/// The two products above (f16: fp16 factors, else bf16) stored in their final formats, up to 6 column ranges (GemmParts,
+/// strata/kernels/hip_unsloth_wmma.hpp), without the F32 rows in between.  false = not taken, nothing written.
+namespace strata::kernels::hip_unsloth { struct GemmParts; }
+bool strata_wmma_gemm_parts(bool f16, const uint16_t* X, const uint16_t* W, const strata::kernels::hip_unsloth::GemmParts& Y,
+                            int64_t T, int64_t N, int64_t K, void* stream);

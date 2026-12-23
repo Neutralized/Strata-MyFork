@@ -211,6 +211,35 @@ void test_q8_row() {
     }
 }
 
+// ---- what the card makes of a Q8_0 row now (nano_joined.cu nano_token_streams), every scale times every int8: the F32 product is the exact
+// one, and the fp16 it was rounded to before is not
+void test_token_product() {
+    using namespace strata::nano;
+    size_t usual = 0, rounded = 0;
+    bool exact = true;
+    double worst = 0;
+    for (int s = 0; s < 65536; ++s) {
+        const int e = (s >> 10) & 31, m = s & 1023;
+        if (e == 31) continue;   // infinities and NaN: no product to hold
+        const double a = (e ? std::ldexp(1024 + m, e - 25) : std::ldexp(m, -24)) * (s & 0x8000 ? -1 : 1);
+        const float d = half_to_float((uint16_t) s);
+        exact = exact && (double) d == a;
+        for (int q = -128; q < 128; ++q) {
+            const double want = a * q;
+            const float got = d * (float) q;
+            exact = exact && (double) got == want && std::signbit(got) == std::signbit(want);
+            if (e < 12 || e > 16 || q == 0) continue;
+            const double old = half_to_float(float_to_half(got));
+            ++usual;
+            rounded += old != want;
+            worst = std::max(worst, std::fabs(old / want - 1));
+        }
+    }
+    check(exact, "scale * int8 in F32 is the exact product");
+    check(rounded > usual / 2 && worst > 0x1p-12 && worst <= 0x1p-11, "the fp16 row was a rounded product");
+    std::printf("             fp16 rounded %zu of %zu products, by up to %.2e of the value\n", rounded, usual, worst);
+}
+
 // ---- F32 to fp16 by eight: against float_to_half, over the floats' bit patterns (all of them with --full)
 bool g_full = false;
 void test_narrow() {
@@ -743,7 +772,7 @@ int main(int argc, char** argv) {
     }
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
-        {"q8row", test_q8_row}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
+        {"q8row", test_q8_row}, {"product", test_token_product}, {"narrow", test_narrow}, {"prompt", test_prompt_groups},
         {"load", test_load}, {"packed", test_packed}, {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking},
     };
     for (const auto& p : parts) {

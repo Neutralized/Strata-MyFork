@@ -9,6 +9,7 @@
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -127,6 +128,18 @@ struct Run {
         linear(A, W, C);
         nc_clamped_relu2_inplace(C, (int64_t) T * n, kClamp, st, nullptr, n);
     }
+    /// up projection, its clamped ReLU^2, down projection.  A window with F32 updates (C32) and fp16 activations keeps the inner rows F32 too, in
+    /// lin_f32: only a product nano_q8x does not take writes that
+    void ffn(const bf* A, const QMat& up, const QMat& down, bf* inner, bf* C, float* C32) {
+        const NcLinearWeight u = lin(up), d = lin(down);
+        if (C32 != nullptr && T <= kNanoNarrowT && mid() && nano_act_f16() && u.qtype == NcQuantType::Q8_0 && d.qtype == NcQuantType::Q8_0 && d.K % 128 == 0 &&
+            (size_t) T * (size_t) u.N <= s.lin_f32_elems && nano_q8x_linear(A, u.raw, u.K, u.N, T, nullptr, s.lin_f32, nullptr, st, kClamp)) {
+            if (!nano_q8x_linear_from_f32(s.lin_f32, d.raw, d.K, d.N, T, C32, st)) no_path(d);
+            return;
+        }
+        linear_act(A, up, inner, u.N);
+        linear_out(inner, down, C, C32);
+    }
     // FIX E1 (STRATA_NANO_SPLIT_EPI): the product's columns straight into the split buffers; where nano_q8_linear declines, UP's
     // linear into `fused` and nc_split_6_bf16 as before.  The same bits either way.
     void linear_split6(const bf* A, const QMat& W, bf* fused, const NanoSplit6& sp) {
@@ -228,6 +241,15 @@ void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_i
     const bool use_wy = !ro && (!mid || T > kNanoNarrowT) && T >= wy_min_t() && s.deq != nullptr;
     nc_stamp(63, r.st);
     bf* gdp_o = mid ? reinterpret_cast<bf*>(r.gdp_o32()) : B(s.gdp_o);
+    if (ro && mid && T <= kNanoNarrowT &&   // a window: the recurrence and the gated norm in one launch
+        nano_gdp_recurrence_norm(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), r.gates(), r.gates_b(), w.ssm_a, w.dt_bias, st.ssm, r.gdp_o32(), p_g,
+                                 B(w.ssm_norm), B(s.gdp_onorm), s.gdp_arrived, T, kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, lb, kRmsEps, r.st)) {
+        nc_stamp(64, r.st);
+        nc_stamp(65, r.st);
+        r.linear_out(B(s.gdp_onorm), w.wo, x_out, x32);
+        nc_stamp(66, r.st);
+        return;
+    }
     if (!use_wy ||
         !nc_gdp_wy_prefill(r.h, s.deq, s.deq_elems * sizeof(uint16_t), B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b,
                            w.ssm_a, w.dt_bias, st.ssm, gdp_o, T, kGdpVHeads, lb, r.st, true, true, mid ? 3u : 0u)) {
@@ -324,10 +346,13 @@ bool dsa_pre_on() {   // STRATA_NANO_DSA_PRE=0: a window's K/V append, key Layer
 // and ordered top-k over the capacity, nano_dsa_indexer_topk_dev) and the MQA kernel picks sparse vs dense on the device
 // (pos + T > 2048), so one graph serves every position; the outputs equal the host-pos0 path's bit for bit with
 // STRATA_NANO_MQA_WIN=0 (else the window's attention sums in another order: tests/nano/nano_parity test_pos_d needs that switch).
+// kv_only: the rows' K, V and indexer keys go into the cache and nothing else is computed (x_out may be null).
+// pos_last (device positions only): behind the cache only the last row goes on; *pos_last is its position, x_out gets one row, r.T is 1 then.
 void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in, bf* x_out, int pos_start,
-               const int32_t* pos_d, float* x32 = nullptr) {   // x32: the output as F32 there instead
+               const int32_t* pos_d, float* x32 = nullptr, bool kv_only = false,
+               const int32_t* pos_last = nullptr) {   // x32: the output as F32 there instead
     Scratch& s = r.s;
-    const int T = r.T;
+    int T = r.T;
     const int q_dim = kDsaQ, kv_dim = kDsaKvHeads * kDsaHeadDim, idx_k_dim = kIdxDim, idx_w_dim = kIdxHeads;
     const bf* p_q = B(s.dsa_q);
     const bf* p_k = B(s.dsa_k);
@@ -341,7 +366,12 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
     const bool a16 = nano_act_f16();
     if ((f16 || a16) && !wmma && pos_d == nullptr) kv_f16_unread("a prompt call without matrix cores");
     static const bool split_in = [] { const char* e = std::getenv("STRATA_NANO_SPLIT_EPI"); return e == nullptr || e[0] != '0'; }();
-    if (fused || (bool) d.in_four) {
+    if (kv_only && (fused || (bool) d.in_four)) {   // k, v and the indexer's k lie behind q in the stack: one range of its rows
+        QMat in = fused ? d.in_fused : d.in_four;
+        in.d += (size_t) q_dim * in.row_bytes;
+        in.rows = 2 * kv_dim + idx_k_dim;
+        r.linear_split6(x_in, in, B(s.dsa_fused), NanoSplit6{{B(s.dsa_k), B(s.dsa_v), B(s.idx_k), nullptr, nullptr, nullptr}, {kv_dim, kv_dim, idx_k_dim, 0, 0, 0}, f16 ? 7u : 0u});
+    } else if (fused || (bool) d.in_four) {
         const QMat& in = fused ? d.in_fused : d.in_four;
         const int w_dim = fused ? idx_w_dim : 0;   // in_four: the weights' projection runs below
         if (T == 1 && !f16 && !a16) {
@@ -360,13 +390,13 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
                             B(s.idx_w), idx_w_dim, T, r.st);
         }
     } else {
-        r.linear_as(x_in, d.wq, B(s.dsa_q), f16);
+        if (!kv_only) r.linear_as(x_in, d.wq, B(s.dsa_q), f16);
         r.linear_as(x_in, d.wk, B(s.dsa_k), f16);
         r.linear_as(x_in, d.wv, B(s.dsa_v), f16);
         r.linear_as(x_in, d.idx_wk, B(s.idx_k), f16);
     }
     if (pos_d == nullptr) {
-        kv_range(r, "q", p_q, (int64_t) T * q_dim, f16);
+        if (!kv_only) kv_range(r, "q", p_q, (int64_t) T * q_dim, f16);
         kv_range(r, "k", p_k, (int64_t) T * kv_dim, f16);
         kv_range(r, "v", p_v, (int64_t) T * kv_dim, f16);
         kv_range(r, "idx_k", p_ik, (int64_t) T * idx_k_dim, f16);
@@ -381,8 +411,8 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
     const bool pre = pos_d != nullptr && !staged && T <= strata::kernels::kVerifyNarrowT && dsa_pre_on();
     if (pre)   // the four launches below and the query's LayerNorm in one
         nano_dsa_window_pre(p_k, p_v, streamed ? c.stream.host_k : nullptr, streamed ? c.stream.host_v : nullptr, c.k, c.v,
-                            streamed ? c.stream.page_table : nullptr, p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(c.idx_k), x_in,
-                            B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), pos_d, T, H, kDsaNormEps, f16, r.st);
+                            streamed ? c.stream.page_table : nullptr, p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(c.idx_k), pos_last ? x_in + (size_t) (T - 1) * H : x_in,
+                            B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), pos_d, T, H, kDsaNormEps, f16, r.st, kv_only ? 0 : pos_last ? 1 : T);
     else if (pos_d == nullptr) {   // a prompt: the three launches below in one
         static_assert(kIdxDim == 128 && kDsaHeadDim == 256, "nano_dsa_prompt_pre's row sizes");
         const bool host = streamed && !(staged && c.stage_host_by_dma);
@@ -398,6 +428,14 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
     if (!pre && pos_d != nullptr) {
         nc_layernorm_bf16(p_ik, B(d.idx_k_norm_w), B(d.idx_k_norm_b), B(s.idx_kn), T, idx_k_dim, kDsaNormEps, r.st, nullptr, f16);
         nc_idx_k_cache_append(B(s.idx_kn), B(c.idx_k), pos_start, T, idx_k_dim, r.st, pos_d);
+    }
+    if (kv_only) return;
+    if (pos_last) {
+        x_in += (size_t) (T - 1) * H;
+        p_q += (size_t) (T - 1) * q_dim;
+        if (fused) p_iw += (size_t) (T - 1) * idx_w_dim;   // (else projected below)
+        pos_d = pos_last;
+        r.T = T = 1;
     }
     auto idx_query = [&] {   // the indexer's queries from idx_qin, in the format of its keys
         r.linear_as(B(s.idx_qin), d.idx_wq_b, B(s.idx_q), f16);
@@ -518,17 +556,18 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
 // ---- UP queue_moe_router (nc_engine.cu:2281-2332): router + bias top-10 + latent_down (the host copies are the runner's)
 void moe_router(Run& r, const MoeWeights& m, const bf* shortcut_in, int32_t* ids, float* wts, uint16_t* latent) {
     Scratch& s = r.s;
-    r.linear_f32(shortcut_in, m.router, s.router_logits);
+    const NcLinearWeight ro = lin(m.router), ld = lin(m.latent_down);
+    const bool both = r.T <= kNanoNarrowT && nano_linear_mode() != 0 && nano_q8x_on() && ro.qtype == NcQuantType::F32_IN_BF16 && ld.qtype == NcQuantType::Q8_0 &&
+                      ro.K == ld.K && nano_bf16_q8x_linear(shortcut_in, ro.raw, ro.N, s.router_logits, ld.raw, ld.N, B(latent), ld.K, r.T, r.st);
+    if (!both) r.linear_f32(shortcut_in, m.router, s.router_logits);
     nc_moe_router_topk(s.router_logits, m.exp_probs_b, ids, wts, r.T, kExperts, kTopK, kRoutedScale, true, r.st);
-    r.linear(shortcut_in, m.latent_down, B(latent));
+    if (!both) r.linear(shortcut_in, m.latent_down, B(latent));
 }
 void moe_router(Run& r, const MoeWeights& m, const bf* shortcut_in) { moe_router(r, m, shortcut_in, r.s.topk_ids, r.s.topk_wts, r.s.latent_in); }
 
 // ---- UP queue_moe_shared (nc_engine.cu:2334-2342)
 void moe_shared(Run& r, const MoeWeights& m, const bf* ffn_in, bf* shared_out, float* x32 = nullptr) {
-    Scratch& s = r.s;
-    r.linear_act(ffn_in, m.shared_up, B(s.shared_inter), kSharedFF);
-    r.linear_out(B(s.shared_inter), m.shared_down, shared_out, x32);
+    r.ffn(ffn_in, m.shared_up, m.shared_down, B(r.s.shared_inter), shared_out, x32);
 }
 
 // ---- UP finish_moe_routed tail (nc_engine.cu:2974-2976): latent RMSNorm -> latent_up
@@ -604,8 +643,12 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
     StreamWrite left{};
     if (ctx.carry != nullptr) { left = *ctx.carry; ctx.carry->update = nullptr; }
     if (left.update != nullptr && !fuse) { err = "nano::block: a carried write needs the joined read"; return false; }
+    if (ctx.rows_in != nullptr && left.update != nullptr) { err = "nano::block: streams from a hand-off and a carried write"; return false; }
+    const bool hand2 = ctx.rows_in != nullptr && fuse && row.ffn == Ffn::MoE;   // the hand-off's rows in one launch with the first reads
+    if (ctx.rows_in != nullptr && !hand2) strata::kernels::copy_from_mapped(streams, ctx.rows_in, T * kStreamFloatsPerToken, r.st);
     auto last_write = [&](const bf* u, const bf* extra, const float* wr, const float* mix, bool f32) {
-        if (ctx.carry != nullptr && ctx.carry_out && fuse) *ctx.carry = StreamWrite{u, extra, wr, mix, f32};
+        if (ctx.rows_out != nullptr) nano_wide_write_out(streams, u, extra, f32, wr, mix, ctx.rows_out, T, H, r.st);
+        else if (ctx.carry != nullptr && ctx.carry_out && fuse) *ctx.carry = StreamWrite{u, extra, wr, mix, f32};
         else nc_wide_write(streams, u, extra, wr, mix, kWideMaxForget, T, H, R, r.st, pb, f32);
     };
     // 1. MoE: router + latent_down on the PRE-mixer streams; the experts start
@@ -613,6 +656,7 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st);
         if (left.update != nullptr) nano_wide_write_read2(streams, left.update, left.extra, left.f32, left.write, left.mix, w.moe.hc_moe_read, U(w.moe.pre_exp_norm),
                                                           s.shortcut, w.attn.read, U(w.attn_norm), s.normed, T, H, eps, r.st);
+        else if (hand2) nano_hand_read2(ctx.rows_in, streams, w.moe.hc_moe_read, U(w.moe.pre_exp_norm), s.shortcut, w.attn.read, U(w.attn_norm), s.normed, T, H, eps, r.st);
         else if (fuse) nc_wide_read2_rmsnorm(streams, w.moe.hc_moe_read, B(w.moe.pre_exp_norm), B(s.shortcut), w.attn.read, B(w.attn_norm),
                                         B(s.normed), T, H, eps, r.st, pb);
         else nc_wide_read_rmsnorm(streams, w.moe.hc_moe_read, B(w.moe.pre_exp_norm), B(s.shortcut), T, H, R, eps, r.st, pb, nullptr);
@@ -646,8 +690,7 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
     // 3. FFN
     if (row.ffn == Ffn::Dense) {
         if (!fuse_ffn) nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindDense, r.st); r.linear_act(B(s.ffn_in), w.dense.up, B(s.dense_inter), kDenseFF);
-        r.linear_out(B(s.dense_inter), w.dense.down, B(s.ffn_out), o_sh);
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindDense, r.st); r.ffn(B(s.ffn_in), w.dense.up, w.dense.down, B(s.dense_inter), B(s.ffn_out), o_sh);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); last_write(u_ffn, nullptr, w.ffn.write, w.ffn.mix_diag, mid);
     } else if (row.ffn == Ffn::MoE) {
         if (!fuse_ffn) nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
@@ -737,23 +780,35 @@ bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::stri
     Run r{static_cast<cudaStream_t>(ctx.stream), s, static_cast<cublasHandle_t>(s.blas), T};
     const float eps = kRmsEps;
 
-    nano_rmsnorm_concat(ctx.emb, U(m.enorm), ctx.h_in, U(m.hnorm), s.mtp_concat, T, H, eps, r.st);
+    if (ctx.tok_table != nullptr) nano_token_rmsnorm_concat(ctx.tok_table, ctx.tok, ctx.emb, U(m.enorm), ctx.h_in, U(m.hnorm), s.mtp_concat, T, H, eps, r.st);
+    else nano_rmsnorm_concat(ctx.emb, U(m.enorm), ctx.h_in, U(m.hnorm), s.mtp_concat, T, H, eps, r.st);
     r.linear(B(s.mtp_concat), m.eh_proj, B(s.mtp_res));   // the residual from the start: x itself has no reader after the norms
+
+    const int A = ctx.last_pos != nullptr ? 1 : T;   // the rows that go past their cells, the last ones
+    if (ctx.last_pos != nullptr && (pos_d == nullptr || ctx.h_row != nullptr)) { err = "nano::mtp_block: last_pos needs device positions and no h_row"; return false; }
+    if (ctx.h_act != nullptr && ctx.h_row == nullptr && A != 1) { err = "nano::mtp_block: head activations are one row's"; return false; }
+    if (ctx.h_out == nullptr) {   // nobody reads the rows' h: their K, V and indexer keys are all they leave
+        nc_rmsnorm_bf16(B(s.mtp_res), B(m.attn_norm), B(s.normed), T, H, eps, r.st);
+        dsa_mixer(r, m.dsa, ctx.dsa, B(s.normed), nullptr, (int) pos0, pos_d, nullptr, true);
+        return true;
+    }
 
     const bool has_sc = (m.moe.pre_exp_norm != nullptr);
     if (has_sc) nano_rmsnorm_two(s.mtp_res, U(m.attn_norm), s.normed, U(m.moe.pre_exp_norm), s.shortcut, T, H, eps, r.st);
     else nc_rmsnorm_bf16(B(s.mtp_res), B(m.attn_norm), B(s.normed), T, H, eps, r.st);
     ExpertCall call{};
+    uint16_t* res = s.mtp_res + (size_t) (T - A) * H;
     if (has_sc) {
-        moe_router(r, m.moe, B(s.shortcut));
+        r.T = A;
+        moe_router(r, m.moe, B(s.shortcut) + (size_t) (T - A) * H);
         call = expert_call(r, kLayers, kMoeLayers);
         if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
+        r.T = T;
     }
 
-    dsa_mixer(r, m.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, pos_d);
+    dsa_mixer(r, m.dsa, ctx.dsa, B(s.normed), B(s.mixer_out), (int) pos0, pos_d, nullptr, false, ctx.last_pos);
 
-    nc_add_bf16(B(s.mtp_res), B(s.mixer_out), B(s.mtp_res), (int64_t) T * H, r.st);
-    nc_rmsnorm_bf16(B(s.mtp_res), B(m.ffn_norm), B(s.ffn_in), T, H, eps, r.st);
+    nano_add_rmsnorm(res, s.mixer_out, U(m.ffn_norm), s.ffn_in, A, H, eps, r.st);
     if (!has_sc) {
         moe_router(r, m.moe, B(s.ffn_in));
         call = expert_call(r, kLayers, kMoeLayers);
@@ -763,14 +818,15 @@ bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::stri
     if (ctx.experts.finish && !ctx.experts.finish(ctx.experts.user, call, err)) return false;
     moe_routed_up(r, m.moe, B(s.routed_out));
 
-    nc_add_bf16(B(s.routed_out), B(s.shared_out), B(s.ffn_out), (int64_t) T * H, r.st);
-    nc_add_bf16(B(s.mtp_res), B(s.ffn_out), B(s.mtp_res), (int64_t) T * H, r.st);
-    if (ctx.h_out != nullptr && ctx.h_row != nullptr) nano_rmsnorm_row(s.mtp_res, ctx.h_row, U(m.shared_head_norm), ctx.h_out, H, eps, r.st);
-    else if (ctx.h_out != nullptr) nc_rmsnorm_bf16(B(s.mtp_res), B(m.shared_head_norm), B(ctx.h_out), T, H, eps, r.st);
+    nano_add2_rmsnorm(res, s.routed_out, s.shared_out, ctx.h_row, U(m.shared_head_norm), ctx.h_out, A, H, eps, r.st, ctx.h_act);
     return true;
 }
 
 // ---- UP nc_engine.cu:4545 (embedding -> 3 streams) and 4658-4661 (head read -> output_norm)
+void token_rows_to_streams(void* stream, const uint8_t* rows, float* streams, int T, const int32_t* pos, int32_t* pos_d) {
+    static_assert(R == 3, "nano_token_streams writes three streams");
+    nano_token_streams(rows, streams, T, H, pos, pos_d, stream);
+}
 void embed_to_streams(void* stream, const uint16_t* emb, float* streams, int T) {
     nc_embed_to_wide_streams(B(emb), streams, T, H, R, static_cast<cudaStream_t>(stream));
 }
@@ -930,14 +986,15 @@ bool draft_head_make(void* stream, const HeadWeights& hw, int type, void* dst, s
 }
 
 bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const void* w, int type, const uint16_t* h, int T,
-                       float* logits, std::string& err) {
+                       float* logits, std::string& err, bool act_ready) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int K = hw.output.cols, N = hw.output.rows;
+    if (act_ready && (T != 1 || draft_head_act(s, hw) == nullptr)) { err = "nano::draft_head_logits: no activations of this head"; return false; }
     if (hw.output.type == kHeadPlanes) {
         for (int m = 0; m < T; m += kNanoNarrowT) {
             const int mc = std::min(kNanoNarrowT, T - m);
             if (s.lin_xq == nullptr || nano_planes_act_bytes(mc) > s.lin_xq_bytes ||
-                !nano_planes_upper(hw.output.d, h + (size_t) m * K, logits + (size_t) m * N, K, N, mc, s.lin_xq, st)) {
+                !nano_planes_upper(hw.output.d, h + (size_t) m * K, logits + (size_t) m * N, K, N, mc, s.lin_xq, st, act_ready)) {
                 err = "nano::draft_head_logits: reading the head's upper half failed";
                 return false;
             }
@@ -959,6 +1016,10 @@ bool draft_head_logits(void* stream, Scratch& s, const HeadWeights& hw, const vo
         }
     }
     return true;
+}
+
+void* draft_head_act(const Scratch& s, const HeadWeights& hw) {
+    return hw.output.type == kHeadPlanes && nano_planes_shape(hw.output.cols, hw.output.rows) && s.lin_xq != nullptr && nano_planes_act_bytes(1) <= s.lin_xq_bytes ? s.lin_xq : nullptr;
 }
 
 // ---- Scratch (UP GpuCtx buffers, nc_engine.cu:3460-3540)
@@ -989,7 +1050,10 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     const size_t f32_io = 2 * T * (size_t) (kDenseFF + H);
     s.deq_elems = std::max(max_q, f32_io);
     s.deq = bf_(s.deq_elems);
-    s.lin_f32_elems = std::min<size_t>(T, 1024) * (size_t) kGdpFusedRows;
+    // the F32 rows of a product before their 16-bit form.  gfx12 (fp16 rows): only an up projection's, whose ReLU^2 is taken from them,
+    // and the 8 rows of a window's fallback; the other products are written in their final form
+    s.lin_f32_elems = std::max(std::min<size_t>(T, 1024) * (size_t) (tight_buffers() && nano_act_f16() ? kDenseFF : kGdpFusedRows),
+                               std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) kGdpFusedRows);
     s.lin_f32 = c.take<float>(s.lin_f32_elems);
     s.lin_xq_bytes = std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) (kDenseFF / 32) * 36;
     s.lin_xq = c.take<uint8_t>(s.lin_xq_bytes);
@@ -1015,10 +1079,12 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     s.topk_ids = c.take<int32_t>(T * kTopK); s.topk_wts = c.take<float>(T * kTopK);
     s.latent_in = bf_(T * kLatent); s.latent_accum = c.take<float>(T * kLatent); s.latent_normed = bf_(T * kLatent);
     s.w_mix = s.w_shared = s.w_routed = s.w_gdp_o = s.w_decay = s.w_beta = nullptr;
+    s.gdp_arrived = nullptr;
     if (f32_mid()) {
         const size_t Tn = std::min<size_t>(T, (size_t) kNanoNarrowT), Tw = std::min<size_t>(T, (size_t) strata::kernels::kWindowMaxT);
         s.w_mix = c.take<float>(Tn * H); s.w_shared = c.take<float>(Tn * H); s.w_routed = c.take<float>(Tn * H); s.w_gdp_o = c.take<float>(Tn * kGdpO);
         s.w_decay = c.take<float>(Tw * kGdpVHeads); s.w_beta = c.take<float>(Tw * kGdpBeta);
+        s.gdp_arrived = c.take<uint32_t>(kGdpVHeads);
     }
     s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_res = bf_(T * H);
     s.bytes = c.off;

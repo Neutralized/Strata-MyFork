@@ -7190,53 +7190,10 @@ constexpr int64_t kNanoHand = strata::nano::kHandoffFloatsPerToken;
 /// eagerly each time, doorbells included).
 constexpr bool kNanoVerifyGraphs = true;
 
-float nano_half_to_float(uint16_t h) {
-    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (man == 0) bits = sign;
-        else {   // subnormal: normalize
-            exp = 127 - 15 + 1;
-            while ((man & 0x400u) == 0) { man <<= 1; --exp; }
-            man &= 0x3FFu;
-            bits = sign | (exp << 23) | (man << 13);
-        }
-    } else if (exp == 31) bits = sign | 0x7F800000u | (man << 13);
-    else bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bfloat16); NaN kept quiet
-    uint32_t b;
-    std::memcpy(&b, &f, 4);
-    if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x7FFFFFu) != 0) return (uint16_t) ((b >> 16) | 0x40u);
-    b += 0x7FFFu + ((b >> 16) & 1u);
-    return (uint16_t) (b >> 16);
-}
 #if defined(__x86_64__) || defined(_M_X64)
 bool nano_avx2() {
     static const bool ok = __builtin_cpu_supports("avx2");
     return ok;
-}
-__attribute__((target("avx2"))) void nano_q8_0_row_to_bf16_avx2(const uint8_t* row, int n, uint16_t* out) {
-    const __m256i half = _mm256_set1_epi32(0x7FFF), one = _mm256_set1_epi32(1);
-    for (int b = 0; b < n / 32; ++b) {
-        const uint8_t* blk = row + (size_t) b * 34;
-        uint16_t dh;
-        std::memcpy(&dh, blk, 2);
-        const __m256 d = _mm256_set1_ps(nano_half_to_float(dh));
-        for (int j = 0; j < 32; j += 16) {
-            __m256i r[2];
-            for (int h = 0; h < 2; ++h) {
-                const __m256i q = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*) (blk + 2 + j + 8 * h)));
-                const __m256i v = _mm256_castps_si256(_mm256_mul_ps(d, _mm256_cvtepi32_ps(q)));
-                r[h] = _mm256_srli_epi32(_mm256_add_epi32(v, _mm256_add_epi32(half, _mm256_and_si256(_mm256_srli_epi32(v, 16), one))), 16);
-            }
-            _mm256_storeu_si256((__m256i*) (out + b * 32 + j), _mm256_permute4x64_epi64(_mm256_packus_epi32(r[0], r[1]), 0xD8));
-        }
-    }
 }
 __attribute__((target("avx2"))) void nano_widen_bf16_avx2(const uint16_t* in, size_t n, float* out) {
     for (size_t i = 0; i < n; i += 8)
@@ -7252,23 +7209,6 @@ void nano_widen_bf16(const uint16_t* in, size_t n, float* out) {
     for (size_t i = 0; i < n; ++i) {
         const uint32_t bits = (uint32_t) lat[i] << 16;
         std::memcpy(out + i, &bits, 4);
-    }
-}
-/// One Q8_0 row (blocks of {fp16 d, int8 q[32]}) to bf16: d * q in F32, rounded once.  Finite scales only on the AVX2 path.
-void nano_q8_0_row_to_bf16(const uint8_t* row, int n, uint16_t* out) {   // (to fp16 with f32_mid.hpp g_act_f16)
-    if (strata::nano::g_act_f16) { strata::nano::act16_q8_0_row(row, n, out); return; }
-#if defined(__x86_64__) || defined(_M_X64)
-    bool finite = nano_avx2();
-    for (int b = 0; finite && b < n / 32; ++b) finite = (row[(size_t) b * 34 + 1] & 0x7C) != 0x7C;
-    if (finite) { nano_q8_0_row_to_bf16_avx2(row, n, out); return; }
-#endif
-    for (int b = 0; b < n / 32; ++b) {
-        const uint8_t* blk = row + (size_t) b * 34;
-        uint16_t dh;
-        std::memcpy(&dh, blk, 2);
-        const float d = nano_half_to_float(dh);
-        const int8_t* q = (const int8_t*) (blk + 2);
-        for (int j = 0; j < 32; ++j) out[b * 32 + j] = nano_float_to_bf16(d * (float) q[j]);
     }
 }
 }  // namespace
@@ -7295,9 +7235,8 @@ struct Verifier::NanoWin {
     int max_t = 0;
     int replay_row0 = 0;                ///< this verifier's replay rows in the session (pipelined parity slot)
     float* streams = nullptr;           ///< device F32 [max_t][9216]: the window's wide residual
-    uint16_t* emb_d = nullptr;          ///< device bf16 [max_t][3072]
-    uint16_t* emb_h = nullptr;          ///< mapped: the host stages the window's embeddings here before the launch
-    uint16_t* emb_m = nullptr;          ///< its device alias (the graph copies it with a kernel)
+    uint8_t* emb_h = nullptr;           ///< mapped [max_t][kTokenRowBytes]: the host stages the window's Q8_0 token rows here before the launch
+    uint8_t* emb_m = nullptr;           ///< its device alias (the window's first launch reads it)
     int32_t* pos_d = nullptr;           ///< device [max_t]: BlockCtx::pos_d
     int32_t* pos_h = nullptr;           ///< mapped
     int32_t* pos_m = nullptr;
@@ -7339,6 +7278,7 @@ struct Verifier::NanoWin {
     cudaGraphExec_t exec[strata::kernels::kWindowMaxT + 1] = {};
     cudaGraphExec_t cexec[strata::kernels::kWindowMaxT + 1] = {};
     int ring_n[strata::kernels::kWindowMaxT + 1] = {};                       ///< rings (doorbells) per window size
+    bool amax_joined[strata::kernels::kWindowMaxT + 1] = {};                 ///< the recorded window's arg-max is nano_argmax_finite_rows
     int32_t ring_layer[strata::kernels::kWindowMaxT + 1][strata::nano::kLayers] = {};   ///< ring k's block
     int rec_T = 0, rec_ring = 0;        ///< while recording: the window size and the rings so far
     int cur_ring = 0;                   ///< the ring of the MoE layer between its begin and finish (recording)
@@ -7485,13 +7425,12 @@ void Verifier::nano_set_pcie_share_off(bool off) { g_nano_share_off = off; }
 
 namespace {
 struct NanoWinSizes {
-    size_t streams, emb, h, parts, hits, pos, inter, staging, plan, logits, amax;
+    size_t streams, h, parts, hits, pos, inter, staging, plan, logits, amax;
     int64_t ptr_off, start2_off, plan_i32;   // the plan block's layout, in ints
     NanoWinSizes(int max_t, bool head, size_t staging_blobs) {
         const size_t T = (size_t) max_t, ne = T * kNanoK;
         const int64_t cap = (int64_t) ne;
         streams = T * kNanoHand * 4;
-        emb = T * strata::nano::kHidden * 2;
         h = T * strata::nano::kHidden * 2;
         parts = ne * kNanoIo * 4;
         hits = ne * kNanoIo * 4;
@@ -7506,7 +7445,7 @@ struct NanoWinSizes {
         logits = head ? T * (size_t) strata::nano::kVocab * 4 : 0;
         amax = head ? (size_t) strata::kernels::argmax_rows_scratch_bytes(max_t) : 0;
     }
-    uint64_t total() const { return (uint64_t) streams + emb + h + parts + hits + pos + inter + staging + plan + logits + amax; }
+    uint64_t total() const { return (uint64_t) streams + h + parts + hits + pos + inter + staging + plan + logits + amax; }
 };
 }  // namespace
 
@@ -7554,7 +7493,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         err = "verify (nano): the head is not on the last stage's GPU";
         return false;
     }
-    if (lb_ == 0 && (w->embd.host == nullptr || w->embd.row_bytes != (size_t) kHidden / 32 * 34)) {
+    if (lb_ == 0 && (w->embd.host == nullptr || w->embd.row_bytes != kTokenRowBytes)) {
         err = "verify (nano): the first stage needs the mapped Q8_0 token_embd rows";
         return false;
     }
@@ -7607,12 +7546,12 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
     };
     const size_t T = (size_t) max_t, ne = T * kNanoK;
     const NanoWinSizes sz(max_t, head_here, (size_t) kStagingBlobs);
-    bool ok = dev(sz.streams, (void**) &n->streams) && dev(sz.emb, (void**) &n->emb_d) &&
+    bool ok = dev(sz.streams, (void**) &n->streams) &&
               dev(sz.h, (void**) &n->h_d) && dev(sz.parts, (void**) &n->parts) &&
               dev(sz.hits, (void**) &n->hits) && dev(sz.pos, (void**) &n->pos_d) &&
               dev(sz.inter, (void**) &n->inter) &&
               (sz.staging == 0 || dev(sz.staging, (void**) &n->staging)) &&
-              host(T * kHidden * 2, (void**) &n->emb_h, (void**) &n->emb_m) && host(T * 4 + 16, (void**) &n->pos_h, (void**) &n->pos_m) &&
+              host(T * kTokenRowBytes, (void**) &n->emb_h, (void**) &n->emb_m) && host(T * 4 + 16, (void**) &n->pos_h, (void**) &n->pos_m) &&
               host(ne * 4, (void**) &n->ids_h, (void**) &n->ids_m) && host(ne * 4, (void**) &n->wt_h, (void**) &n->wt_m) &&
               host(T * kNanoIo * 2, (void**) &n->lat_h, (void**) &n->lat_m) && host(ne * kNanoIo * 4, (void**) &n->y_h, (void**) &n->y_m) &&
               host(64, (void**) &n->werr_h, (void**) &n->werr_m) && host(64, (void**) &n->end_h, (void**) &n->end_m) &&
@@ -7722,20 +7661,22 @@ bool Verifier::nano_record(int T, std::string& err) {
         ~RecStamps() { if (n->sd != nullptr) { t_win_rec = nullptr; strata::nano::nk::g_nc_stamp_tl = nullptr; } }
     } rec_stamps{n};
     NanoWin::wstamp_tag(100, st);
-    strata::kernels::copy_i32_from_mapped(n->pos_d, n->pos_m, T, st);
     if (lb_ == 0) {
-        strata::kernels::copy_from_mapped((float*) n->emb_d, (const float*) n->emb_m, (int64_t) T * kHidden / 2, st);
-        embed_to_streams(st, n->emb_d, n->streams, T);
+        token_rows_to_streams(st, n->emb_m, n->streams, T, n->pos_m, n->pos_d);
     } else {
-        strata::kernels::copy_from_mapped(n->streams, hand_in_, (int64_t) T * kNanoHand, st);
+        strata::kernels::copy_i32_from_mapped(n->pos_d, n->pos_m, T, st);
     }
     NanoWin::wstamp_tag(101, st);
+    // an earlier stage's last write goes straight into the hand-off (pinned / peer memory); a trace reads the streams on the card
+    const bool out_direct = le_ < kLayers && !nano_trace_on() && !nano_dbg();
     StreamWrite carry;   // a block's last write of the streams, done by the next one's first read; the stage's last block writes its own
     for (int64_t l = lb_; l < le_; ++l) {
         const NanoLayer& row = kLayerTable[(int) l];
         BlockCtx c;
         c.carry = &carry;
         c.carry_out = l + 1 < le_ && !nano_trace_on();
+        if (l == lb_ && lb_ > 0) c.rows_in = hand_in_;
+        if (l + 1 == le_ && out_direct) c.rows_out = hand_out_;
         if (n->sd != nullptr) c.mark = [](void*, int kind, void* s) { NanoWin::wstamp_tag(kind, (cudaStream_t) s); };
         c.stream = st;
         c.w = &(*n->w)[(int) l];
@@ -7755,15 +7696,16 @@ bool Verifier::nano_record(int T, std::string& err) {
     }
     n->ring_n[T] = n->rec_ring;
     NanoWin::wstamp_tag(120, st);
-    if (le_ < kLayers) {   // an earlier stage: the streams are the hand-off (pinned / peer memory)
-        strata::kernels::copy_from_mapped(hand_out_, n->streams, (int64_t) T * kNanoHand, st);
+    if (le_ < kLayers) {   // an earlier stage: the streams are the hand-off
+        if (!out_direct) strata::kernels::copy_from_mapped(hand_out_, n->streams, (int64_t) T * kNanoHand, st);
         NanoWin::wstamp_tag(121, st);
     } else {
         uint8_t* act = T <= 6 ? n->scratch.act_q8 : nullptr;   // UP head_q8: the act image for short windows
         head_read(st, n->w->head, n->streams, T, n->h_d, act);
         if (!head_logits(st, n->scratch, n->w->head, n->h_d, act, T, n->logits, err)) return false;
         // the picks, and #879: a row with a NaN or an infinity is reported by note_nonfinite (n_vocab_ is kVocab)
-        if (nan_guard_on() && m_nf_ != nullptr) strata::nano::nk::nano_argmax_finite_rows(n->logits, T, (int) n_vocab_, m_nf_, n->amax, m_out_, st);
+        n->amax_joined[T] = nan_guard_on() && m_nf_ != nullptr;
+        if (n->amax_joined[T]) strata::nano::nk::nano_argmax_finite_rows(n->logits, T, (int) n_vocab_, m_nf_, n->amax, m_out_, st);
         else strata::kernels::argmax_rows(n->logits, T, (int) n_vocab_, n->amax, m_out_, st);
         NanoWin::wstamp_tag(121, st);
     }
@@ -7883,10 +7825,10 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
     last_batch_ = false;
     split_logits_materialized_ = false;
     for (int t = 0; t < T; ++t) n->pos_h[t] = (int32_t) (pos0 + t);
-    if (lb_ == 0)   // the token embeddings (Q8_0 rows -> bf16)
+    if (lb_ == 0)   // the token embeddings: the file's Q8_0 rows, which the card turns into F32
         for (int t = 0; t < T; ++t) {
             if (tokens[t] < 0 || tokens[t] >= kVocab) { err = "verify (nano): token id out of range"; return false; }
-            nano_q8_0_row_to_bf16(n->w->embd.host + (size_t) tokens[t] * n->w->embd.row_bytes, kHidden, n->emb_h + (size_t) t * kHidden);
+            std::memcpy(n->emb_h + (size_t) t * kTokenRowBytes, n->w->embd.host + (size_t) tokens[t] * kTokenRowBytes, kTokenRowBytes);
         }
     for (int i = 0; i < 16; ++i) ((volatile uint32_t*) h_seq_)[i] = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -7933,7 +7875,9 @@ bool Verifier::nano_launch(int T, const int32_t* tokens, int64_t pos0, std::stri
         (void) cudaStreamQuery(cs_);   // WDDM: the window starts now, the launches below do not hold it
         strata::kernels::SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;   // row t draws Philox(seed, pos0 + t), as run()
-        strata::kernels::sample_tokens(n->logits, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs_);
+        strata::kernels::RowBlockMaxima maxima;   // the window's arg-max just wrote them, on this stream
+        if (n->amax_joined[T]) maxima = strata::nano::nk::nano_argmax_finite_maxima(n->amax, (int) n_vocab_);
+        strata::kernels::sample_tokens_known_max(n->logits, T, (int) n_vocab_, maxima, sp, m_out_, cs_);
         fl_sampled_ = true;
     }
     if (++n->end_want == 0) n->end_want = 1;

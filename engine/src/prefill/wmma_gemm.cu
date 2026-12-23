@@ -792,3 +792,16 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 #endif
 }
 #endif
+
+bool strata_wmma_gemm_parts(bool f16, const uint16_t* X, const uint16_t* W, const strata::kernels::hip_unsloth::GemmParts& Y,
+                            int64_t T, int64_t N, int64_t K, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_WMMA_GFX11)
+    if (strata_wmma_gfx11_device()) return false;   // its products are the kernels of this file
+#endif
+    return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_parts(f16, X, K, W, K, Y, T, N, K, stream);
+#else
+    (void) f16; (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) stream;
+    return false;
+#endif
+}

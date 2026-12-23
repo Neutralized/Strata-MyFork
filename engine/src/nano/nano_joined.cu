@@ -3,6 +3,7 @@
 // a 16-bit row between two steps is rounded as if it had been stored: the same bits.  tests/nano/nano_step3b_launches.cu compares them.
 #include "nano_kernels.cuh"
 #include "nano_joined.hpp"
+#include "nano_planes.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "../kernels/cuda/lane_ops.cuh"
 
@@ -50,6 +51,21 @@ __device__ __forceinline__ float4 jn_update4(const void* u, int64_t i, bool u32)
     const float2 a = jn_ld2(x.x, false), b = jn_ld2(x.y, false);
     return make_float4(a.x, a.y, b.x, b.y);
 }
+__device__ __forceinline__ float4 jn_update(const void* u, const void* extra, int64_t i, bool u32) {   // u + extra (null: u alone)
+    float4 v = jn_update4(u, i, u32);
+    if (extra != nullptr) {
+        const float4 e = jn_update4(extra, i, u32);
+        v.x += e.x; v.y += e.y; v.z += e.z; v.w += e.w;
+    }
+    return v;
+}
+__device__ __forceinline__ float4 jn_write(float4 s, float rf, float wf, float4 v) {   // a stream's new value
+    s.x = fmaf(s.x, rf, wf * v.x);
+    s.y = fmaf(s.y, rf, wf * v.y);
+    s.z = fmaf(s.z, rf, wf * v.z);
+    s.w = fmaf(s.w, rf, wf * v.w);
+    return s;
+}
 __device__ __forceinline__ float4 jn_mix(float4 a, float4 b, float4 c, const float (&f)[3], float& sumsq, unsigned mid) {
     float4 m;
     m.x = jn_round(mid, fmaf(a.x, f[0], fmaf(b.x, f[1], c.x * f[2])));
@@ -64,6 +80,22 @@ __device__ __forceinline__ uint2 jn_scale(float4 m, float inv, uint2 w, unsigned
     return make_uint2(jn_st2(m.x * inv * a.x, m.y * inv * a.y, (mid & 2u) != 0), jn_st2(m.z * inv * b.x, m.w * inv * b.y, (mid & 2u) != 0));
 }
 
+// four values of a mapped row another card or the host writes again for every window: uncached, and no load waits for the one before
+__device__ __forceinline__ float4 jn_ld_mapped(const float4* p) {
+#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
+    const STRATA_GLOBAL_MEM uint64_t* q = lanes::global_mem(reinterpret_cast<const uint64_t*>(p));
+    const uint64_t v[2] = {__scoped_atomic_load_n(q, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM), __scoped_atomic_load_n(q + 1, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM)};
+    float4 r;
+    __builtin_memcpy(&r, v, 16);
+    return r;
+#else
+    const volatile float4& v = *reinterpret_cast<const volatile float4*>(p);
+    return make_float4(v.x, v.y, v.z, v.w);
+#endif
+}
+
+// HAND: no write; the streams come from the mapped rows `u` and are stored as they are
+template <bool HAND>
 __global__ void __launch_bounds__(256) k_nano_wide_write_read2(float* __restrict__ streams, const void* __restrict__ u, const void* __restrict__ extra,
     bool u32, const float* __restrict__ write, const float* __restrict__ mix, const float* __restrict__ read_a, const uint2* __restrict__ norm_a,
     uint2* __restrict__ out_a, const float* __restrict__ read_b, const uint2* __restrict__ norm_b, uint2* __restrict__ out_b, int H, float eps, unsigned mid) {
@@ -71,7 +103,7 @@ __global__ void __launch_bounds__(256) k_nano_wide_write_read2(float* __restrict
     __shared__ float s_warp[2][9];
     float wf[3], rf[3], fa[3], fb[3];
 #pragma unroll
-    for (int r = 0; r < 3; ++r) { wf[r] = write[r]; rf[r] = mix[r]; fa[r] = read_a[r]; fb[r] = read_b[r]; }
+    for (int r = 0; r < 3; ++r) { if constexpr (!HAND) { wf[r] = write[r]; rf[r] = mix[r]; } fa[r] = read_a[r]; fb[r] = read_b[r]; }
     uint2 wa[6], wb[6];
 #pragma unroll
     for (int k = 0; k < 6; ++k) {
@@ -81,26 +113,30 @@ __global__ void __launch_bounds__(256) k_nano_wide_write_read2(float* __restrict
     }
     float4* st = reinterpret_cast<float4*>(streams + (int64_t) t * 3 * H);
     float4 xa[6], xb[6];
+    float4 in[HAND ? 6 : 1][3];
+    if constexpr (HAND) {   // every load under way before the first is used
+        const float4* row = static_cast<const float4*>(u) + (int64_t) t * 3 * H4;
+#pragma unroll
+        for (int k = 0; k < 6; ++k) if (tid + k * 256 < H4) {
+#pragma unroll
+            for (int r = 0; r < 3; ++r) in[k][r] = jn_ld_mapped(row + (int64_t) r * H4 + tid + k * 256);
+        }
+    }
     float sum[2] = {0.0f, 0.0f};
 #pragma unroll
     for (int k = 0; k < 6; ++k) {
         const int i = tid + k * 256;
         if (i < H4) {
-            float4 v = jn_update4(u, (int64_t) t * H4 + i, u32);
-            if (extra != nullptr) {
-                const float4 e = jn_update4(extra, (int64_t) t * H4 + i, u32);
-                v.x += e.x; v.y += e.y; v.z += e.z; v.w += e.w;
-            }
             float4 s[3];
+            if constexpr (HAND) {
 #pragma unroll
-            for (int r = 0; r < 3; ++r) s[r] = st[(int64_t) r * H4 + i];
+                for (int r = 0; r < 3; ++r) st[(int64_t) r * H4 + i] = s[r] = in[k][r];
+            } else {
+                const float4 v = jn_update(u, extra, (int64_t) t * H4 + i, u32);
 #pragma unroll
-            for (int r = 0; r < 3; ++r) {   // the streams' new values: stored, and read on as stored
-                s[r].x = fmaf(s[r].x, rf[r], wf[r] * v.x);
-                s[r].y = fmaf(s[r].y, rf[r], wf[r] * v.y);
-                s[r].z = fmaf(s[r].z, rf[r], wf[r] * v.z);
-                s[r].w = fmaf(s[r].w, rf[r], wf[r] * v.w);
-                st[(int64_t) r * H4 + i] = s[r];
+                for (int r = 0; r < 3; ++r) s[r] = st[(int64_t) r * H4 + i];
+#pragma unroll
+                for (int r = 0; r < 3; ++r) st[(int64_t) r * H4 + i] = s[r] = jn_write(s[r], rf[r], wf[r], v);   // stored, and read on as stored
             }
             xa[k] = jn_mix(s[0], s[1], s[2], fa, sum[0], mid);
             xb[k] = jn_mix(s[0], s[1], s[2], fb, sum[1], mid);
@@ -125,6 +161,19 @@ __global__ void __launch_bounds__(256) k_nano_wide_write_read2(float* __restrict
             out_a[(int64_t) t * H4 + i] = jn_scale(xa[k], ia, wa[k], mid);
             out_b[(int64_t) t * H4 + i] = jn_scale(xb[k], ib, wb[k], mid);
         }
+    }
+}
+
+// k_wide_write_v4 with the new values in `out` alone: a stage's last write, straight into the hand-off
+__global__ void __launch_bounds__(256) k_nano_wide_write_out(const float4* __restrict__ streams, const void* __restrict__ u, const void* __restrict__ extra, bool u32,
+                                                             const float* __restrict__ write, const float* __restrict__ mix, float4* __restrict__ out, int H) {
+    const int H4 = H >> 2, t = blockIdx.y, i = (int) (blockIdx.x * 256u + threadIdx.x);
+    if (i >= H4) return;
+    const float4 v = jn_update(u, extra, (int64_t) t * H4 + i, u32);
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const int64_t at = ((int64_t) t * 3 + r) * H4 + i;
+        out[at] = jn_write(streams[at], mix[r], write[r], v);
     }
 }
 
@@ -202,17 +251,37 @@ void jn_conv(const NanoConvPart (&p)[3], void* decay, void* beta, int dd, int db
     jn_check(COMMIT ? "nano_gdp_conv_unpack" : "nano_gdp_conv_pack");
 }
 
+// ---- a Q8_0 row: scale * value has at most 19 bits, so F32 holds it.  The row comes in once, 16 bytes a thread, uncached (the host
+// writes a mapped row again for every window), and goes through local memory: a block's 34 bytes lie across those 16.
+constexpr int kQ8Fetch = 255;                         // a row's 16-byte pieces at most: thread 255 fetches none
+__device__ __forceinline__ void jn_q8_fetch(const uint8_t* row, int pieces, uint16_t* raw) {
+    const int tid = threadIdx.x;
+    if (tid < pieces) {
+#if STRATA_LANE_OPS_AMD
+        typedef uint32_t Piece __attribute__((ext_vector_type(4)));
+        const Piece v = lanes::global_mem(reinterpret_cast<const volatile Piece*>(row))[tid];
+#else
+        const volatile uint4& p = reinterpret_cast<const volatile uint4*>(row)[tid];
+        const uint4 v = make_uint4(p.x, p.y, p.z, p.w);
+#endif
+        __builtin_memcpy(raw + 8 * tid, &v, 16);
+    }
+    lanes::lds_barrier();
+}
+__device__ __forceinline__ float jn_q8_scale(const uint16_t* raw, int block) {
+    float d = jn_ld(raw[17 * block], true);
+#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+v"(d));   // the scale as its own conversion: v_fma_mix, which the product may become, takes an fp16 denormal as 0
+#endif
+    return d;
+}
+__device__ __forceinline__ float2 jn_q8_two(uint16_t q, float d) { return make_float2((float) (int8_t) (q & 0xFFu) * d, (float) (int8_t) (q >> 8) * d); }
+
 // ---- k_rmsnorm_tmpl<bf16>, a row a block, its values read once; H at most 256 * kNormK
 constexpr int kNormK = 12;
-__device__ __forceinline__ float jn_rms_row(const uint16_t* row, int H, float eps, bool h16, float (&x)[kNormK]) {   // the row's 1 / rms, x: this thread's values
+__device__ __forceinline__ float jn_inv_rms(float sumsq, int H, float eps) {   // 1 / rms of the row, sumsq: this thread's squares
     __shared__ float s_warp[9];
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    uint16_t raw[kNormK];
-#pragma unroll
-    for (int k = 0; k < kNormK; ++k) if (tid + k * 256 < H) raw[k] = row[tid + k * 256];
-    float sumsq = 0.0f;
-#pragma unroll
-    for (int k = 0; k < kNormK; ++k) if (tid + k * 256 < H) { x[k] = jn_ld(raw[k], h16); sumsq = fmaf(x[k], x[k], sumsq); }
     sumsq = lanes::lane_sum(sumsq);
     if (lane == 0) s_warp[wid] = sumsq;
     lanes::lds_barrier();
@@ -221,6 +290,26 @@ __device__ __forceinline__ float jn_rms_row(const uint16_t* row, int H, float ep
     if (tid == 0) s_warp[8] = rsqrtf(tot / (float) H + eps);
     lanes::lds_barrier();
     return s_warp[8];
+}
+__device__ __forceinline__ void jn_row16(const uint16_t* row, int H, uint16_t (&raw)[kNormK]) {
+#pragma unroll
+    for (int k = 0; k < kNormK; ++k) if (threadIdx.x + k * 256 < H) raw[k] = row[threadIdx.x + k * 256];
+}
+__device__ __forceinline__ void jn_row(const uint16_t* row, int H, bool h16, float (&x)[kNormK]) {   // x: this thread's values of the row
+    uint16_t raw[kNormK];
+    jn_row16(row, H, raw);
+#pragma unroll
+    for (int k = 0; k < kNormK; ++k) if (threadIdx.x + k * 256 < H) x[k] = jn_ld(raw[k], h16);
+}
+__device__ __forceinline__ float jn_rms(const float (&x)[kNormK], int H, float eps) {   // the row's 1 / rms
+    float sumsq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kNormK; ++k) if (threadIdx.x + k * 256 < H) sumsq = fmaf(x[k], x[k], sumsq);
+    return jn_inv_rms(sumsq, H, eps);
+}
+__device__ __forceinline__ float jn_rms_row(const uint16_t* row, int H, float eps, bool h16, float (&x)[kNormK]) {
+    jn_row(row, H, h16, x);
+    return jn_rms(x, H, eps);
 }
 __device__ __forceinline__ void jn_norm_store(const float (&x)[kNormK], float inv, const uint16_t* w, uint16_t* out, int H, bool h16) {
 #pragma unroll
@@ -238,6 +327,28 @@ __global__ void __launch_bounds__(256) k_nano_rmsnorm_concat(const uint16_t* __r
     const float inv = jn_rms_row((second ? b : a) + t * H, H, eps, h16, x);
     jn_norm_store(x, inv, second ? wb : wa, out + (2 * t + (second ? 1 : 0)) * H, H, h16);
 }
+// the same with a = the tokens' Q8_0 rows; a token below 0: row t of `a`
+__global__ void __launch_bounds__(256) k_nano_token_concat(const uint8_t* __restrict__ table, const int32_t* __restrict__ tokens, const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ wa, const uint16_t* __restrict__ b, const uint16_t* __restrict__ wb, uint16_t* __restrict__ out, int H, float eps, bool h16) {
+    const int64_t t = blockIdx.y;
+    const bool second = blockIdx.x != 0;
+    const int id = second ? -1 : tokens[t], row_bytes = H / 32 * 34;
+    alignas(16) __shared__ uint16_t raw[8 * kQ8Fetch];
+    float x[kNormK];
+    if (id >= 0) {
+        jn_q8_fetch(table + (size_t) id * row_bytes, row_bytes / 16, raw);
+#pragma unroll
+        for (int k = 0; k < kNormK; ++k) {
+            const int h = threadIdx.x + k * 256;
+            if (h < H) {
+                const float2 v = jn_q8_two(raw[17 * (h >> 5) + 1 + ((h & 31) >> 1)], jn_q8_scale(raw, h >> 5));
+                x[k] = (h & 1) ? v.y : v.x;
+            }
+        }
+    } else jn_row((second ? b : a) + t * H, H, h16, x);
+    const float inv = jn_rms(x, H, eps);
+    jn_norm_store(x, inv, second ? wb : wa, out + (2 * t + (second ? 1 : 0)) * H, H, h16);
+}
 __global__ void __launch_bounds__(256) k_nano_rmsnorm_two(const uint16_t* __restrict__ in, const uint16_t* __restrict__ wa, uint16_t* __restrict__ out_a,
     const uint16_t* __restrict__ wb, uint16_t* __restrict__ out_b, int H, float eps, bool h16) {
     const int64_t t = blockIdx.x;
@@ -252,23 +363,91 @@ __global__ void __launch_bounds__(256) k_nano_rmsnorm_row(const uint16_t* __rest
     const float inv = jn_rms_row(in + (int64_t) *row * H, H, eps, h16, x);
     jn_norm_store(x, inv, w, out, H, h16);
 }
+// The drafter's residual (nc_add_bf16, k_rmsnorm_tmpl): a sum is rounded to 16 bits before the next step reads it, as if it had been stored.
+__device__ __forceinline__ float jn_ld_own(uint16_t bits16, bool h16) {
+    float x = jn_ld(bits16, h16);
+#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+v"(x));   // a conversion of its own: v_fma_mix, which a sum may become, takes an fp16 denormal as 0
+#endif
+    return x;
+}
+__device__ __forceinline__ uint16_t jn_add16(uint16_t a, uint16_t b, bool h16) { return jn_st(jn_ld_own(a, h16) + jn_ld_own(b, h16), h16); }
+template <bool H16>
+__global__ void __launch_bounds__(256) k_nano_add_rmsnorm(uint16_t* __restrict__ x, const uint16_t* __restrict__ y, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out, int H, float eps) {
+    const int64_t at = (int64_t) blockIdx.x * H;
+    uint16_t a[kNormK], b[kNormK];
+    jn_row16(x + at, H, a);
+    jn_row16(y + at, H, b);
+    float v[kNormK], sumsq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kNormK; ++k) {
+        const int h = threadIdx.x + k * 256;
+        if (h < H) { const uint16_t s = jn_add16(a[k], b[k], H16); x[at + h] = s; v[k] = jn_ld_own(s, H16); sumsq = fmaf(v[k], v[k], sumsq); }
+    }
+    jn_norm_store(v, jn_inv_rms(sumsq, H, eps), w, out + at, H, H16);
+}
+template <bool H16, bool ACT>
+__global__ void __launch_bounds__(256) k_nano_add2_rmsnorm(const uint16_t* __restrict__ x, const uint16_t* __restrict__ y, const uint16_t* __restrict__ z,
+    const int32_t* __restrict__ row, const uint16_t* __restrict__ w, uint16_t* __restrict__ out, int H, float eps, PlanesAct* __restrict__ act) {
+    const int64_t at = (int64_t) (row != nullptr ? *row : (int) blockIdx.x) * H;
+    uint16_t a[kNormK], b[kNormK], c[kNormK];
+    jn_row16(x + at, H, a);
+    jn_row16(y + at, H, b);
+    jn_row16(z + at, H, c);
+    float v[kNormK], sumsq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kNormK; ++k)
+        if (threadIdx.x + k * 256 < H) { v[k] = jn_ld_own(jn_add16(a[k], jn_add16(b[k], c[k], H16), H16), H16); sumsq = fmaf(v[k], v[k], sumsq); }
+    uint16_t* o = out + (int64_t) blockIdx.x * H;
+    jn_norm_store(v, jn_inv_rms(sumsq, H, eps), w, o, H, H16);
+    if constexpr (ACT) {   // a warp a block of 32, from the values as stored
+#pragma unroll
+        for (int k = 0; k < kNormK; ++k) planes_act_block(jn_ld_own(o[threadIdx.x + k * 256], H16), (int) (threadIdx.x >> 5) + k * 8, threadIdx.x & 31, *act);
+    }
+}
+// ---- verify_kernels.cu mtp_select_kernel (one row, no copy) and force_token_kernel
+__global__ void __launch_bounds__(32) k_nano_select_force(const int32_t* __restrict__ id, const float* __restrict__ prob, int32_t* __restrict__ tok, float* out_p,
+                                                          int32_t* out, const int32_t* force, int j) {
+    if (threadIdx.x != 0) return;
+    const int32_t f = lanes::global_mem((const volatile int32_t*) force)[j], d = *id;
+    *tok = f >= 0 ? f : d;
+    lanes::global_mem((volatile float*) out_p)[j] = *prob;
+    __threadfence_system();
+    lanes::global_mem((volatile int32_t*) out)[j] = d;
+#if defined(__HIPCC__)
+    __threadfence_system();   // as mtp_select_kernel: the store must not wait in the L2 for the stream's sync
+#endif
+}
 void jn_norm_shape(int H) {
     if (H < 1 || H > 256 * kNormK) { std::fprintf(stderr, "[nano] FATAL: a joined norm of %d values\n", H); std::abort(); }
 }
 
-// ---- iq_kernels.cu dq_q8_0 (blocks of an fp16 scale and 32 int8), then the row in 16 bits; four values a thread
-__global__ void __launch_bounds__(256) k_nano_embed_rows16(const uint8_t* __restrict__ table, size_t row_bytes, const int32_t* __restrict__ tokens, int H,
-                                                           uint2* __restrict__ out, bool h16) {
-    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
-    if (i >= H / 4) return;
-    const uint8_t* b = table + (size_t) tokens[t] * row_bytes + (size_t) (i >> 3) * 34;
-    float d = __half2float(*reinterpret_cast<const __half*>(b));
-#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
-    __asm__("" : "+v"(d));   // the scale as its own conversion: v_fma_mix, which the product may become, takes an fp16 denormal as 0
-#endif
-    const int v = *reinterpret_cast<const int*>(b + 2 + (i & 7) * 4);
-    const float q0 = (float) ((v << 24) >> 24), q1 = (float) ((v << 16) >> 24), q2 = (float) ((v << 8) >> 24), q3 = (float) (v >> 24);
-    out[(int64_t) t * (H / 4) + i] = make_uint2(jn_st2(q0 * d, q1 * d, h16), jn_st2(q2 * d, q3 * d, h16));
+// ---- the token rows into the streams: a block a row, four values of each stream a thread and pass
+__global__ void __launch_bounds__(256) k_nano_token_streams(const uint8_t* __restrict__ rows, float4* __restrict__ streams, int H, const volatile int32_t* pos,
+                                                            int32_t* __restrict__ pos_d) {
+    const int t = blockIdx.x, tid = threadIdx.x, H4 = H >> 2, row_bytes = H / 32 * 34;
+    alignas(16) __shared__ uint16_t raw[8 * kQ8Fetch];
+    if (tid == kQ8Fetch && pos_d != nullptr) pos_d[t] = lanes::global_mem(pos)[t];
+    jn_q8_fetch(rows + (int64_t) t * row_bytes, row_bytes / 16, raw);
+    float4* st = streams + (int64_t) t * 3 * H4;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = tid + k * 256;
+        if (i < H4) {
+            const int b = i >> 3, at = 17 * b + 1 + 2 * (i & 7);
+            const float d = jn_q8_scale(raw, b);
+            const float2 lo = jn_q8_two(raw[at], d), hi = jn_q8_two(raw[at + 1], d);
+#pragma unroll
+            for (int r = 0; r < 3; ++r) st[(int64_t) r * H4 + i] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+    }
+}
+void jn_q8_shape(const char* what, const void* rows, int H) {
+    if (H < 256 || H % 256 != 0 || H / 32 * 34 > 16 * kQ8Fetch || (reinterpret_cast<uintptr_t>(rows) & 15u) != 0) {
+        std::fprintf(stderr, "[nano] FATAL: %s: Q8_0 rows of %d at %p\n", what, H, rows);
+        std::abort();
+    }
 }
 
 // ---- verify_kernels.cu argmax_rows_kernel and logits_nonfinite_kernel.  The order of the picks as an integer: the value's key, the lower
@@ -353,9 +532,22 @@ void nano_wide_write_read2(float* streams, const void* u, const void* extra, boo
                            const uint16_t* norm_a, uint16_t* out_a, const float* read_b, const uint16_t* norm_b, uint16_t* out_b, int T, int H, float eps,
                            void* stream) {
     const unsigned mid = (strata::nano::f32_mid() ? 1u : 0u) | (nano_act_f16() ? 2u : 0u);
-    k_nano_wide_write_read2<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, u, extra, u32, write, mix, read_a, reinterpret_cast<const uint2*>(norm_a),
+    k_nano_wide_write_read2<false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, u, extra, u32, write, mix, read_a, reinterpret_cast<const uint2*>(norm_a),
         reinterpret_cast<uint2*>(out_a), read_b, reinterpret_cast<const uint2*>(norm_b), reinterpret_cast<uint2*>(out_b), H, eps, mid);
     jn_check("nano_wide_write_read2");
+}
+void nano_hand_read2(const float* rows_in, float* streams, const float* read_a, const uint16_t* norm_a, uint16_t* out_a, const float* read_b, const uint16_t* norm_b,
+                     uint16_t* out_b, int T, int H, float eps, void* stream) {
+    const unsigned mid = (strata::nano::f32_mid() ? 1u : 0u) | (nano_act_f16() ? 2u : 0u);
+    k_nano_wide_write_read2<true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, rows_in, nullptr, true, nullptr, nullptr, read_a, reinterpret_cast<const uint2*>(norm_a),
+        reinterpret_cast<uint2*>(out_a), read_b, reinterpret_cast<const uint2*>(norm_b), reinterpret_cast<uint2*>(out_b), H, eps, mid);
+    jn_check("nano_hand_read2");
+}
+void nano_wide_write_out(const float* streams, const void* u, const void* extra, bool u32, const float* write, const float* mix, float* rows_out, int T, int H,
+                         void* stream) {
+    k_nano_wide_write_out<<<dim3((unsigned) ((H / 4 + 255) / 256), (unsigned) T), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(streams), u, extra, u32, write,
+                                                                                                                 mix, reinterpret_cast<float4*>(rows_out), H);
+    jn_check("nano_wide_write_out");
 }
 
 void nano_gdp_conv_pack(const NanoConvPart (&p)[3], const void* decay, const void* beta, int dd, int db, bool gates32, void* replay, int row0,
@@ -372,6 +564,14 @@ void nano_rmsnorm_concat(const uint16_t* a, const uint16_t* wa, const uint16_t* 
     k_nano_rmsnorm_concat<<<dim3(2, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(a, wa, b, wb, out, H, eps, nano_act_f16());
     jn_check("nano_rmsnorm_concat");
 }
+void nano_token_rmsnorm_concat(const void* table, const int32_t* tokens, const uint16_t* a, const uint16_t* wa, const uint16_t* b, const uint16_t* wb,
+                               uint16_t* out, int T, int H, float eps, void* stream) {
+    if (T < 1) return;
+    jn_norm_shape(H);
+    jn_q8_shape("nano_token_rmsnorm_concat", table, H);
+    k_nano_token_concat<<<dim3(2, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), tokens, a, wa, b, wb, out, H, eps, nano_act_f16());
+    jn_check("nano_token_rmsnorm_concat");
+}
 void nano_rmsnorm_two(const uint16_t* in, const uint16_t* wa, uint16_t* out_a, const uint16_t* wb, uint16_t* out_b, int T, int H, float eps, void* stream) {
     jn_norm_shape(H);
     k_nano_rmsnorm_two<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(in, wa, out_a, wb, out_b, H, eps, nano_act_f16());
@@ -382,23 +582,56 @@ void nano_rmsnorm_row(const uint16_t* in, const int32_t* row, const uint16_t* w,
     k_nano_rmsnorm_row<<<1, 256, 0, (cudaStream_t) stream>>>(in, row, w, out, H, eps, nano_act_f16());
     jn_check("nano_rmsnorm_row");
 }
+void nano_add_rmsnorm(uint16_t* x, const uint16_t* y, const uint16_t* w, uint16_t* out, int T, int H, float eps, void* stream) {
+    jn_norm_shape(H);
+    const auto k = nano_act_f16() ? k_nano_add_rmsnorm<true> : k_nano_add_rmsnorm<false>;
+    k<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(x, y, w, out, H, eps);
+    jn_check("nano_add_rmsnorm");
+}
+void nano_add2_rmsnorm(const uint16_t* x, const uint16_t* y, const uint16_t* z, const int32_t* row, const uint16_t* w, uint16_t* out, int T, int H, float eps, void* stream, void* act) {
+    jn_norm_shape(H);
+    if (act != nullptr && (!nano_planes_shape(H, 1) || (row == nullptr && T != 1))) { std::fprintf(stderr, "[nano] FATAL: head activations of %d rows of %d\n", T, H); std::abort(); }
+    const bool h16 = nano_act_f16();
+    const auto k = act == nullptr ? (h16 ? k_nano_add2_rmsnorm<true, false> : k_nano_add2_rmsnorm<false, false>) : (h16 ? k_nano_add2_rmsnorm<true, true> : k_nano_add2_rmsnorm<false, true>);
+    k<<<row != nullptr ? 1u : (unsigned) T, 256, 0, (cudaStream_t) stream>>>(x, y, z, row, w, out, H, eps, static_cast<PlanesAct*>(act));
+    jn_check("nano_add2_rmsnorm");
+}
+void nano_select_force(const int32_t* id, const float* prob, int32_t* tok, float* out_p, int32_t* out, const int32_t* force, int j, void* stream) {
+    k_nano_select_force<<<1, 1, 0, (cudaStream_t) stream>>>(id, prob, tok, out_p, out, force, j);
+    jn_check("nano_select_force");
+}
 
-void nano_embed_rows16(const void* table, size_t row_bytes, const int32_t* tokens, int T, int H, uint16_t* out, void* stream) {
+void nano_token_streams(const void* rows, float* streams, int T, int H, const int32_t* pos, int32_t* pos_d, void* stream) {
     if (T < 1) return;
-    if (H % 32 != 0 || T > 65535) { std::fprintf(stderr, "[nano] FATAL: nano_embed_rows16: %d rows of %d\n", T, H); std::abort(); }
-    k_nano_embed_rows16<<<dim3((unsigned) ((H / 4 + 255) / 256), (unsigned) T), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), row_bytes, tokens,
-                                                                                                               H, reinterpret_cast<uint2*>(out), nano_act_f16());
-    jn_check("nano_embed_rows16");
+    jn_q8_shape("nano_token_streams", rows, H);
+    k_nano_token_streams<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(rows), reinterpret_cast<float4*>(streams), H, pos, pos_d);
+    jn_check("nano_token_streams");
+}
+
+namespace {
+struct PickShape { int per_flag, per_block; size_t scratch_row; bool ok; };
+PickShape pick_shape(int n) {
+    constexpr int F = strata::kernels::kNonfiniteBlocks;
+    const int per_word = (n + F - 1) / F;                                          // logits_nonfinite_rows' slices ..
+    const int per_flag = std::min(kPickBlocks / F, std::max(1, (per_word + 4095) / 4096));   // .. each of so many blocks
+    const size_t scratch_row = (size_t) strata::kernels::argmax_rows_scratch_bytes(1);
+    return {per_flag, (per_word + per_flag - 1) / per_flag, scratch_row, per_word % per_flag == 0 && scratch_row >= sizeof(PickRow)};
+}
+}  // namespace
+
+strata::kernels::RowBlockMaxima nano_argmax_finite_maxima(const void* scratch, int n) {
+    static_assert(offsetof(PickRow, key) % sizeof(uint64_t) == 0);
+    const PickShape s = pick_shape(std::max(n, 1));
+    if (scratch == nullptr || n < 1 || !s.ok || s.scratch_row % sizeof(uint64_t) != 0) return {};
+    return {reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(scratch) + offsetof(PickRow, key)), s.scratch_row / sizeof(uint64_t),
+            strata::kernels::kNonfiniteBlocks * s.per_flag, s.per_block};
 }
 
 void nano_argmax_finite_rows(const float* logits, int T, int n, uint32_t* flags, void* scratch, int32_t* out, void* stream) {
     if (T < 1 || n < 1) return;
     constexpr int F = strata::kernels::kNonfiniteBlocks;
-    const int per_word = (n + F - 1) / F;                                          // logits_nonfinite_rows' slices ..
-    const int per_flag = std::min(kPickBlocks / F, std::max(1, (per_word + 4095) / 4096));   // .. each of so many blocks
-    const int per_block = (per_word + per_flag - 1) / per_flag;
-    const size_t scratch_row = (size_t) strata::kernels::argmax_rows_scratch_bytes(1);
-    if (per_word % per_flag != 0 || scratch_row < sizeof(PickRow)) {               // the slices are not whole blocks
+    const auto [per_flag, per_block, scratch_row, ok] = pick_shape(n);
+    if (!ok) {   // the slices are not whole blocks
         strata::kernels::logits_nonfinite_rows(logits, T, n, flags, stream);
         strata::kernels::argmax_rows(logits, T, n, scratch, out, stream);
         return;

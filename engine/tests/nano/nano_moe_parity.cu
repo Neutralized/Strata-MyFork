@@ -1,0 +1,206 @@
+// tests/nano/nano_moe_parity.cu - nano_bits_parity's part "moe": the steps of a window's MoE block against the launches they replace.
+//   router:   the router's product and the experts' input projection in one launch against the two
+//   inner:    the shared expert's and the dense layer's inner rows as F32 and as fp16, both against F64
+#include "nano_kernels.cuh"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/nano_experts.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/nano/f32_mid.hpp"
+#include "strata/nano/shape.hpp"
+#include "strata/platform/cpu_relax.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
+using namespace strata::nano;
+using namespace strata::nano::nk;
+namespace sk = strata::kernels;
+
+namespace {
+cudaStream_t st;
+std::mt19937 rng(37);
+int bad = 0;
+std::vector<void*> held, pinned;   // the case's buffers
+
+void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); CK(cudaDeviceSynchronize()); held.push_back(d); return d; }
+template <class T> T* up(const std::vector<T>& v) { T* d = static_cast<T*>(alloc(std::max<size_t>(1, v.size()) * sizeof(T))); if (!v.empty()) CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
+template <class T> struct Mapped { T *h, *d; };
+template <class T> Mapped<T> mapped(size_t n) {   // as the verifier's words: mapped, coherent
+    Mapped<T> m; void* d;
+    CK(cudaHostAlloc((void**) &m.h, std::max<size_t>(64, n * sizeof(T)), cudaHostAllocMapped)); CK(cudaHostGetDevicePointer(&d, m.h, 0));
+    m.d = static_cast<T*>(d); std::memset(m.h, 0, std::max<size_t>(64, n * sizeof(T))); pinned.push_back(m.h);
+    return m;
+}
+void release() { CK(cudaStreamSynchronize(st)); for (void* p : held) CK(cudaFree(p)); for (void* p : pinned) CK(cudaFreeHost(p)); held.clear(); pinned.clear(); }
+void fence() { std::atomic_thread_fence(std::memory_order_seq_cst); strata_store_fence(); }
+double clock_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+constexpr int K = kTopK, IO = kLatent;
+
+// kind 0: normal; 1: few distinct values, zeros of both signs; 2: one value in 97 a denormal, a huge or a tiny one; 3: also infinities and NaN
+std::vector<float> gen(size_t n, float s, int kind = 0) {
+    std::normal_distribution<float> nd(0.0f, s);
+    std::vector<float> v(n);
+    const float inf = std::numeric_limits<float>::infinity(), odd[10] = {1e-40f, -3e-42f, 60000.0f * s, -60000.0f * s, 1e-30f, 3e-6f, -4e-7f, inf, -inf, std::nanf("")};
+    for (auto& x : v) {
+        if (kind == 1) { const int k = (int) (rng() % 13); x = k < 3 ? -0.0f : k == 3 ? 0.0f : (float) (k - 7) * 0.25f * s; }
+        else { x = nd(rng); if (kind >= 2 && rng() % 97 == 0) x = odd[rng() % (kind == 3 ? 10 : 7)]; }
+    }
+    return v;
+}
+std::vector<uint16_t> to16(const std::vector<float>& f, bool half) {
+    std::vector<uint16_t> r(f.size());
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (half) { const _Float16 h = (_Float16) f[i]; std::memcpy(&r[i], &h, 2); }
+        else { uint32_t b; std::memcpy(&b, &f[i], 4); r[i] = (b & 0x7fffffffu) > 0x7f800000u ? 0x7fc0 : (uint16_t) ((b + ((b >> 16) & 1u) + 0x7FFFu) >> 16); }
+    }
+    return r;
+}
+enum Kind { RAW, F32, HALF, BF16 };
+struct Out { void* p; size_t bytes; Kind kind; };
+std::vector<uint8_t> result(const std::vector<Out>& o) {   // a NaN equals a NaN
+    std::vector<uint8_t> all;
+    CK(cudaStreamSynchronize(st));
+    for (const Out& x : o) {
+        std::vector<uint8_t> b(x.bytes);
+        CK(cudaMemcpy(b.data(), x.p, x.bytes, cudaMemcpyDeviceToHost));
+        if (x.kind == F32) for (size_t i = 0; i + 4 <= b.size(); i += 4) { uint32_t u; std::memcpy(&u, &b[i], 4); if ((u & 0x7fffffffu) > 0x7f800000u) { u = 0x7fc00000u; std::memcpy(&b[i], &u, 4); } }
+        if (x.kind == HALF || x.kind == BF16) for (size_t i = 0; i + 2 <= b.size(); i += 2) { uint16_t u; std::memcpy(&u, &b[i], 2); if ((u & 0x7fffu) > (x.kind == HALF ? 0x7c00u : 0x7f80u)) { u = 0x7fff; std::memcpy(&b[i], &u, 2); } }
+        all.insert(all.end(), b.begin(), b.end());
+    }
+    return all;
+}
+using Go = std::function<void()>;
+std::vector<uint8_t> run(const std::vector<Out>& o, const Go& f) { for (const Out& x : o) CK(cudaMemsetAsync(x.p, 0xAB, x.bytes, st)); f(); return result(o); }
+size_t differ(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    size_t n = 0, live = 0;
+    for (size_t i = 0; i < a.size(); ++i) { n += a[i] != b[i]; live += a[i] != 0xAB; }
+    return live == 0 ? a.size() : n;   // (nothing written is no agreement)
+}
+double us(const Go& f) {
+    double best = 1e12;
+    for (int r = 0; r < 4; ++r) {
+        CK(cudaStreamSynchronize(st));
+        const double t = clock_s();
+        for (int i = 0; i < 8; ++i) f();
+        CK(cudaStreamSynchronize(st));
+        best = std::min(best, (clock_s() - t) / 8 * 1e6);
+    }
+    return best;
+}
+
+std::vector<uint8_t> q8_rows(int N, int cols, int kind) {   // Q8_0; kind 2, 3: also scales 0, fp16 denormals and large ones, 3: infinities and NaN
+    std::vector<uint8_t> w((size_t) N * (cols / 32) * 34);
+    for (auto& x : w) x = (uint8_t) rng();
+    for (size_t b = 0; b < w.size() / 34; ++b) {
+        uint16_t v = (uint16_t) (0x1400u + rng() % 0x0C00u);
+        if (kind >= 2 && rng() % 97 == 0) { const uint16_t odd[6] = {0, 0x0003, 0x8200, 0x5C00, 0x7C00, 0x7E00}; v = odd[rng() % (kind == 3 ? 6 : 4)]; }
+        std::memcpy(&w[b * 34], &v, 2);
+    }
+    return w;
+}
+// ---- the router's product (bf16 matrix, F32 out) and latent_down (Q8_0, fp16 out) of the same rows
+void router() {
+    using bf = __nv_bfloat16;
+    const bool act0 = g_act_f16; g_act_f16 = true;
+    size_t diff = 0, cases = 0; std::string times;
+    for (int kind = 0; kind < 4; ++kind) for (int T = 1; T <= 6; ++T) for (int rep = 0; rep < 2; ++rep) {
+        const bf *a = (const bf*) up(to16(gen((size_t) T * kHidden, 1.0f, kind), true)), *wr = (const bf*) up(to16(gen((size_t) kExperts * kHidden, 0.05f, kind), false));
+        const uint8_t* wq = up(q8_rows(IO, kHidden, kind)); constexpr size_t kDeq = 16 * (size_t) kHidden; bf* deq = (bf*) alloc(kDeq * 2);
+        float* l = (float*) alloc((size_t) T * kExperts * 4); bf* o = (bf*) alloc((size_t) T * IO * 2);
+        const Go old = [&] {
+            NcLinearWeight w; w.qtype = NcQuantType::F32_IN_BF16; w.raw = (uint8_t*) wr; w.N = kExperts; w.K = kHidden;
+            nc_linear_f32(cublasHandle_t{}, a, w, l, T, deq, st, nullptr, nullptr, kDeq);
+            bad += !nano_q8x_linear(a, wq, kHidden, IO, T, o, nullptr, nullptr, st);
+        };
+        const Go now = [&] { bad += !nano_bf16_q8x_linear(a, wr, kExperts, l, wq, IO, o, kHidden, T, st); };
+        const std::vector<Out> os = {{l, (size_t) T * kExperts * 4, F32}, {o, (size_t) T * IO * 2, HALF}};
+        diff += differ(run(os, old), run(os, now)); ++cases;
+        if (kind == 0 && rep == 0 && T <= 4) { char b[96]; const double t0 = us(old), t1 = us(now); std::snprintf(b, sizeof b, "  T%d %.1f -> %.1f", T, t0, t1); times += b; }
+        release();
+    }
+    bad += nano_bf16_q8x_linear(nullptr, nullptr, kExperts, nullptr, nullptr, IO, nullptr, kHidden, 7, st);   // 7 rows: the matrix cores' product stays
+    g_act_f16 = act0;
+    bad += diff != 0;
+    std::printf("moe router and latent_down: %zu cases, %zu differing bytes; us%s\n", cases, diff, times.c_str());
+}
+
+template <class T> std::vector<T> get(const T* d, size_t n) { std::vector<T> h(n); CK(cudaStreamSynchronize(st)); CK(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
+double inner(double s) { s = s > 0 ? kClamp * std::tanh(s / kClamp) : 0; return s * s; }   // the clamped ReLU^2
+double half_at(const uint16_t* p, size_t i) { _Float16 h; std::memcpy(&h, p + i, 2); return (double) h; }
+// Y = D inner(U x): U [ff][in], D [out][ff], x fp16 [T][in]
+std::vector<double> two_layers(const std::vector<double>& U, const std::vector<double>& D, const std::vector<uint16_t>& x, int T, int in, int ff, int out) {
+    std::vector<double> Y((size_t) T * out), xr((size_t) in), h((size_t) ff);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < in; ++k) xr[(size_t) k] = half_at(x.data(), (size_t) t * in + k);
+        for (int f = 0; f < ff; ++f) { double q = 0; for (int k = 0; k < in; ++k) q += U[(size_t) f * in + k] * xr[(size_t) k]; h[(size_t) f] = inner(q); }
+        for (int o = 0; o < out; ++o) { double q = 0; for (int f = 0; f < ff; ++f) q += D[(size_t) o * ff + f] * h[(size_t) f]; Y[(size_t) t * out + o] = q; }
+    }
+    return Y;
+}
+double error(const std::vector<float>& y, const std::vector<double>& Y) {
+    double e = 0, q = 0;
+    for (size_t i = 0; i < Y.size(); ++i) { e += (y[i] - Y[i]) * (y[i] - Y[i]); q += Y[i] * Y[i]; }
+    return std::sqrt(e / q);
+}
+void inner_rows() {
+    using bf = __nv_bfloat16;
+    const bool act0 = g_act_f16; g_act_f16 = true;
+    // with huge inputs (kind 2) nearly every inner value is 0 or the clamp's 256: exact in fp16 too
+    const auto limit = [](int kind, double old) { return kind == 2 ? std::max(old * 1.01, 3e-6) : old * 0.05; };
+    for (int ff : {kSharedFF, kDenseFF}) for (int kind : {0, 2}) {
+        constexpr int TM = 8;
+        auto wu = q8_rows(ff, kHidden, 0), wd = q8_rows(kHidden, ff, 0);
+        const auto scale = [](std::vector<uint8_t>& w, float s) { for (size_t b = 0; b < w.size() / 34; ++b) { _Float16 d; std::memcpy(&d, &w[b * 34], 2); d = (_Float16) ((float) d * s); std::memcpy(&w[b * 34], &d, 2); } };
+        scale(wu, 0.125f);   // sums of a few units: below the clamp
+        const auto wide = [](const std::vector<uint8_t>& w, int N, int cols) {
+            std::vector<double> v((size_t) N * cols);
+            for (size_t i = 0; i < v.size(); ++i) { const uint8_t* b = &w[i / 32 * 34]; _Float16 d; std::memcpy(&d, b, 2); v[i] = (double) d * (int8_t) b[2 + i % 32]; }
+            return v;
+        };
+        const auto x = to16(gen((size_t) TM * kHidden, 1.0f, kind), true);
+        const auto Y = two_layers(wide(wu, ff, kHidden), wide(wd, kHidden, ff), x, TM, kHidden, ff, kHidden);
+        const uint8_t *du = up(wu), *dd = up(wd); const bf* dx = (const bf*) up(x);
+        float *in = (float*) alloc((size_t) TM * ff * 4), *o = (float*) alloc((size_t) TM * kHidden * 4), *o2 = (float*) alloc((size_t) TM * kHidden * 4);
+        size_t diff = 0; std::string line;
+        for (int T = 1; T <= TM; ++T) {
+            const std::vector<double> want(Y.begin(), Y.begin() + (long) T * kHidden);
+            const Go old = [&] { bad += !nano_q8x_linear(dx, du, kHidden, ff, T, (bf*) in, nullptr, nullptr, st, kClamp) || !nano_q8x_linear((const bf*) in, dd, ff, kHidden, T, nullptr, o, nullptr, st); };
+            const Go now = [&] { bad += !nano_q8x_linear(dx, du, kHidden, ff, T, nullptr, in, nullptr, st, kClamp) || !nano_q8x_linear_from_f32(in, dd, ff, kHidden, T, o, st); };
+            old();
+            // the old inner rows, widened: the product of F32 rows is the same arithmetic
+            const auto h = get((const uint16_t*) in, (size_t) T * ff); std::vector<float> hw(h.size()); for (size_t i = 0; i < h.size(); ++i) hw[i] = (float) half_at(h.data(), i);
+            const float* dh = up(hw);
+            const std::vector<Out> a = {{o, (size_t) T * kHidden * 4, F32}}, b = {{o2, (size_t) T * kHidden * 4, F32}};
+            const auto was = result(a); diff += differ(was, run(b, [&] { bad += !nano_q8x_linear_from_f32(dh, dd, ff, kHidden, T, o2, st); }));
+            const double e0 = error(get(o, want.size()), want); now(); const double e1 = error(get(o, want.size()), want);
+            bad += !(e1 < limit(kind, e0));
+            char c[96]; const double t0 = us(old), t1 = us(now); std::snprintf(c, sizeof c, "  T%d %.2e -> %.2e, %.1f -> %.1f us", T, e0, e1, t0, t1); line += c;
+        }
+        bad += diff != 0;
+        std::printf("moe inner rows, %s, inputs %d: %zu differing bytes on the same rows; error%s\n", ff == kSharedFF ? "shared" : "dense", kind, diff, line.c_str());
+        release();
+    }
+    g_act_f16 = act0;
+}
+}  // namespace
+
+/// 0: every check passed.  The current device.
+int nano_moe_parity() {
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    router();
+    inner_rows();
+    CK(cudaStreamDestroy(st));
+    return bad;
+}

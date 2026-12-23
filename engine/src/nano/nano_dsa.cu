@@ -236,8 +236,8 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
         lanes::lds_barrier();
         return got;
     };
-    // a histogram of the keys with (key & mask) == pref over every `skip`-th group of four keys of the row
-    auto fill = [&](int bins, int shift, uint32_t mask, uint32_t pref, int skip) {
+    // a histogram over every `skip`-th group of four keys of the row; bin(key): `bins` or more leaves the key out
+    auto fill_by = [&](int bins, int skip, auto bin) {
         for (int i = tid; i < bins; i += NT) hist[i] = 0;
         lanes::lds_barrier();
         const int step = NT * 4 * skip;
@@ -252,32 +252,49 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
                 if (j >= kv) break;
                 const uint32_t k[4] = {nd_key(vv[u].x), nd_key(vv[u].y), nd_key(vv[u].z), nd_key(vv[u].w)};
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    if (j + i < kv && (k[i] & mask) == pref) __atomic_fetch_add(&hist[(k[i] >> shift) & (uint32_t) (bins - 1)], 1u, __ATOMIC_RELAXED);
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t b = bin(k[i]);
+                    if (j + i < kv && b < (uint32_t) bins) __atomic_fetch_add(&hist[b], 1u, __ATOMIC_RELAXED);
+                }
             }
         }
         lanes::lds_barrier();
     };
+    // the keys with (key & mask) == pref by the bits from `shift` on
+    auto fill = [&](int bins, int shift, uint32_t mask, uint32_t pref, int skip) {
+        fill_by(bins, skip, [=](uint32_t k) { return (k & mask) == pref ? (k >> shift) & (uint32_t) (bins - 1) : ~0u; });
+    };
     uint32_t at = 0;
     if constexpr (ONCE) {
-        // One read of a long row instead of five (they are what a row costs: the card's memory bandwidth).  Two histograms of one key
-        // group in 8 give a bound with about topk * 4 / 3 + 256 keys above it; one pass collects those keys, in order within each group
-        // of 128 positions; the exact threshold, the counts and the output then come from local memory.  Too many or too few keys above
-        // the bound: the passes below, over all keys.  Either way the same rows, bit for bit.
+        // One read of a long row instead of five (they are what a row costs: the card's memory bandwidth).  A histogram of one key
+        // group in 8, 64 bins an octave from 2^-16 to 2^16, gives a bound with about topk * 4 / 3 + 256 keys above it, the bin taken as
+        // evenly filled; where it is not that simple (the bound in an end bin, or most of the sample in one) two histograms by the key's
+        // bits do.  One pass collects the keys above, in order within each group of 128 positions; the exact threshold, the counts and
+        // the output then come from local memory.  Too many or too few keys above the bound: the passes below, over all keys.  Either
+        // way the same rows, bit for bit.
         constexpr int CAP = 4096, GMAX = 4096;
         __shared__ uint32_t c_key[CAP], c_n;
         __shared__ uint16_t g_off[GMAX];
         __shared__ uint8_t c_idx[CAP], g_cnt[GMAX];
         const int groups = (kv + 127) / 128, gw = (groups + NW - 1) / NW, g0 = wave * gw, g1 = min(groups, g0 + gw);
         if (kv > 6 * topk && groups <= GMAX) {
+            constexpr uint32_t BASE = (0x80000000u | (127u - 16u) << 23) >> 17;   // the key of 2^-16
+            const uint32_t want = (uint32_t) (topk / 8 + topk / 24 + 32);
             uint32_t lo = 0;
-            fill(2048, 21, 0u, 0u, 8);
-            const uint32_t r1 = find(2048, (uint32_t) (topk / 8 + topk / 24 + 32), at);
-            if (r1 != 0) {
-                lo = at << 21;
-                fill(2048, 10, ~0u << 21, lo, 8);
-                find(2048, r1, at);
-                lo |= at << 10;
+            fill_by(2048, 8, [](uint32_t k) { return min(max(k >> 17, BASE) - BASE, 2047u); });
+            const uint32_t r0 = find(2048, want, at), in_bin = hist[at];
+            if (r0 != 0 && at != 0 && at != 2047 && in_bin <= want) {
+                lo = ((BASE + at) << 17) + (uint32_t) ((float) (in_bin - r0) / (float) in_bin * 131072.0f);
+            } else {
+                lanes::lds_barrier();   // every thread has read hist[at]
+                fill(2048, 21, 0u, 0u, 8);
+                const uint32_t r1 = find(2048, want, at);
+                if (r1 != 0) {
+                    lo = at << 21;
+                    fill(2048, 10, ~0u << 21, lo, 8);
+                    find(2048, r1, at);
+                    lo |= at << 10;
+                }
             }
             if (tid == 0) c_n = 0;
             lanes::lds_barrier();

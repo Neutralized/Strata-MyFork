@@ -2780,9 +2780,13 @@ __device__ __forceinline__ float gdp_gate(const __nv_bfloat16* p, int64_t i, uns
 }
 // The GDP recurrence without a barrier or local memory: a warp owns R (2 or 4: a block has 8) of a head's dv value rows, a lane 4 consecutive
 // dk elements of each.  A step's norms (three reflectors, q) and a reflector's R products are summed over the warp together, and all of a
-// step's inputs are requested before the first is waited for.  FMT: the format flags as a constant, without ssm_hist; -1: f32 and ssm_hist.
+// step's inputs are requested before the first is waited for, by the step before: its arithmetic covers their way.  FMT: the format flags as a constant, without ssm_hist; -1: f32 and ssm_hist.
 constexpr int kGdpRows = 4;
-template <int R, int FMT, bool OUT>   // OUT false (a commit): the state only, neither q nor out is touched
+/// k_gdp_o_norm_gated_warp64 of the output (FMT 7, dv 64, fewer than 16 steps) by the head's last warp.  arrived [H]: the warps that have
+/// written their part, counted on from launch to launch (a head has a power of two of them), 0 at first.
+struct GdpNorm { const __nv_bfloat16 *z, *w; __nv_bfloat16* out; uint32_t* arrived; float eps; };
+template <bool PROMPT> __device__ uint32_t d_o_norm_pair(float2 xv, float2 zv, float2 wv, int lane, float eps, bool h16);
+template <int R, int FMT, bool OUT, bool NORM = false>   // OUT false (a commit): the state only, neither q nor out is touched
 __global__ void __launch_bounds__(256 / R) k_gdp_recurrence_warp128x8(
     const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
     const __nv_bfloat16* __restrict__ k,          // [T, H, 3, 128] or [T, 3, H, 128]
@@ -2794,7 +2798,7 @@ __global__ void __launch_bounds__(256 / R) k_gdp_recurrence_warp128x8(
     float* __restrict__ ssm_state,                // [H, dv, 128]
     __nv_bfloat16* __restrict__ out,              // [T, H, dv]
     int T, int H, int dv, float decay_lower_bound,
-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32) {   // NANO: ro = state not written; f32: 1 = decay / beta are F32, 2 = out is F32, 4 = q / k / v are fp16
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, bool ro, unsigned f32, GdpNorm nm) {   // NANO: ro = state not written; f32: 1 = decay / beta are F32, 2 = out is F32, 4 = q / k / v are fp16
     constexpr int HH = 3, SH = lanes::tshift<4>(), SR = lanes::tshift<R>();
     const unsigned fmt = FMT >= 0 ? (unsigned) FMT : f32;
     const bool h16 = (fmt & 4u) != 0;
@@ -2812,36 +2816,52 @@ __global__ void __launch_bounds__(256 / R) k_gdp_recurrence_warp128x8(
     const float q_scale   = rsqrtf(128.0f);
     const int64_t kh0 = hh_outer ? h : (int64_t)h * HH, kh_step = hh_outer ? H : 1;   // k, v, beta: a step's reflectors
 
-    for (int t = 0; t < T; ++t) {
-        const float d_raw = gdp_gate(decay_raw, (int64_t)t * H + h, fmt);
-        uint2 xb[HH + 1];   // the step's vectors: reflectors 0 .. 2, then q
-        uint32_t vb[HH][R / 2];
-        float b_raw[HH];
+    float d_next;
+    uint2 xb[HH + 1];   // a step's vectors: reflectors 0 .. 2, then q
+    uint32_t vb_next[HH][R / 2];
+    float b_next[HH];
+    auto request = [&](int t) {   // step t's inputs
+        d_next = gdp_gate(decay_raw, (int64_t)t * H + h, fmt);
         #pragma unroll
         for (int hh = 0; hh < HH; ++hh) {
             const int64_t kh_idx = (int64_t)t * HH * H + kh0 + hh * kh_step;
             xb[hh] = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
-            b_raw[hh] = gdp_gate(beta_raw, kh_idx, fmt);
+            b_next[hh] = gdp_gate(beta_raw, kh_idx, fmt);
             const uint32_t* vp = reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0);
             #pragma unroll
-            for (int r = 0; r < R / 2; ++r) vb[hh][r] = vp[r];
+            for (int r = 0; r < R / 2; ++r) vb_next[hh][r] = vp[r];
         }
         if constexpr (OUT) xb[HH] = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
+    };
+    if (T > 0) request(0);
+    for (int t = 0; t < T; ++t) {
+        const float d_raw = d_next;
+        uint32_t vb[HH][R / 2];
+        float b_raw[HH];
+        float4 x[HH + 1];
+        #pragma unroll
+        for (int hh = 0; hh < HH; ++hh) {
+            b_raw[hh] = b_next[hh];
+            #pragma unroll
+            for (int r = 0; r < R / 2; ++r) vb[hh][r] = vb_next[hh][r];
+        }
+        #pragma unroll
+        for (int hh = 0; hh < HH + (OUT ? 1 : 0); ++hh) {
+            const float2 x01 = nano_ld162(xb[hh].x, h16), x23 = nano_ld162(xb[hh].y, h16);
+            x[hh] = make_float4(x01.x, x01.y, x23.x, x23.y);
+        }
+        if (t + 1 < T) request(t + 1);
 
         const float d_in = d_raw + bias_h;
         const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
         #pragma unroll
         for (int r = 0; r < R; ++r) { s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f; }
 
-        float4 x[HH + 1];
         float nsq[HH + 1];
         nsq[HH] = 0.0f;
         #pragma unroll
-        for (int hh = 0; hh < HH + (OUT ? 1 : 0); ++hh) {
-            const float2 x01 = nano_ld162(xb[hh].x, h16), x23 = nano_ld162(xb[hh].y, h16);
-            x[hh] = make_float4(x01.x, x01.y, x23.x, x23.y);
-            nsq[hh] = x01.x * x01.x + x01.y * x01.y + x23.x * x23.x + x23.y * x23.y;
-        }
+        for (int hh = 0; hh < HH + (OUT ? 1 : 0); ++hh)
+            nsq[hh] = x[hh].x * x[hh].x + x[hh].y * x[hh].y + x[hh].z * x[hh].z + x[hh].w * x[hh].w;
         const float inv = rsqrtf(lanes::tsum<4>(nsq, lane) + 1e-6f);   // vector lane >> SH's
 
         #pragma unroll
@@ -2885,6 +2905,33 @@ __global__ void __launch_bounds__(256 / R) k_gdp_recurrence_warp128x8(
         }
     }
 
+    if constexpr (NORM) {   // a window: the state is not written
+        constexpr int DV = 64, WARPS = DV / R, AHEAD = 4;
+        const float2 wv = nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(nm.w + (int64_t)h * DV)[lane]);   // on its way with the last outputs
+        __threadfence();   // this warp's outputs, then its arrival
+        uint32_t before = 0;
+        if (lane == 0) before = atomicAdd(&nm.arrived[h], 1u);
+        if ((lanes::lane_read(before, 0) & (WARPS - 1)) != WARPS - 1) return;
+        __threadfence();   // the others' outputs
+        for (int t0 = 0; t0 < T; t0 += AHEAD) {
+            float2 xv[AHEAD];
+            uint32_t zb[AHEAD];
+            #pragma unroll
+            for (int u = 0; u < AHEAD; ++u) {
+                if (t0 + u >= T) break;
+                const int64_t base = ((int64_t)(t0 + u) * H + h) * DV;
+                xv[u] = reinterpret_cast<const float2*>(reinterpret_cast<const float*>(out) + base)[lane];
+                zb[u] = reinterpret_cast<const uint32_t*>(nm.z + base)[lane];
+            }
+            #pragma unroll
+            for (int u = 0; u < AHEAD; ++u) {
+                if (t0 + u >= T) break;
+                const int64_t base = ((int64_t)(t0 + u) * H + h) * DV;
+                reinterpret_cast<uint32_t*>(nm.out + base)[lane] = d_o_norm_pair<false>(xv[u], nano_ld162(zb[u], h16), wv, lane, nm.eps, h16);
+            }
+        }
+        return;
+    }
     if (ro) return;   // NANO
     #pragma unroll
     for (int r = 0; r < R; ++r) head_state4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
@@ -2909,7 +2956,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
             ncpdl::launch(out == nullptr ? (ssm_hist == nullptr && (f32 & 5u) == 5u ? k_gdp_recurrence_warp128x8<R, 5, false> : k_gdp_recurrence_warp128x8<R, -1, false>)
                                          : (ssm_hist == nullptr && f32 == 7u ? k_gdp_recurrence_warp128x8<R, 7, true> : k_gdp_recurrence_warp128x8<R, -1, true>),
                 grid, dim3(256 / R), 0, stream, q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
-                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32);
+                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro, f32, GdpNorm{});
         };
         if (g_nano_gdp_rows == 2) go(std::integral_constant<int, 2>{});
         else go(std::integral_constant<int, 4>{});
@@ -2919,6 +2966,19 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
         decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, ro);
+}
+
+bool nano_gdp_recurrence_norm(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, const float* decay, const float* beta,
+                              const float* neg_exp_a, const float* dt_bias, float* ssm_state, float* o, const __nv_bfloat16* z, const __nv_bfloat16* w,
+                              __nv_bfloat16* out, uint32_t* arrived, int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, float eps,
+                              cudaStream_t stream) {
+    if (!nano_act_f16() || T < 1 || T >= 16 || dk != 128 || dv != 64 || n_hh != 3 || arrived == nullptr || ((uintptr_t)ssm_state & 15u) != 0u ||
+        (((uintptr_t)q | (uintptr_t)k | (uintptr_t)o) & 7u) != 0u || (((uintptr_t)v | (uintptr_t)z | (uintptr_t)w | (uintptr_t)out) & 3u) != 0u)
+        return false;
+    ncpdl::launch(k_gdp_recurrence_warp128x8<kGdpRows, 7, true, true>, dim3(n_heads, dv / 8), dim3(256 / kGdpRows), 0, stream, q, k, v,
+        reinterpret_cast<const __nv_bfloat16*>(decay), reinterpret_cast<const __nv_bfloat16*>(beta), neg_exp_a, dt_bias, ssm_state,
+        reinterpret_cast<__nv_bfloat16*>(o), T, n_heads, dv, decay_lower_bound, (float*) nullptr, true, true, true, 7u, GdpNorm{z, w, out, arrived, eps});
+    return true;
 }
 
 // ---- UP nc_kernels.cu:1804-2371
@@ -3553,6 +3613,15 @@ __device__ __forceinline__ float d_o_norm_sum(float g0, float g1, int lane) {
     const float half = v0 + v1;
     return half + lanes::lane_xor<16>(half);
 }
+// one lane's two gated and normed values
+template <bool PROMPT>
+__device__ __forceinline__ uint32_t d_o_norm_pair(float2 xv, float2 zv, float2 wv, int lane, float eps, bool h16) {
+    const float g0 = xv.x * d_silu(zv.x);
+    const float g1 = xv.y * d_silu(zv.y);
+    const float sq = PROMPT ? warp_reduce_sum(g0 * g0 + g1 * g1) : d_o_norm_sum(g0, g1, lane);
+    const float inv_rms = rsqrtf(sq * (1.0f / 64.0f) + eps);
+    return nano_st162(g0 * inv_rms * wv.x, g1 * inv_rms * wv.y, h16);
+}
 // One wave a head, no barrier, no local memory (dv == 64).  PROMPT: the sum in the order of the pairs (T >= 16), else d_o_norm_sum's.
 // LIVE: F32 x, fp16 z and out, kLiveOHeads heads as constants.
 constexpr int kLiveOHeads = 24;
@@ -3572,11 +3641,7 @@ __global__ void __launch_bounds__(128) k_gdp_o_norm_gated_warp64(const __nv_bflo
     const float2 xv = x32 ? reinterpret_cast<const float2*>(reinterpret_cast<const float*>(x) + base)[lane] : nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(x + base)[lane]);
     const float2 zv = nano_ld162(reinterpret_cast<const uint32_t*>(z + base)[lane], h16);
     const float2 wv = nc_bf162_to_f32x2_dev(reinterpret_cast<const uint32_t*>(w + wbase)[lane]);
-    const float g0 = xv.x * d_silu(zv.x);
-    const float g1 = xv.y * d_silu(zv.y);
-    const float sq = PROMPT ? warp_reduce_sum(g0 * g0 + g1 * g1) : d_o_norm_sum(g0, g1, lane);
-    const float inv_rms = rsqrtf(sq * (1.0f / 64.0f) + eps);
-    reinterpret_cast<uint32_t*>(out + base)[lane] = nano_st162(g0 * inv_rms * wv.x, g1 * inv_rms * wv.y, h16);
+    reinterpret_cast<uint32_t*>(out + base)[lane] = d_o_norm_pair<PROMPT>(xv, zv, wv, lane, eps, h16);
 }
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
@@ -3830,10 +3895,10 @@ __global__ void __launch_bounds__(256) k_nano_dsa_window_pre(const uint4* __rest
 void nano_dsa_window_pre(const __nv_bfloat16* k, const __nv_bfloat16* v, void* host_k, void* host_v, void* slot_k, void* slot_v,
                          const int32_t* page_table, const __nv_bfloat16* ik, const __nv_bfloat16* ikw, const __nv_bfloat16* ikb,
                          __nv_bfloat16* idx_k_cache, const __nv_bfloat16* x, const __nv_bfloat16* xw, const __nv_bfloat16* xb,
-                         __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t st) {
+                         __nv_bfloat16* qin, const int32_t* pos_d, int T, int H, float eps, bool f16, cudaStream_t st, int queries) {
     const NanoLn a{ik, ikw, ikb, idx_k_cache, 128, f16, f16}, b{x, xw, xb, qin, H, nano_act_f16(), nano_act_f16()};
     const auto kern = H == kLiveH && f16 && nano_act_f16() ? k_nano_dsa_window_pre<true> : k_nano_dsa_window_pre<false>;
-    kern<<<(unsigned) (1 + 2 * T), 256, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
+    kern<<<(unsigned) (1 + T + (queries < 0 ? T : queries)), 256, 0, st>>>(reinterpret_cast<const uint4*>(k), reinterpret_cast<const uint4*>(v), static_cast<uint4*>(host_k),
         static_cast<uint4*>(host_v), static_cast<uint4*>(slot_k), static_cast<uint4*>(slot_v), page_table, a, b, pos_d, T, eps);
 }
 // The same for a prompt, a block a token: its K/V row to the host copy, the staging pool and its slot (each if given; page_table null: the
@@ -6192,6 +6257,24 @@ void nano_quant_q8_1(const __nv_bfloat16* x, void* xq, int T, int K, cudaStream_
     k_nano_quant_q8_1<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(x, static_cast<NanoQ81*>(xq), n, nano_act_f16());
 }
 
+// columns [n0, n0 + n) of the product written by the GEMM in the formats of C or of the split; false: not taken, nothing written
+static bool nano_gemm_to_parts(const __nv_bfloat16* A, const __nv_bfloat16* Wd, __nv_bfloat16* C, const NanoSplit6* split, int T, int n, int N, int K,
+                               int n0, bool h16, cudaStream_t st) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    strata::kernels::hip_unsloth::GemmParts y{{C}, {N}, h16 ? 1u : 0u, 0u, n0};
+    if (split != nullptr) {
+        for (int i = 0; i < 6; ++i) { y.o[i] = split->o[i]; y.d[i] = split->d[i]; }
+        y.half = split->half;
+        y.wide = split->wide;
+    }
+    if (strata_wmma_gemm_parts(h16, reinterpret_cast<const uint16_t*>(A), reinterpret_cast<const uint16_t*>(Wd), y, T, n, K, st)) return true;
+    (void) cudaGetLastError();
+#else
+    (void) A; (void) Wd; (void) C; (void) split; (void) T; (void) n; (void) N; (void) K; (void) n0; (void) h16; (void) st;
+#endif
+    return false;
+}
+
 bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int T, const NanoLinBufs& b,
                     cudaStream_t stream, bool xq_ready, const NanoSplit6* split, float act) {
     if (cudaPeekAtLastError() == cudaErrorNotReady) cudaGetLastError();   // a stream query's answer, not a failure: the checks below would refuse the product
@@ -6231,6 +6314,7 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
         const bool h16 = nano_act_f16();
         if (h16) strata::kernels::dequant_f16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
         else strata::kernels::dequant_bf16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
+        if (Cf == nullptr && !(act > 0.0f) && nano_gemm_to_parts(A, b.deq, C, split, T, n, N, K, (int) n0, h16, stream)) { first = false; continue; }
         const auto gemm = h16 ? strata_wmma_gemm_f16 : strata_wmma_gemm_bf16;
         const int tile = Cf ? T : (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (b.f32_elems / (size_t) n)));
         for (int t0 = 0; t0 < T; t0 += tile) {

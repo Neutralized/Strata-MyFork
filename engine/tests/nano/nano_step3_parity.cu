@@ -118,7 +118,7 @@ std::mt19937 rng(37);
 int bad = 0;
 std::vector<void*> held;   // the case's buffers
 
-void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); held.push_back(d); return d; }
+void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); CK(cudaDeviceSynchronize()); held.push_back(d); return d; }
 template <class T> T* up(const std::vector<T>& v) { T* d = static_cast<T*>(alloc(std::max<size_t>(1, v.size()) * sizeof(T))); if (!v.empty()) CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
 void release() { CK(cudaStreamSynchronize(st)); for (void* p : held) CK(cudaFree(p)); held.clear(); }
 

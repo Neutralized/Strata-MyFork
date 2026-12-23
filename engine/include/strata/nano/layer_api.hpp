@@ -165,6 +165,10 @@ struct BlockCtx {
     /// when anything but the next block reads the streams (the head, a hand-off, a trace).
     StreamWrite* carry = nullptr;
     bool carry_out = false;
+    /// Optional, a stage's borders, mapped rows as the streams' (contiguous, 16-byte aligned).  `rows_in`: the first block takes the streams from
+    /// there (they are on the card afterwards).  `rows_out`: the last block's streams go there, and the card's are not to be read after it.
+    const float* rows_in = nullptr;
+    float* rows_out = nullptr;
     /// Measurement only (the prompt path's STRATA_NANO_PF_KINDS=1; nullptr everywhere else, and never set while a graph is
     /// captured): called with a BlockKind before each part of the block is enqueued, on the block's stream.
     void (*mark)(void* user, int kind, void* stream) = nullptr;
@@ -189,13 +193,22 @@ bool block_experts(BlockCtx& ctx, const NanoLayer& row, int T, const MoeSave& sa
 /// rms(x_res, ffn_pre_exp_norm) (shortcut), shared expert; out_h = rms(residual, final norm) for the shared LM head.
 /// UP nc_engine.cu run_mtp_batch:3009-3051.
 struct MtpCtx {
+    /// Rows a call whose router (nc_kquant_linear_f32) takes each row by itself; more go on matrix cores together, whose sums round otherwise.
+    static constexpr int kRowwise = 6;
     void* stream = nullptr;
     const LayerWeights* w = nullptr;        ///< the MTP block's weights (WP2 loads them from the MTP GGUF)
     Scratch* scratch = nullptr;
-    const uint16_t* emb = nullptr;          ///< bf16 [T][3072] token embeddings (Q8_0 token_embd dequantized)
+    const void* tok_table = nullptr;        ///< the Q8_0 token_embd rows (kVocab x kTokenRowBytes, 16-byte aligned; on this card or mapped)
+    const int32_t* tok = nullptr;           ///< device [T]: the tokens, whose rows go exactly into the first norm; below 0: row t of `emb`
+    const uint16_t* emb = nullptr;          ///< [T][3072] in the activations' 16 bits: embeddings without a token (a picture's); every row's without a tok_table
     const uint16_t* h_in = nullptr;         ///< bf16 [T][3072] the trunk's (or previous draft step's) final normed h
-    uint16_t* h_out = nullptr;              ///< bf16 [T][3072] normed h for the LM head and the next draft step
+    uint16_t* h_out = nullptr;              ///< bf16 [T][3072] normed h for the LM head and the next draft step; null: only the rows' K, V and indexer keys
     const int32_t* h_row = nullptr;         ///< optional device word, read when the block runs: h_out gets this row only, as its row 0
+    /// Optional, with device positions and no h_row: the device word that holds the last row's position.  Then only that row goes past its K,
+    /// V and indexer key (attention, experts) and h_out gets it alone, as row 0:
+    /// the bits it has among up to kRowwise rows.
+    const int32_t* last_pos = nullptr;
+    void* h_act = nullptr;                  ///< optional (draft_head_act), one row in h_out only: also its activations for the drafter's head
     DsaStateRef dsa;                        ///< the MTP block's own DSA cache
     ExpertRunner experts;                   ///< the MTP experts are one extra expert-table row (moe_ord = kMoeLayers)
 };

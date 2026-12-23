@@ -150,7 +150,7 @@ struct MtpDrafter::NanoMtp {
     int32_t* row = nullptr;     ///< [2] {a, 0}
     int32_t* ids = nullptr;     ///< [1] the head's argmax
     float* prob = nullptr;      ///< [1] its probability
-    uint16_t* emb = nullptr;    ///< [kNanoPfT][3072] bf16
+    uint16_t* emb = nullptr;    ///< [kNanoPfT][3072] of 16 bits: a picture's rows of a prompt's piece, each at its place
     uint16_t* hwin = nullptr;   ///< [max_t][3072] the round's input rows (staged from the verifier's h)
     uint16_t* hout = nullptr;   ///< [max_t][3072] row 0: the block's normed output h (a round's: of its row a), the next step's input
     float* logits = nullptr;    ///< [1][kVocab]
@@ -344,7 +344,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 
     // ---- token_embd rows this card can read (a draft step embeds the token it just picked, on the device)
     n->embd_row = w->embd.row_bytes;
-    if (n->embd_row != (size_t) kHidden / 32 * 34) return fail("mtp (nano): token_embd is not Q8_0 [262144 x 3072]");
+    if (n->embd_row != kTokenRowBytes) return fail("mtp (nano): token_embd is not Q8_0 [262144 x 3072]");
     if (shared != nullptr) {
         n->own_embd = false;
         n->embd = shared->nano_->embd;
@@ -579,19 +579,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
 
 void MtpDrafter::kv_restore(int64_t) {}   // the drafter's DSA cache is all in VRAM (no ring)
 
-bool MtpDrafter::nano_embed(const int32_t* tok_d, int T, std::string& err) {
-    NanoMtp* n = nano_;
-    strata::nano::nk::nano_embed_rows16(n->embd, n->embd_row, tok_d, T, (int) kNanoH, n->emb, cs_);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { err = std::string("mtp (nano): embedding: ") + cudaGetErrorString(e); return false; }
-    return true;
-}
-
-// the drafts' head on row 0 of hout: the HQ copy when there is one, else the trunk's Q8_0 head
-bool MtpDrafter::nano_head(std::string& err) {
+// the drafts' head on row 0 of hout: the HQ copy when there is one, else the trunk's Q8_0 head.  act_ready: the block wrote its activations too
+bool MtpDrafter::nano_head(bool act_ready, std::string& err) {
     NanoMtp* n = nano_;
     if (n->dhead != nullptr)
-        return strata::nano::draft_head_logits(cs_, n->scratch, *n->head, n->dhead, n->dhead_type, n->hout, 1, n->logits, err);
+        return strata::nano::draft_head_logits(cs_, n->scratch, *n->head, n->dhead, n->dhead_type, n->hout, 1, n->logits, err, act_ready);
     return strata::nano::head_logits(cs_, n->scratch, *n->head, n->hout, nullptr, 1, n->logits, err);
 }
 
@@ -599,26 +591,30 @@ bool MtpDrafter::nano_head(std::string& err) {
 bool MtpDrafter::nano_enqueue_round(int T, std::string& err) {
     using namespace strata::kernels;
     NanoMtp* n = nano_;
-    const MappedCopy in[3] = {{n->tok, m_tok_, T}, {n->row, m_row_, 2}, {n->pos, n->m_pos, 1}};
+    const MappedCopy in[3] = {{n->tok, m_tok_, T}, {n->row, m_row_, 3}, {n->pos, n->m_pos, 1}};
     copy_from_mapped_multi(in, 3, cs_);
-    if (!nano_embed(n->tok, T, err)) return false;
     strata::nano::MtpCtx c;
     c.stream = cs_;
     c.w = n->lw;
     c.scratch = &n->scratch;
-    c.emb = n->emb;
+    c.tok_table = n->embd;
+    c.tok = n->tok;
     c.h_in = n->hwin;
     c.h_out = n->hout;
-    if (T > 1) c.h_row = n->row;   // row a only, as row 0 (T 1: a is 0)
+    if (T > 1) {   // row a only, as row 0 (T 1: a is 0).  It is the last one unless the rejected rows are caught up too
+        if (nano_catchup_all() || T > c.kRowwise) c.h_row = n->row;
+        else c.last_pos = n->row + 2;
+    }
     c.dsa = n->dsa;
     c.experts = n->er;
+    if (n->dhead != nullptr) c.h_act = strata::nano::draft_head_act(n->scratch, *n->head);
     if (!strata::nano::mtp_block(c, T, 0, n->pos, err)) return false;
-    if (!nano_head(err)) return false;
+    if (!nano_head(c.h_act != nullptr, err)) return false;
     argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
     row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
     // draft 0 out; its token stays for step 1 (row_ + 1 holds 0: row 0 of ids), its h where it is (0 floats to copy)
-    mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, 0, cs_, n->prob, m_prob_);
-    if (force_on_) force_token(n->tok, m_force_, 0, cs_);   // chain_launch: step 1's input
+    if (force_on_) strata::nano::nk::nano_select_force(n->ids, n->prob, n->tok, m_prob_, m_out_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    else mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, 0, cs_, n->prob, m_prob_);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("mtp (nano): round: ") + cudaGetErrorString(e); return false; }
     return true;
@@ -629,22 +625,23 @@ bool MtpDrafter::nano_enqueue_step(int j, std::string& err) {
     using namespace strata::kernels;
     NanoMtp* n = nano_;
     copy_i32_from_mapped(n->pos, n->m_pos + j, 1, cs_);
-    if (!nano_embed(n->tok, 1, err)) return false;
     strata::nano::MtpCtx c;
     c.stream = cs_;
     c.w = n->lw;
     c.scratch = &n->scratch;
-    c.emb = n->emb;
+    c.tok_table = n->embd;
+    c.tok = n->tok;
     c.h_in = n->hout;
     c.h_out = n->hout;
     c.dsa = n->dsa;
     c.experts = n->er;
+    if (n->dhead != nullptr) c.h_act = strata::nano::draft_head_act(n->scratch, *n->head);
     if (!strata::nano::mtp_block(c, 1, 0, n->pos, err)) return false;
-    if (!nano_head(err)) return false;
+    if (!nano_head(c.h_act != nullptr, err)) return false;
     argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
     row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
-    mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, j, cs_, n->prob, m_prob_);
-    if (force_on_) force_token(n->tok, m_force_, j, cs_);   // chain_launch: step j+1's input
+    if (force_on_) strata::nano::nk::nano_select_force(n->ids, n->prob, n->tok, m_prob_, m_out_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    else mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, j, cs_, n->prob, m_prob_);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("mtp (nano): step: ") + cudaGetErrorString(e); return false; }
     return true;
@@ -774,6 +771,17 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const OnDevice on_device(device_);
     const NClock::time_point t0 = NClock::now();
     if (!reserve_prefill(n_rows, err)) return false;
+    // a picture's rows in place of its marker tokens' own (row t takes position cell + 1): those tokens go to the card as -1
+    const auto row_at = [&](int64_t t) -> const float* {
+        const int64_t q = cell0 + t + 1;
+        return embd_rows_ != nullptr && q < embd_rows_n_ ? embd_rows_[q] : nullptr;
+    };
+    std::vector<int32_t> marked;
+    if (embd_rows_ != nullptr) {
+        marked.assign(next_tokens, next_tokens + n_rows);
+        for (int64_t t = 0; t < n_rows; ++t) if (row_at(t) != nullptr) marked[(size_t) t] = -1;
+        next_tokens = marked.data();
+    }
     // (pageable source: the copy returns once the bytes are taken; stream order keeps an earlier async pass's tokens)
     if (cudaMemcpyAsync(n->pf_tok, next_tokens, (size_t) n_rows * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
         err = "mtp (nano) prefill: token upload failed";
@@ -788,20 +796,15 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int T = (int) std::min<int64_t>(pf_t, n_rows - c);
         NClock::time_point ta = NClock::now();
         if (tm) { (void) cudaStreamSynchronize(cs_); ta = NClock::now(); }
-        if (!nano_embed(n->pf_tok + c, T, err)) return false;
-        if (embd_rows_ != nullptr) {   // a picture's rows over the embeddings of its marker tokens (row t takes position cell + 1)
+        if (embd_rows_ != nullptr) {
             std::vector<uint16_t> pic;
             for (int t = 0; t < T;) {
-                auto row_at = [&](int k) -> const float* {
-                    const int64_t q = cell0 + c + k + 1;
-                    return q < embd_rows_n_ ? embd_rows_[q] : nullptr;
-                };
-                if (row_at(t) == nullptr) { ++t; continue; }
+                if (row_at(c + t) == nullptr) { ++t; continue; }
                 int e = t;
-                while (e < T && row_at(e) != nullptr) ++e;
+                while (e < T && row_at(c + e) != nullptr) ++e;
                 pic.resize((size_t) (e - t) * kNanoH);
                 for (int k = t; k < e; ++k) {
-                    const float* r = row_at(k);
+                    const float* r = row_at(c + k);
                     uint16_t* o = pic.data() + (size_t) (k - t) * kNanoH;
                     if (strata::nano::g_act_f16) strata::nano::act16_narrow(r, (size_t) kNanoH, o);
                     else for (int64_t j = 0; j < kNanoH; ++j) o[j] = nano_f32_to_bf16(r[j]);
@@ -820,6 +823,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         ctx.stream = cs_;
         ctx.w = n->lw;
         ctx.scratch = &n->scratch;
+        ctx.tok_table = n->embd;
+        ctx.tok = n->pf_tok + c;
         ctx.emb = n->emb;
         ctx.h_in = h + (size_t) c * kNanoH;
         ctx.h_out = nullptr;   // K/V only
@@ -864,6 +869,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     for (int j = 0; j < std::max(max_steps, 1); ++j) { ((volatile int32_t*) h_out_)[j] = -1; ((volatile float*) h_prob_)[j] = 0.0f; }
     h_row_[0] = a;
     h_row_[1] = 0;
+    h_row_[2] = (int32_t) (p + a);   // MtpCtx::last_pos
     for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const float* src = (src_R_ != nullptr) ? src_R_ : window_R_;
@@ -994,6 +1000,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         return false;
     }
     if (p + a + n_out > nano_->dsa.capacity) { err = "mtp (nano): the chain runs past the DSA cache"; return false; }
+    if (!nano_catchup_all()) T = a + 1;   // as draft(): the rejected rows' cells are written again first
     const NClock::time_point t0 = NClock::now();
     for (int t = 0; t < T; ++t) h_tok_[t] = tokens[t];
     nano_->h_pos[0] = (int32_t) p;
@@ -1002,6 +1009,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 0; j < max_t_; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+    h_row_[2] = (int32_t) (p + a);   // MtpCtx::last_pos
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
@@ -1044,7 +1052,7 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     return true;
 }
 
-// A chain's outputs arrive in the mapped words mtp_select stores behind its own fence (each -1 until its step has run, see
+// A chain's outputs arrive in the mapped words a step stores behind its own fence (each -1 until its step has run, see
 // chain_launch), so the host reads memory; the driver is asked only when nothing has come for 2 ms (a failed or lost chain).
 int MtpDrafter::chain_outputs_ready(std::string& err) {
     (void) err;   // a failed chain is reported by chain_poll
@@ -1060,8 +1068,8 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 
 int MtpDrafter::chain_poll(std::string& err) {
     if (!chain_live_) return 1;
-    // the steps run in order, so the last output says that every step's block, cache cell and head are done.  What may still be
-    // running behind it (the rest of that mtp_select, force_token) writes only the next step's inputs on this same stream.
+    // the steps run in order, so the last output says that every step's block, cache cell and head are done, and that the words of
+    // force are read (nano_select_force): what may still be running behind it touches no host memory.
     if (((volatile int32_t*) h_out_)[chain_n_ - 1] < 0) {
         const double now = nms_now();
         if (now - chain_query_ms_ < 2.0) return 0;

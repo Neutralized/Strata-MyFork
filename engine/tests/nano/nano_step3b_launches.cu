@@ -35,7 +35,7 @@ std::mt19937 rng(23);
 int bad = 0;
 std::vector<void*> held;   // the case's buffers
 
-void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); held.push_back(d); return d; }
+void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); CK(cudaDeviceSynchronize()); held.push_back(d); return d; }
 template <class T> T* up(const std::vector<T>& v) { T* d = static_cast<T*>(alloc(std::max<size_t>(1, v.size()) * sizeof(T))); if (!v.empty()) CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
 void release() { CK(cudaStreamSynchronize(st)); for (void* p : held) CK(cudaFree(p)); held.clear(); }
 
@@ -153,7 +153,8 @@ bool shown(int T) { return T == 1 || T == 3 || T == 8; }   // the lengths that a
 
 // a block's last write of the streams and the next block's first read(s)
 void streams() {
-    for (int mid = 0; mid < 2; ++mid) for (int act = 0; act < 2; ++act) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 40}) {
+    for (int mid = 0; mid < 2; ++mid) for (int act = 0; act < 2; ++act) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 40, 600, 4096}) {   // (from 40 on a prompt's call of one piece)
+        if (T > 40 && (mid != act || (T == 4096 && kind != 0))) continue;
         g_f32_mid = mid; g_act_f16 = act != 0;
         const Kind o16 = act ? HALF : BF16;
         const std::string at = label("T", T); const char* tm = mid && act && kind == 0 && shown(T) ? at.c_str() : nullptr;
@@ -223,7 +224,7 @@ void replay() {
     report();
 }
 
-// the drafter's norms and its embedding
+// the drafter's norms
 void drafter() {
     for (int act = 0; act < 2; ++act) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 40, 300}) {
         g_act_f16 = act != 0;
@@ -246,30 +247,6 @@ void drafter() {
         }
         release();
     }
-    const int R = 257; const size_t rb = (size_t) H / 32 * 34;
-    std::vector<uint8_t> tab((size_t) R * rb);
-    for (auto& x : tab) x = (uint8_t) rng();
-    for (int r = 0; r < R; ++r) for (int b = 0; b < H / 32; ++b) {   // scales: usual, fp16 denormals, 0, so large that values pass fp16's range, inf / NaN
-        uint16_t v = (uint16_t) (0x1000u + rng() % 0x1800u);
-        if (r % 5 == 1) v = (uint16_t) (rng() % 0x400u);
-        if (r % 5 == 2) v = b % 3 ? (uint16_t) (0x6000u + rng() % 0x1C00u) : (uint16_t) 0;
-        if (r % 5 == 3 && b % 7 == 0) v = b % 2 ? 0x7C00 : 0x7E00;
-        std::memcpy(&tab[(size_t) r * rb + (size_t) b * 34], &v, 2);
-        if (r % 5 == 4) for (int i = 0; i < 32; ++i) tab[(size_t) r * rb + (size_t) b * 34 + 2 + i] = i % 3 == 0 ? 0x80 : i % 3 == 1 ? 0x7F : 0;
-    }
-    const uint8_t* dt = up(tab);
-    for (int act = 0; act < 2; ++act) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 40, 4096}) for (int k = 0; k < (T < 40 ? 40 : 2); ++k) {
-        g_act_f16 = act != 0;
-        const std::string at = label("T", T); const char* tm = act && k == 0 && (shown(T) || T == 4096) ? at.c_str() : nullptr;
-        std::vector<int32_t> tok((size_t) T); for (auto& x : tok) x = (int32_t) (rng() % (unsigned) R);
-        const int32_t* d = up(tok);
-        float* f = (float*) alloc((size_t) T * H * 4); uint16_t* o = (uint16_t*) alloc((size_t) T * H * 2);
-        check("embedding rows", {out(o, (size_t) T * H * 2, act ? HALF : BF16)},
-              [&] { sk::iq_embed_rows(8, dt, rb, d, T, H, f, st); if (act) act16_rows(f, o, (int64_t) T * H, st); else sk::f32_to_bf16_bulk(f, o, (int64_t) T * H, st); },
-              [&] { nano_embed_rows16(dt, rb, d, T, H, o, st); }, tm);
-        CK(cudaStreamSynchronize(st)); CK(cudaFree(o)); CK(cudaFree(f)); CK(cudaFree((void*) d)); held.resize(held.size() - 3);
-    }
-    release();
     report();
 }
 

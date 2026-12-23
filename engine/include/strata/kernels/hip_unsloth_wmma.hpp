@@ -269,6 +269,19 @@ bool hip_unsloth_wmma_gemm_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
                                 float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                 void* stream);
 
+/// Where a product's columns go when it is stored in its final formats: ranges of d[i] columns in order, each a row-major buffer o[i]
+/// [T][d[i]] of bf16 (nearest even), of fp16 where bit i of `half` is set (nearest even, the largest finite value instead of an
+/// infinity) or of F32 where bit i of `wide` is.  col0: the product's first column among them.
+struct GemmParts {
+    void* o[6];
+    int d[6];
+    unsigned half, wide;
+    int col0;
+};
+/// The products above into parts (f16: fp16 factors, else bf16): the values and the rounding of a product to F32 converted afterwards.
+bool hip_unsloth_wmma_gemm_parts(bool f16, const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, const GemmParts& Y,
+                                 int64_t T, int64_t N, int64_t K, void* stream);
+
 /// Wave32 INT8 WMMA verify GEMM for Q8_0 weights x Q8_1 activations (T = 1..16, best for T = 8..16).
 /// Supports BOTH RDNA3 (gfx11*) and RDNA4 (gfx12*).
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,

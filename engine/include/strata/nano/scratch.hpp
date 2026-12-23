@@ -29,7 +29,7 @@ struct Scratch {
     uint16_t* deq;                        ///< bf16 dequant scratch for T > 8 GEMMs (also the GDP WY workspace); its size: scratch_bytes
     size_t deq_elems;
     // the dense linears on the Qwen4 kernels (nano_q8_linear): FP32 product rows before the bf16 rounding
-    // (min(max_T, 1024) rows of the widest N, 18528) and the q8_1 blocks of up to 8 activation rows of the widest K (12288)
+    // (min(max_T, 1024) rows of the widest N, 18528; with fp16 rows of the widest up projection, 12288) and the q8_1 blocks of up to 8 activation rows of the widest K (12288)
     float* lin_f32;
     size_t lin_f32_elems;
     uint8_t* lin_xq;
@@ -45,6 +45,7 @@ struct Scratch {
     /// f32_mid.hpp, null when it is off.  Windows of up to 8 rows: the updates of the streams [T][3072] (mixer; shared or dense; routed) and
     /// the SSM's output [T][1536]; up to kWindowMaxT rows (the commit's replay): the SSM's decay [T][24] and beta [T][72]
     float *w_mix, *w_shared, *w_routed, *w_gdp_o, *w_decay, *w_beta;
+    uint32_t* gdp_arrived;                ///< [24] nano_gdp_recurrence_norm's counters, null with them
     // FFN
     uint16_t *dense_inter, *shared_inter; ///< [T][12288], [T][4096]
     float* router_logits;                 ///< [T][512]

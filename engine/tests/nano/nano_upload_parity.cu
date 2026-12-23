@@ -2,7 +2,8 @@
 // byte for byte, both timed.
 //   rows:  a prompt call's CPU expert rows: every entry's row sent (before) against the computed ones packed and put to their places
 //          (nano_rows.cu); the rows of the card's own experts stay as they were
-//   embed: the token rows converted, sent and spread in pieces (512, 1024, 2048) against all at once (prefill.cpp nano_stage, kPiece)
+//   embed: the token rows converted, sent and spread in pieces (512, 1024, 2048) against all at once: as
+//          prefill.cpp nano_stage did before the card took the rows as Q8_0 (nano_borders_parity.cu); a picture's rows still go this way
 #include "nano_kernels.cuh"
 #include "strata/nano/act16.hpp"
 #include "strata/nano/f32_mid.hpp"
@@ -98,7 +99,7 @@ int rows() {
     return bad;
 }
 
-// prefill.cpp's conversion of a token row, verbatim
+// prefill.cpp's conversion of a token row as it was, verbatim
 float nano_half_to_float(uint16_t h) {
     const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;

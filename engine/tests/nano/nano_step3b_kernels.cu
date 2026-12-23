@@ -172,7 +172,7 @@ std::mt19937 rng(73);
 int bad = 0;
 std::vector<void*> held;   // the case's buffers
 
-void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); held.push_back(d); return d; }
+void* alloc(size_t n) { void* d; CK(cudaMalloc(&d, n)); CK(cudaMemset(d, 0, n)); CK(cudaDeviceSynchronize()); held.push_back(d); return d; }
 template <class T> T* up(const std::vector<T>& v) { T* d = static_cast<T*>(alloc(std::max<size_t>(1, v.size()) * sizeof(T))); if (!v.empty()) CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
 void release() { CK(cudaStreamSynchronize(st)); for (void* p : held) CK(cudaFree(p)); held.clear(); }
 
@@ -581,6 +581,24 @@ void products() {
         check("prompt's widest product", {out(y, (size_t) T * N * 4, F32), out(w, (size_t) N * K * 2, SCRATCH)},
               [&] { if (half) before::deq::dequant_f16(8, W, 0, N, K, w, st); else before::deq::dequant_bf16(8, W, 0, N, K, w, st); bad += !(half ? before::gemm::hip_unsloth_wmma_gemm_f16 : before::gemm::hip_unsloth_wmma_gemm_bf16)(x, K, w, K, y, T, N, K, N, 0.0f, st); },
               [&] { if (half) sk::dequant_f16(8, W, 0, N, K, w, st); else sk::dequant_bf16(8, W, 0, N, K, w, st); bad += !(half ? sk::hip_unsloth::hip_unsloth_wmma_gemm_f16 : sk::hip_unsloth::hip_unsloth_wmma_gemm_bf16)(x, K, w, K, y, T, N, K, N, 0.0f, st); }, half ? "T1100" : nullptr);
+        release();
+    }
+    // the SSM's product of a prompt with the engine's parts and scratch (1024 F32 rows before): q, k, v and the gate in 16 bits, decay and beta F32
+    for (int half = 0; half < 2; ++half) for (int kind : {0, 3}) {
+        g_act_f16 = half != 0; g_f32_mid = half;
+        const int d[6] = {3072, 9216, 4608, 1536, 24, 72}, N = 18528, K = 3072, TM = kind ? 1100 : 4096;
+        const uint8_t* W = up(q8_rows(N, K, kind != 0)); NcLinearWeight L; L.qtype = NcQuantType::Q8_0; L.raw = (uint8_t*) W; L.N = N; L.K = K;
+        bf* x = up16(gen((size_t) TM * K, 1.0f, kind), half != 0); NanoSplit6 sp{}; for (int i = 0; i < 6; ++i) { sp.d[i] = d[i]; sp.o[i] = (bf*) alloc((size_t) TM * d[i] * (i > 3 ? 4 : 2)); } sp.half = half ? 15u : 0u; sp.wide = 48u;
+        for (int slices = 1; slices < 3; ++slices) {   // (two slices of the weights: a part that begins in one and ends in the other)
+          NanoLinBufs b; b.deq_elems = (size_t) (slices == 2 ? 10001 : N) * K; b.deq = (bf*) alloc(b.deq_elems * 2); b.f32_elems = (size_t) 1024 * N; b.f32 = (float*) alloc(b.f32_elems * 4);
+          for (int T : {9, 31, 63, 1025, 1100, TM}) {
+            if (slices == 2 && T == 4096) continue;
+            std::vector<Out> os; for (int i = 0; i < 6; ++i) os.push_back(out(sp.o[i], (size_t) T * d[i] * (i > 3 ? 4 : 2), i > 3 ? F32 : half ? HALF : BF16)); os.push_back(out(b.deq, b.deq_elems * 2, SCRATCH)); os.push_back(out(b.f32, b.f32_elems * 4, SCRATCH));
+            const std::string at = label("T", T); const char* tm = at_if(half && kind == 0 && slices == 1 && T > 1000, at);
+            check("the SSM's product, in its parts", os, [&] { bad += !before::nk::nano_q8_linear(x, L, nullptr, nullptr, T, b, st, false, &sp, 0.0f); }, [&] { bad += !nano_q8_linear(x, L, nullptr, nullptr, T, b, st, false, &sp, 0.0f); }, tm);
+            CK(cudaStreamSynchronize(st));
+          }
+        }
         release();
     }
     // the dense products: the three sizes, whole tiles and tails, added to the output or not
