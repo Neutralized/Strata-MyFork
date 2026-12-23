@@ -3353,6 +3353,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 (void) vram;
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
+                L.down_by_neuron = f.down_by_neuron;
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
@@ -7327,6 +7328,8 @@ struct Verifier::NanoWin {
         const uint32_t ring = (uint32_t) n.cur_ring;
         const int64_t ne = (int64_t) c.T * kNanoK;
         const size_t ub = (size_t) strata::core::kNanoUpBytes;
+        const NanoDown form = strata::kernels::cpu::expert_layout().down_by_neuron ? NanoDown::Neuron : NanoDown::Rows;   // of the slots and of RAM alike
+        bool known = true;
         // 1. the VRAM cache hits the pool published (groups [0, counts[0]), one expert blob [up | down] each); at most one group a
         // routed entry, so the launch covers this window's ne entries, not the widest window's
         wstamp_tag(110, (cudaStream_t) st);
@@ -7338,8 +7341,8 @@ struct Verifier::NanoWin {
             copy_i32_from_mapped(n.plan_d, n.plan_m, n.plan_i32, st);
         }
         wstamp_tag(111, (cudaStream_t) st);
-        nano_mxfp4_grouped(n.ptr_d, nullptr, ub, n.start_d, n.counts_d, n.tok_d, n.dst_d, ne, c.latent_in, n.inter,
-                           n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
+        known = nano_mxfp4_grouped(n.ptr_d, nullptr, ub, n.start_d, n.counts_d, n.tok_d, n.dst_d, ne, c.latent_in, n.inter,
+                           n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st, form);
         // 2. the PCIe share (groups [0, counts[2]) of ptr2/start2): DMA'd into staging (mode 0), read in place from the
         // mapped arena (mode 1), or staged by a copy kernel here (mode 2)
         wstamp_tag(112, (cudaStream_t) st);
@@ -7353,9 +7356,10 @@ struct Verifier::NanoWin {
                 fetch_blobs(n.ptr2_d, n.counts_d + 2, n.staging, bb, (int) kStagingBlobs, st);
                 rebase_ptrs(n.ptr2_d, n.counts_d + 2, n.staging, bb, st);
             }
-            nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, ne, c.latent_in,
-                               n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st);
+            known = known && nano_mxfp4_grouped(n.ptr2_d, nullptr, ub, n.start2_d, n.counts_d + 2, n.tok_d, n.dst_d, ne, c.latent_in,
+                               n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st, form);
         }
+        if (!known) { err = "verify (nano): no kernel for expert blobs with the down weights by neuron"; return false; }
         // 3. the CPU's rows (the GPU's own rows dst[0, counts[1]) zeroed), then the GPU's rows added (0 + hit: exact)
         wstamp_tag(114, (cudaStream_t) st);
         if (fuse) {   // one launch; tag 115 then ends the wait and the rows together

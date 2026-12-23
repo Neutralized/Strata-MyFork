@@ -216,6 +216,9 @@ public:
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
+    /// The form of the down half of every blob this source hands out or copies (ExpertLayout::down_by_neuron as it was at
+    /// `open`).  Who gives blobs to a kernel compares it with the form the kernel is told.
+    virtual bool down_by_neuron() const { return false; }
     /// `blob` for an expert the source holds in RAM, uncounted (null: ask `blob`); the caller reports how many it took this
     /// way with `note_ram_reads`, once a layer instead of a locked addition per expert.
     virtual const uint8_t* ram_blob(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
@@ -797,6 +800,7 @@ public:
     void set_extra_drop_files(std::vector<std::string> paths) { extra_drop_files_ = std::move(paths); }
     /// Whether the experts are read from the GGUF shards in place (no experts.bin).
     bool gguf_mode() const { return !role_ptr_.empty(); }
+    bool down_by_neuron() const override { return by_neuron_; }
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open
     /// as a fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -1211,6 +1215,7 @@ private:
     std::vector<Map> maps_;
     std::vector<const uint8_t*> role_ptr_;    ///< 3 x n_layers: gate / up / down of the layer's expert 0
     std::vector<uint64_t> role_bytes_;        ///< 3 x n_layers: bytes per expert of that role
+    bool by_neuron_ = false;                  ///< down_by_neuron: the reads permute the down role (role_to_blob)
     // the blobs assembled for `blob()`: a small pool of buffers, one per recent (layer, expert).  A buffer is
     // reused only once `kStageAge` layer changes have passed since its blob was last asked for, so a pointer holds
     // through the layer it was asked in and the next ones (the pool computes a layer's misses before the next).
@@ -1405,6 +1410,7 @@ public:
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
+    bool down_by_neuron() const override { return by_neuron_; }
     /// `blob` without the read counter: a pure pointer into the arena, safe from another thread (the async adaptive
     /// tier's job thread)
     const uint8_t* blob_at(int64_t layer, int64_t expert) const;
@@ -1473,6 +1479,7 @@ private:
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;
     int64_t n_expert_ = 0;
+    bool by_neuron_ = false;
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)
     std::string note_;
     std::string ram_warning_;
@@ -1505,6 +1512,12 @@ private:
 /// gate/up/down at its recorded (file, offset) must be that tensor (`blk.L.ffn_<role>_exps.weight`), of the
 /// layout's type and dimensions, and inside the file.  `native` is the --native shard (see set_gguf).
 bool check_experts_gguf(const std::string& native, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
+/// One role's bytes from a file (`src`, the GGUF's) to their place in a blob, in the form `f` names: the down role is permuted when
+/// `f.down_by_neuron`, all else copied.  Not in place.  False: a weight of a permuted matrix is not finite, which that form cannot
+/// compute as the GGUF's rows do (mxfp4_scales_finite); said once on stderr with its layer and expert, and the blob must not be used.
+bool role_to_blob(const strata::kernels::cpu::NativeFmt& f, int64_t expert, int role, uint8_t* dst, const uint8_t* src, uint64_t n);
+/// That has happened, so a start must end instead of trying another way to load the experts.
+bool expert_refused();
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
 /// *ready > l + 1 (an arena that is still being registered).

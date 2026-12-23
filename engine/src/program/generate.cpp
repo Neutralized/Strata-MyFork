@@ -104,6 +104,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/nano_experts.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -5824,6 +5825,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-nano: %s\n", err.c_str());
             return 1;
         }
+        // The experts' down weights by neuron, in RAM and on the cards, where the cards have the kernels: only the neurons that are not 0
+        // are read then.  The sources permute them while they read the GGUF; an experts.bin in the pack has rows, so it keeps them.
+        if (std::string why; strata::kernels::nano_down_by_neuron_supported(strata::nano::kExpertFF, (int) strata::nano::kLatent) &&
+                             !std::filesystem::exists(o.pack + "/experts.bin") &&
+                             !strata::kernels::cpu::expert_layout_set_down_by_neuron(why))
+            std::fprintf(stderr, "strata-nano: the experts stay as the GGUF has them: %s\n", why.c_str());
+        std::fprintf(stderr, "strata-nano: experts' down weights: %s\n", strata::kernels::cpu::expert_layout().down_by_neuron ? "by neuron" : "by row");
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported down type used to exit from inside the first verify window, and
         // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
@@ -9730,6 +9738,10 @@ int main(int argc, char** argv) {
         srcp = &arena_src;
     }
     }   // the arena / file pass loop (#4846)
+    if (srcp != nullptr && srcp->down_by_neuron() != strata::kernels::cpu::expert_layout().down_by_neuron) {
+        std::fprintf(stderr, "strata generate: the experts were not loaded in the form of the expert table (down weights by neuron or as rows)\n");
+        return 1;
+    }
     // The picture reader's room in the resident RAM mode (strata/core/reader_room.hpp): there the cache refuses the server's VRAM
     // command, so an on-demand reader keeps its room in the reserve, as before the reader went on demand.  Decided here, once, before
     // the cache is sized; the mode is not entered later.
@@ -12890,6 +12902,10 @@ int main(int argc, char** argv) {
         }
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
+        if (!resident_ok && strata::core::expert_refused()) {   // no lack of RAM: the same weights would fail every other way of reading them
+            std::fprintf(stderr, "strata generate: the start ends: the expert named above cannot be used\n");
+            return 1;
+        }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
         if (uma_cap_applied && resident_ok && src.resident_bytes() + (16ull << 20) >= uma_cap) {

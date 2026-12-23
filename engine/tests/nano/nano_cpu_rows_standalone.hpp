@@ -23,4 +23,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* b, const void* const* h
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* b, const void* const* h, int nt, float* const* out, int r0, int r1) {
     mx::nano_down_rows<NativeArithmetic::WindowInvariant>(f, b, h, nt, out, r0, r1);
 }
+void native_active(const NativeFmt& f, const void* const* h, int nt, NativeActive& a) { mx::nano_active(f, h, nt, a); }
+void native_down_rows_active(const NativeFmt& f, const uint8_t* b, const void* const* h, int nt, const NativeActive& a, NativeArithmetic ar, float* const* out, int r0, int r1) {
+    mx::nano_down_rows_active(f, b, h, nt, a, ar == NativeArithmetic::Default, out, r0, r1);
+}
 }  // namespace strata::kernels::cpu

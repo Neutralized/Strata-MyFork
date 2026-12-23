@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "strata/core/geometry.hpp"
 
@@ -57,6 +58,9 @@ struct NativeFmt {
     /// Nano MXFP4: the down rows read the F32 intermediate as it is (h_bytes = n_ff floats).  The pool hands its
     /// own ff rows to native_down_rows instead of quantizing them into its hq buffers (which are sized for int8).
     bool h_f32 = false;
+    /// MXFP4 down rows stored by neuron (mxfp4_by_neuron.hpp) instead of as in the GGUF: the form of every blob behind
+    /// `down_off`, of the same size.  Set for a whole layout at once, see ExpertLayout::down_by_neuron.
+    bool down_by_neuron = false;
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
@@ -94,6 +98,20 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 /// arithmetic rule as native_gu_rows; the router weight is applied by the caller.
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
+
+/// Nano, down rows by neuron (f.down_by_neuron): the neurons of one expert that are not 0 for at least one of nt <= MAXT tokens, in the
+/// order the rows add them, with their values.  Found once an expert, read by every task of its down rows.
+struct NativeActive {
+    int n = 0, nt = 0;
+    std::vector<uint32_t> col;   ///< neuron | (neurons of the same block and lane still to come) << 16
+    std::vector<float> a;        ///< nt values a neuron
+};
+void native_active(const NativeFmt& f, const void* const* hq, int nt, NativeActive& active);
+/// native_down_rows (or its invariant form) by neuron: `active` = native_active's answer for the same f, hq and nt.  The bits are those of
+/// the GGUF's rows (finite weights; a sum that underflowed to -0 may keep its sign).  Any r0, r1; multiples of 32 waste no work.
+/// native_down_rows itself takes f.down_by_neuron too and then looks for the active neurons at every call.
+void native_down_rows_active(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, const NativeActive& active,
+                             NativeArithmetic arithmetic, float* const* out, int r0, int r1);
 
 /// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
 /// Kernels that already satisfy this contract retain their grouped execution.

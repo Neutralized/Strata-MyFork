@@ -34,6 +34,10 @@ struct ExpertLayout {
     /// (fmt.up_off = 0).  A row whose layer has no routed experts (dense / no-FFN layers) has bytes 0 and empty spans.
     int n_roles = 3;
     std::vector<uint8_t> has_experts;     ///< per layer: 1 = routed experts (Nano: the 28 MoE layers and the MTP row)
+    /// The down half of EVERY blob an ExpertSource hands out is stored by neuron (mxfp4_by_neuron.hpp), so in RAM, in the
+    /// cards' slots and on the way between them; `fmt[l].down_by_neuron` says the same.  The files keep the GGUF's rows:
+    /// the sources permute while they read.  The drafter's own expert tables are not blobs of this layout.
+    bool down_by_neuron = false;
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
@@ -117,6 +121,9 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// holds the MTP block's experts (41 rows).  Offsets / files point into the GGUF files for
 /// FileExpertSource::open_gguf (files are names beside `trunk_shard`).  Sets the process-wide layout.
 bool expert_layout_load_nano(const std::string& trunk_shard, const std::string& mtp_path, std::string& err);
+/// Before any ExpertSource opens: every blob of the process-wide layout has its down half by neuron from here on.
+/// Refused (err) for a layout that is not gate-less MXFP4 read from the GGUF.
+bool expert_layout_set_down_by_neuron(std::string& err);
 /// The table as text (one line per row), for the load-only start.
 std::string expert_layout_describe(const ExpertLayout& L);
 

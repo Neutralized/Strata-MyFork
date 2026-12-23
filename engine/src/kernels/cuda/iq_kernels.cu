@@ -7160,9 +7160,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // unweighted row; the inter rows go to `scratch` as bf16 [cap_entries][n_ff].  One block row per group (grid_groups
         // is not used: the call's results never depended on it)
         (void) grid_groups;
-        nano_mxfp4_grouped(grp_ptr, nullptr, L.down_off, grp_start, n_groups, ent_tok, ent_dst,
+        if (L.down_by_neuron < 0) { std::fprintf(stderr, "native_expert_grouped: the form of the MXFP4 down weights is not given\n"); std::exit(1); }
+        if (!nano_mxfp4_grouped(grp_ptr, nullptr, L.down_off, grp_start, n_groups, ent_tok, ent_dst,
                            cap_groups, (const uint16_t*) x_q8_1,
-                           (uint16_t*) scratch, out, (int) L.n_embd, (int) L.n_ff, (int) L.n_embd, 16.0f, stream);
+                           (uint16_t*) scratch, out, (int) L.n_embd, (int) L.n_ff, (int) L.n_embd, 16.0f, stream,
+                                L.down_by_neuron != 0 ? NanoDown::Neuron : NanoDown::Rows)) {
+            std::fprintf(stderr, "native_expert_grouped: no kernel for MXFP4 down weights by neuron\n");
+            std::exit(1);
+        }
         return;
     }
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }

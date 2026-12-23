@@ -27,10 +27,20 @@ inline constexpr size_t mxfp4_row_bytes(int64_t n) { return (size_t) (n / 32) * 
 /// [grp_start[g], grp_start[g + 1]) read bf16 row ent_tok[e] of x ([*][n_in], 16-byte aligned) and write F32 row
 /// ent_dst[e] of `out` ([*][n_out]), the expert's UNWEIGHTED output.  `inter` is bf16 scratch [cap_entries][n_ff]
 /// (row = entry index e).  n_in, n_ff multiples of 256 / 32; n_ff % 16 == 0, n_out % 4 == 0.  Enqueue only.
-void nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
+/// `down` names the form of the down weights behind the pointers, which every caller must know: GGUF rows, or by neuron
+/// (mxfp4_by_neuron.hpp; the same bits).  False, nothing launched: this build or shape has no kernel by neuron.
+enum class NanoDown { Rows, Neuron };
+bool nano_down_by_neuron_supported(int n_ff, int n_out);
+bool nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
                         int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
-                        float clamp, void* stream);
+                        float clamp, void* stream, NanoDown down);
+
+/// The down half of nano_mxfp4_grouped alone, on the prompt's kernel (wmma below, gfx12 only) or the window's (scalar), with the weights at
+/// grp_down[g] as GGUF rows or by neuron (mxfp4_by_neuron.hpp; finite weights): the same bits from both forms.  By neuron needs n_out % 128
+/// == 0 and, in the window's kernel, n_ff a multiple of 1024 up to 8192.  False: this build or card has no such kernel, or a launch failed.
+bool nano_mxfp4_down(bool prompt, bool by_neuron, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_dst, int64_t cap_groups, const uint16_t* inter, float* out, int n_ff, int n_out, void* stream);
 
 /// The kernel paths behind nano_mxfp4_grouped (same contract; the fast ones on HIP gfx1200/gfx1201 only, else scalar):
 ///  scalar     = the exact UP arithmetic above: the decode path (T <= 8: groups of 1-2 entries, bandwidth-bound; as fast as
@@ -53,10 +63,10 @@ inline constexpr int kNanoWmmaMinGroups = 81;
 int nano_experts_path_for(int64_t cap_groups, int n_in, int n_ff, int n_out);
 /// nano_mxfp4_grouped on a given path (nano_experts_path_for's answer for this shape): the parts of a round launched one after the
 /// other all take the whole round's, so every row gets the bits of one launch.
-void nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
+bool nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
                            int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
-                           float clamp, void* stream);
+                           float clamp, void* stream, NanoDown down);
 /// Tests / A-B: force a path (kNanoPathAuto = the rule above); a fast path still needs gfx12 and the shapes.
 void nano_experts_force_path(int path);
 /// Tests: 0 = both kernels, 1 = the fast paths' up kernel only, 2 = their down kernel only (timing split).

@@ -11098,6 +11098,12 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     {
         std::string fe;
         p.fmt_ok = strata::kernels::cpu::native_fmt(strata::nano::kGgufMxfp4, strata::nano::kGgufMxfp4, kNIo, kExpertFF, p.fmt, fe);
+        p.fmt.down_by_neuron = strata::kernels::cpu::expert_layout().down_by_neuron;
+        if (src != nullptr && src->down_by_neuron() != p.fmt.down_by_neuron) {
+            err = "prefill (nano): the expert source's blobs do not have the form of the expert table (down weights by neuron or as rows)";
+            nano_free();
+            return false;
+        }
     }
     arm_cpu_share(cpu_pool_ != nullptr);
     std::fprintf(stderr, "strata prefill (nano): prompt path on CUDA%d, blocks %lld..%lld: chunk %lld, %d staging slots (%.2f GiB%s), "
@@ -11618,15 +11624,17 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
     // the groups whose blobs are on the card run while the host waits for the others, on the path of all groups in front of round 1
     const int path0 = strata::kernels::nano_experts_path_for(n.round_g0[1], (int) kNIo, strata::nano::kExpertFF, (int) kNIo);
     auto launch = [&](int path, int32_t g0, int32_t ng, const int32_t* count) {
-        strata::kernels::nano_mxfp4_grouped_on(path, n.gptr_d + g0, nullptr, (size_t) strata::core::kNanoUpBytes, n.gstart_d + g0, count,
+        return strata::kernels::nano_mxfp4_grouped_on(path, n.gptr_d + g0, nullptr, (size_t) strata::core::kNanoUpBytes, n.gstart_d + g0, count,
                                                n.etok_d, n.edst_d, ng, c.latent_in, n.inter, n.parts, (int) kNIo, strata::nano::kExpertFF,
-                                               (int) kNIo, strata::nano::kClamp, st);
+                                               (int) kNIo, strata::nano::kClamp, st,
+                                               n.fmt.down_by_neuron ? strata::kernels::NanoDown::Neuron : strata::kernels::NanoDown::Rows);
     };
+    const char* const no_kernel = "prefill (nano): no kernel for expert blobs with the down weights by neuron";
     if (n.round_g0[0] > 0) {
         NanoWaitClock& wc = NanoWaitClock::of(n.device);
         std::array<cudaEvent_t, 3>* tm = wc.on ? wc.next() : nullptr;
         if (tm != nullptr) { (void) cudaEventRecord((*tm)[0], st); (void) cudaEventRecord((*tm)[1], st); }
-        launch(path0, 0, n.round_g0[0], n.gcount_d + n.n_rounds);
+        if (!launch(path0, 0, n.round_g0[0], n.gcount_d + n.n_rounds)) { err = no_kernel; ok = false; }
         if (tm != nullptr) (void) cudaEventRecord((*tm)[2], st);
         // the AMD runtime on Windows keeps a launch until something asks for it: the event sends it now, before the host waits below
         if (cudaEventRecord(n.ev_early, st) != cudaSuccess) { err = "prefill (nano): the event behind the card's experts failed"; ok = false; }
@@ -11682,7 +11690,10 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
         if (tm != nullptr) (void) cudaEventRecord((*tm)[1], st);
         nst.stamp(NanoStamp::kFKern, st);
         const int32_t g0 = n.round_g0[(size_t) r], ng = n.round_g0[(size_t) r + 1] - g0;
-        if (ng > 0) launch(r == 0 ? path0 : strata::kernels::nano_experts_path_for(ng, (int) kNIo, strata::nano::kExpertFF, (int) kNIo), g0, ng, n.gcount_d + r);
+        if (ng > 0 && !launch(r == 0 ? path0 : strata::kernels::nano_experts_path_for(ng, (int) kNIo, strata::nano::kExpertFF, (int) kNIo), g0, ng, n.gcount_d + r)) {
+            err = no_kernel;
+            return false;
+        }
         if (tm != nullptr) (void) cudaEventRecord((*tm)[2], st);
     }
     strata::kernels::nano_expert_combine(n.parts, c.weights, c.latent_out, (int) T, kNK, (int) kNIo, st);

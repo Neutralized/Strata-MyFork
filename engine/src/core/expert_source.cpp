@@ -12,6 +12,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/mxfp4_by_neuron.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
@@ -1614,8 +1615,13 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         layer_offsets_ = std::move(layer_offsets);
         layer_blob_bytes_ = std::move(layer_blob_bytes);
         if (!open_gguf(err)) { close(); return false; }
+        by_neuron_ = layout.down_by_neuron;
         record_inputs(path, gguf_, layout, true);
         return true;
+    }
+    if (layout.down_by_neuron) {   // its blobs are handed out where the file maps them
+        err = "FileExpertSource: " + path + " holds the down weights as rows; by neuron they are read from the GGUF only";
+        return false;
     }
 
 #if defined(_WIN32)
@@ -1840,6 +1846,22 @@ bool ExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uin
     return true;
 }
 
+static std::atomic<bool> g_expert_refused{false};
+bool expert_refused() { return g_expert_refused.load(std::memory_order_acquire); }
+
+bool role_to_blob(const strata::kernels::cpu::NativeFmt& f, int64_t expert, int role, uint8_t* dst, const uint8_t* src, uint64_t n) {
+    if (role != 2 || !f.down_by_neuron) {
+        std::memcpy(dst, src, (size_t) n);
+        return true;
+    }
+    strata::kernels::mxfp4_to_neuron(src, dst, f.n_embd, f.n_ff);
+    if (strata::kernels::mxfp4_neuron_scales_finite(dst, f.n_embd, f.n_ff)) return true;
+    if (!g_expert_refused.exchange(true, std::memory_order_acq_rel))
+        std::fprintf(stderr, "strata: layer %d, expert %lld has weights that are not finite (a block scale above %d): the experts' down weights "
+                             "cannot be used by neuron\n", f.layer, (long long) expert, strata::kernels::kMxfp4MaxFiniteScale);
+    return false;
+}
+
 // ================================ CS-T: THE GGUF SHARDS IN PLACE ================================
 //
 // A native pack without experts.bin: every file native_experts.txt names is mapped (MapViewOfFile / mmap, no
@@ -1941,7 +1963,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         direct_fallbacks_.fetch_add(1, std::memory_order_relaxed);
     }
 #if defined(__linux__)
-    if (io_pf_ || io_stats_) {   // count what the page cache holds; with io prefetch, read what it does not with pread
+    if ((io_pf_ || io_stats_) && !by_neuron_) {   // count what the page cache holds; with io prefetch, read what it does not with pread
         Span sp[3];
         const int ns = spans(layer, expert, sp);
         for (int i = 0; i < ns; ++i) {
@@ -1975,7 +1997,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         for (int r = kRoleFirst; r < kRoleEnd; ++r) {
             const size_t i = (size_t) (3 * layer + r);
             const uint64_t per = role_bytes_[i];
-            std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
+            if (!role_to_blob(strata::kernels::cpu::expert_layout().fmt[(size_t) layer], expert, r, dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), per)) return false;
             at += per;
         }
         return true;
@@ -2090,6 +2112,13 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
             return;
         }
         const uint8_t* a = dst + at;
+        thread_local std::vector<uint8_t> rows;
+        if (by_neuron_ && r == 2) {   // the file's order again: no two matrices give the same bytes
+            const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
+            rows.resize((size_t) per);
+            strata::kernels::mxfp4_from_neuron(a, rows.data(), f.n_embd, f.n_ff);
+            a = rows.data();
+        }
         for (uint64_t k = 0; k < per; ++k) {
             if (a[k] != tmp[k]) {
                 verify_bad_n_.fetch_add(1, std::memory_order_relaxed);
@@ -2531,7 +2560,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
     // the mapping (its three tensors' rows), not assembled into a stage buffer first.  Decided here, before the lock.
     zc_keys_.clear();
     std::vector<char> zc_ok;
-    if (zc && !role_ptr_.empty() && !unmapped_ && direct_.empty() && strata::kernels::cpu::expert_layout().native &&
+    if (zc && !by_neuron_ && !role_ptr_.empty() && !unmapped_ && direct_.empty() && strata::kernels::cpu::expert_layout().native &&   // (the mapping has the GGUF's rows)
         strata::kernels::cpu::expert_layout().fmt[(size_t) layer].tail_off == 0) {
         zc_ok.assign((size_t) n, 0);
         for (int64_t i = 0; i < n; ++i) {
@@ -2678,6 +2707,7 @@ int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int
 }
 
 bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p) {
+    if (by_neuron_) return false;
     const int64_t key = layer * n_expert_ + expert;
     if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
     for (int r = kRoleFirst; r < kRoleEnd; ++r) {
@@ -3058,7 +3088,7 @@ bool FileExpertSource::drop_mapping_verified(std::string& why) {
         for (int r = kRoleFirst; r < kRoleEnd; ++r) {
             const size_t i = (size_t) (3 * kFirstExpertRow + r);
             const uint64_t per = role_bytes_[i];
-            std::memcpy(ref.data() + at, role_ptr_[i], (size_t) per);
+            if (!role_to_blob(strata::kernels::cpu::expert_layout().fmt[(size_t) kFirstExpertRow], 0, r, ref.data() + at, role_ptr_[i], per)) { why = "the first blob cannot be used"; return false; }
             at += per;
         }
     } else {
@@ -3096,7 +3126,7 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
         for (int r = kRoleFirst; r < kRoleEnd; ++r) {
             const size_t i = (size_t) (3 * kFirstExpertRow + r);
             const uint64_t per = role_bytes_[i];
-            std::memcpy(ref.data() + at, role_ptr_[i], (size_t) per);
+            if (!role_to_blob(strata::kernels::cpu::expert_layout().fmt[(size_t) kFirstExpertRow], 0, r, ref.data() + at, role_ptr_[i], per)) { why = "the first blob cannot be used"; return false; }
             at += per;
         }
     } else {
@@ -3270,7 +3300,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     // windows less than kGap apart (the same role of nearby experts) are merged into requests of up to kMerge bytes.
     constexpr uint64_t kGap = 1ull << 20, kMerge = 32ull << 20;
     const uint64_t kSector = direct_sector_ >= 4096 ? direct_sector_ : 4096ull;
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
+    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; int64_t e; int role; const strata::kernels::cpu::NativeFmt* fmt; };
     struct Req { HANDLE h; uint64_t a0, size, pos; };
     // this thread's aligned buffer and events, kept for its next batch
     struct Scratch {
@@ -3296,7 +3326,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
             const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
+            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, f.e, -1, nullptr});
             continue;
         }
         uint64_t at = 0;
@@ -3306,7 +3336,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
+            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, f.e, r, by_neuron_ ? &strata::kernels::cpu::expert_layout().fmt[(size_t) f.layer] : nullptr});
             at += per;
         }
     }
@@ -3377,7 +3407,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Window& x = sc.win[sc.order[w]];
             // a request may run past the end of the file: only the role's own bytes have to arrive
             if ((uint64_t) got[q] < x.in_req + x.skip + x.n) ok = false;
-            else std::memcpy(x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, (size_t) x.n);
+            else if (x.fmt == nullptr) std::memcpy(x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, (size_t) x.n);
+            else ok = role_to_blob(*x.fmt, x.e, x.role, x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, x.n);
         }
     }
     return ok && w == sc.order.size();
@@ -3389,7 +3420,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     // own context and aligned buffer, kept for its next batch, so concurrent batches never see each other's events.
     constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
     constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
+    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; int64_t e; int role; const strata::kernels::cpu::NativeFmt* fmt; };
     struct Req { int fd; uint64_t a0, size, pos; };
     struct Scratch {
         uint8_t* buf = nullptr;
@@ -3420,7 +3451,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
             const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
+            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0, f.e, -1, nullptr});
             continue;
         }
         uint64_t at = 0;
@@ -3430,7 +3461,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
+            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0, f.e, r, by_neuron_ ? &strata::kernels::cpu::expert_layout().fmt[(size_t) f.layer] : nullptr});
             at += per;
         }
     }
@@ -3520,7 +3551,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     for (const Window& x : sc.win) {
         // a request may run past the end of the file: only the role's own bytes have to arrive
         if (sc.got[x.req] < 0 || (uint64_t) sc.got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+        if (x.fmt == nullptr) std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
+        else if (!role_to_blob(*x.fmt, x.e, x.role, x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, x.n)) return false;
     }
     return true;
 #else
@@ -5526,8 +5558,8 @@ int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     // the GGUF mapped in place only (three tensors per expert); the RAM copy, an exchange override, the unbuffered
     // reads, a closed mapping and the I/O prefetch (STRATA_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
     // of the mapping would fault in one page at a time) keep going through blob(), which knows them
-    if (role_ptr_.empty() || !direct_.empty() || io_pf_ || unmapped_ || base_ == nullptr || layer < 0 || expert < 0 ||
-        layer >= n_layers_ || expert >= n_expert_)
+    if (role_ptr_.empty() || by_neuron_ || !direct_.empty() || io_pf_ || unmapped_ || base_ == nullptr || layer < 0 || expert < 0 ||
+        layer >= n_layers_ || expert >= n_expert_)   // (by neuron: the file's bytes are not the blob's)
         return 0;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (complement_ready_ && (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) return 0;
@@ -5857,7 +5889,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
-    const NativeFmt& nfmt = nano_fmt;
+    if (native && d.src->down_by_neuron() != lay.down_by_neuron) {
+        d.failed = true;
+        d.fail = "the expert source's blobs do not have the form of the expert table (down weights by neuron or as rows)";
+        d.fail_layer = d.layers;
+        return;
+    }
+    NativeFmt nfmt = nano_fmt;
+    nfmt.down_by_neuron = lay.down_by_neuron;
     if (native && d.nact_multi.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
         d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
@@ -6584,6 +6623,7 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
     hash_u64(h, lay.total);
     hash_u64(h, lay.max_blob);
     hash_u64(h, lay.native ? 1 : 0);
+    if (lay.down_by_neuron) hash_text(h, "down by neuron");   // the arena another engine shares holds that form
 
     const std::filesystem::path pack(pack_dir);
     for (const char* name : {"manifest.json", "index.txt", "native_experts.txt"}) {
@@ -6789,7 +6829,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint8_t* q = buf + (src + done - a0);
                         for (uint64_t k = 0; k < n / per[r]; ++k) {
                             const uint64_t e = done / per[r] + k;
-                            std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], q + k * per[r], (size_t) per[r]);
+                            if (!role_to_blob(fm, (int64_t) e, r, dst + dst_blob(l, (int64_t) e) + at[r], q + k * per[r], per[r])) fail("an expert of layer " + std::to_string(l) + " is refused");
                         }
                     }
                 }
@@ -6855,7 +6895,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     if (std::fread(buf.data(), 1, (size_t) n, f) != (size_t) n) { bad = true; return; }
                     for (uint64_t k = 0; k < n / per[r]; ++k) {
                         const uint64_t e = done / per[r] + k;
-                        std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
+                        if (!role_to_blob(fm, (int64_t) e, r, dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], per[r])) { bad = true; return; }
                     }
                 }
             }
@@ -6894,6 +6934,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 
     // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
     const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
+    if (lay.down_by_neuron && !from_gguf) {
+        err = "ArenaExpertSource: " + path + " holds the down weights as rows; by neuron they are read from the GGUF only";
+        return false;
+    }
+    by_neuron_ = lay.down_by_neuron;
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
     if (from_gguf) {
@@ -6926,7 +6971,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #if defined(_WIN32)
     static const bool arena_mmap = false;   // POSIX mmap/madvise: Linux only for now
 #else
-    static const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v && v[0] == '1'; }();
+    static const bool mmap_asked = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v && v[0] == '1'; }();
+    const bool arena_mmap = mmap_asked && !by_neuron_;   // (an experts.bin has the GGUF's rows)
     if (arena_mmap) {
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;

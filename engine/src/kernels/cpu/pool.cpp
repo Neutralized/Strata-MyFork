@@ -1390,7 +1390,9 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     } else {
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = nfmt->h_f32 ? (const void*) sb.ff[t] : (const void*) sb.hq[t];   // Nano: F32 ff rows
-        if (narithmetic_ == NativeArithmetic::WindowInvariant)
+        if (nfmt->down_by_neuron)
+            native_down_rows_active(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, active_[(size_t) e], narithmetic_, mjobs_[e].out, r0, r1);
+        else if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
         else
             native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
@@ -1529,8 +1531,12 @@ void ExpertPool::dep_task(int i) {
     while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
+    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+    const void* hq[MAXT];
+    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = nfmt->h_f32 ? (const void*) sb.ff[t] : (const void*) sb.hq[t];   // Nano: F32 ff rows
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        if (!f.h_f32)   // Nano: the down rows read the F32 ff rows, nothing to quantize
+        if (nfmt->down_by_neuron) native_active(*nfmt, hq, mjobs_[e].nt, active_[(size_t) e]);
+        else if (!f.h_f32)   // Nano: the down rows read the F32 ff rows, nothing to quantize
             for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
     } else {
@@ -1538,10 +1544,9 @@ void ExpertPool::dep_task(int i) {
     }
     const int h = (int) f.n_embd;
     const int r0 = row_cut(h, dep_k_dn_, p), r1 = row_cut(h, dep_k_dn_, p + 1);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
-    const void* hq[MAXT];
-    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = nfmt->h_f32 ? (const void*) sb.ff[t] : (const void*) sb.hq[t];   // Nano: F32 ff rows
-    if (narithmetic_ == NativeArithmetic::WindowInvariant)
+    if (nfmt->down_by_neuron)
+        native_down_rows_active(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, active_[(size_t) e], narithmetic_, mjobs_[e].out, r0, r1);
+    else if (narithmetic_ == NativeArithmetic::WindowInvariant)
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
@@ -1653,6 +1658,12 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     const int64_t t0 = strata::platform::tick_ns();
+    for (int e = 0; e < n; ++e)
+        if (jobs[e].fmt != nullptr && jobs[e].fmt->down_by_neuron != f.down_by_neuron) {
+            std::fprintf(stderr, "strata: the expert pool got blobs of two forms in one call (down weights by neuron and as rows)\n");
+            std::abort();
+        }
+    if (f.down_by_neuron && active_.empty()) active_.resize((size_t) kMaxSplitMulti);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
@@ -1665,6 +1676,11 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dep_nb_ = nb;
             dep_k_gu_ = row_cut_tasks((int) f.n_ff, (std::max)(1, (per_phase + nb - 1) / nb));
             dep_k_dn_ = row_cut_tasks((int) f.n_embd, (std::max)(1, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
+            if (f.down_by_neuron) {
+                int nt = 0;
+                for (int e = 0; e < nb; ++e) nt = (std::max)(nt, mjobs_[e].nt);
+                dep_k_dn_ = neuron_cut_tasks((int) f.n_embd, nb, nt);
+            }
             for (int e = 0; e < nb; ++e) {
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
@@ -1680,6 +1696,11 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();
+        for (int e = 0; e < nb && f.down_by_neuron; ++e) {
+            const void* hq[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = split_multi_[(size_t) e].ff[t];
+            native_active(f, hq, mjobs_[e].nt, active_[(size_t) e]);
+        }
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
@@ -1830,7 +1851,7 @@ void ExpertPool::prefetch_task(int j) {
         if (b == nullptr) continue;
         if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
         if (!touch(b + f.up_off + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
-        if (!touch(b + f.down_off + (size_t) d0 * f.d_row, (size_t) (d1 - d0) * f.d_row)) break;
+        if (!touch(b + f.down_off + (size_t) d0 * f.d_row, (size_t) (d1 - d0) * f.d_row)) break;   // (by neuron: an equal share of the bytes, for the shared L3)
     }
     pf_sink_.fetch_add(acc & 1, std::memory_order_relaxed);
 }

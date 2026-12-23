@@ -1,5 +1,5 @@
 // tests/nano/nano_bits_parity.cu - NemoChonk-Nano kernels that replace another one with the same bits: both run on the same random
-// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 or pass2, borders, drafter, moe, shorthead alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
+// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 or pass2, borders, drafter, moe, shorthead, byneuron alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 //   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
@@ -13,6 +13,7 @@
 //   step3kernels, step3probe: the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
 //   pass2:  kernels that compute the same with less work, against the ones before, and the time of both (nano_pass2_*.cu)
 //   shorthead: the drafter's head over some rows only, against the whole one: bits, pick, probability, time (nano_short_head_parity.cu)
+//   byneuron: the experts' down product with the weights by neuron against the GGUF rows: layout, bits, time (nano_byneuron_parity.cu)
 //   moe:    the steps of a window's MoE block against the launches they replace (nano_moe_parity.cu)
 //   drafter: the drafter's block and its kernels against the ones before (nano_drafter_parity.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
@@ -57,6 +58,7 @@ int nano_borders_parity();   // nano_borders_parity.cu
 int nano_moe_parity();   // nano_moe_parity.cu
 int nano_drafter_parity();   // nano_drafter_parity.cu
 int nano_short_head_parity();   // nano_short_head_parity.cu
+int nano_byneuron_parity();   // nano_byneuron_parity.cu
 int nano_step3b_kernels(), nano_step3b_probe();   // nano_step3b_kernels.cu
 using namespace strata::nano::nk;
 using bf = __nv_bfloat16;
@@ -105,7 +107,7 @@ static int window_experts() {
         for (int k = 0; k < 3; ++k) {
             auto go = [&] {
                 if (k == 0) nano_experts_before::grouped(pu, nullptr, ub, ps, pn, pt, pe, wide, (uint16_t*) dx, (uint16_t*) din, (float*) dout, IO, FF, IO, 16.0f, st);
-                else sk::nano_mxfp4_grouped(pu, k == 2 ? pd : nullptr, k == 2 ? 0 : ub, ps, pn, pt, pe, cap, (uint16_t*) dx, (uint16_t*) din, (float*) dout, IO, FF, IO, 16.0f, st);
+                else sk::nano_mxfp4_grouped(pu, k == 2 ? pd : nullptr, k == 2 ? 0 : ub, ps, pn, pt, pe, cap, (uint16_t*) dx, (uint16_t*) din, (float*) dout, IO, FF, IO, 16.0f, st, sk::NanoDown::Rows);
             };
             CK(cudaMemsetAsync(din, 0xAB, (size_t) 96 * FF * 2, st)); CK(cudaMemsetAsync(dout, 0xAB, (size_t) 96 * IO * 4, st)); go();
             res[k] = down(din, (size_t) 96 * FF * 2); const auto o = down(dout, (size_t) 96 * IO * 4); res[k].insert(res[k].end(), o.begin(), o.end()); t[k] = us(go);
@@ -293,8 +295,8 @@ int main(int argc, char** argv) {
     auto part = [&](const char* p) { return std::find(names.begin(), names.end(), p) != names.end(); };
     int group = -1;
     for (const auto& n : names) {
-        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : 10;
-        if (g == 10 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 10 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead in one call"); return 1; }
+        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : 11;
+        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron in one call"); return 1; }
         group = g;
     }
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
@@ -311,6 +313,7 @@ int main(int argc, char** argv) {
         if (part("drafter")) bad += nano_drafter_parity();
         if (part("moe")) bad += nano_moe_parity();
         if (part("shorthead")) bad += nano_short_head_parity();
+        if (part("byneuron")) bad += nano_byneuron_parity();
         std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0;
     }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -635,7 +638,7 @@ int main(int argc, char** argv) {
             std::vector<double> UW((size_t) FF * IO), DW((size_t) IO * FF), Y((size_t) T * IO); for (int r = 0; r < FF; ++r) for (int k = 0; k < IO; ++k) UW[(size_t) r * IO + k] = wv(0, IO, r, k); for (int r = 0; r < IO; ++r) for (int k = 0; k < FF; ++k) DW[(size_t) r * FF + k] = wv(ub, FF, r, k);
             for (int t = 0; t < T; ++t) { std::vector<double> h((size_t) FF); for (int r = 0; r < FF; ++r) { double s = 0; for (int k = 0; k < IO; ++k) s += UW[(size_t) r * IO + k] * x[(size_t) t * IO + k]; s = s > 0 ? 16 * std::tanh(s / 16) : 0; h[r] = s * s; } for (int r = 0; r < IO; ++r) { double s = 0; for (int k = 0; k < FF; ++k) s += DW[(size_t) r * FF + k] * h[k]; Y[(size_t) t * IO + r] = s; } }
             g_f32_mid = 1; for (int path : {(int) sk::kNanoPathScalar, (int) sk::kNanoPathWmmaSmall, (int) sk::kNanoPathWmma, (int) sk::kNanoPathDp4a}) { double e[2] = {}, r = 0, tm[2]; sk::nano_experts_force_path(path);
-                for (int f = 0; f < 2; ++f) { g_act_f16 = f != 0; uint16_t* dx = (uint16_t*) upv(cv(x, f)); auto go = [&] { sk::nano_mxfp4_grouped(dg, nullptr, ub, dgs, dng, dt, dt, T / 8, dx, inter, out, IO, FF, IO, 16.0f, st); }; CK(cudaMemsetAsync(out, 0x7F, (size_t) T * IO * 4, st)); go(); const auto y = fl(out, Y.size()); tm[f] = us(go); for (size_t i = 0; i < Y.size(); ++i) { e[f] += (y[i] - Y[i]) * (y[i] - Y[i]); if (!f) r += Y[i] * Y[i]; } }
+                for (int f = 0; f < 2; ++f) { g_act_f16 = f != 0; uint16_t* dx = (uint16_t*) upv(cv(x, f)); auto go = [&] { sk::nano_mxfp4_grouped(dg, nullptr, ub, dgs, dng, dt, dt, T / 8, dx, inter, out, IO, FF, IO, 16.0f, st, sk::NanoDown::Rows); }; CK(cudaMemsetAsync(out, 0x7F, (size_t) T * IO * 4, st)); go(); const auto y = fl(out, Y.size()); tm[f] = us(go); for (size_t i = 0; i < Y.size(); ++i) { e[f] += (y[i] - Y[i]) * (y[i] - Y[i]); if (!f) r += Y[i] * Y[i]; } }
                 bad += !(e[1] < e[0] * 0.25); std::printf("act  experts, path %d: error %.2e -> %.2e, %.1f -> %.1f us\n", path, std::sqrt(e[0] / r), std::sqrt(e[1] / r), tm[0], tm[1]); }
             sk::nano_experts_force_path(sk::kNanoPathAuto); g_f32_mid = -1; g_act_f16 = false;
         }

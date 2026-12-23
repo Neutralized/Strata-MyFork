@@ -1,6 +1,7 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/mxfp4_by_neuron.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/nano/layer_table.hpp"
@@ -501,6 +502,8 @@ void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
 int native_gu_mt_min(int) { return 2; }
 void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+void native_active(const NativeFmt&, const void* const*, int, NativeActive&) { std::abort(); }
+void native_down_rows_active(const NativeFmt&, const uint8_t*, const void* const*, int, const NativeActive&, NativeArithmetic, float* const*, int, int) { std::abort(); }
 void native_gu_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 #endif
@@ -756,6 +759,21 @@ bool expert_layout_load_nano(const std::string& trunk_shard, const std::string& 
     return true;
 }
 
+bool expert_layout_set_down_by_neuron(std::string& err) {
+    ExpertLayout& L = g_layout;
+    bool ok = L.native && L.n_roles == 2 && !L.gguf_off.empty();
+    for (size_t l = 0; ok && l < L.fmt.size(); ++l) {
+        const NativeFmt& f = L.fmt[l];
+        if (L.bytes[l] == 0) continue;   // no experts
+        ok = f.d_type == kMxfp4Type && f.h_f32 && f.tail_off == 0 && strata::kernels::mxfp4_by_neuron_shape(f.n_embd, f.n_ff) &&
+             f.bytes - f.down_off == strata::kernels::mxfp4_neuron_block_bytes(f.n_embd) * (size_t) (f.n_ff / 32);
+    }
+    if (!ok) { err = "the experts' down weights by neuron need gate-less MXFP4 experts read from the GGUF"; return false; }
+    for (size_t l = 0; l < L.fmt.size(); ++l) L.fmt[l].down_by_neuron = L.bytes[l] != 0;
+    L.down_by_neuron = true;
+    return true;
+}
+
 std::string expert_layout_describe(const ExpertLayout& L) {
     std::string out;
     char line[256];
@@ -776,8 +794,9 @@ std::string expert_layout_describe(const ExpertLayout& L) {
                       L.gguf_file[i + 1].c_str(), (unsigned long long) L.gguf_off[i + 2], L.gguf_file[i + 2].c_str());
         out += line;
     }
-    std::snprintf(line, sizeof line, "  %lld rows, %d with experts, %d roles, %lld experts each, %.2f GiB of experts\n",
-                  (long long) L.n_layers, moe, L.n_roles, (long long) L.n_expert, L.total / 1073741824.0);
+    std::snprintf(line, sizeof line, "  %lld rows, %d with experts, %d roles, %lld experts each, %.2f GiB of experts%s\n",
+                  (long long) L.n_layers, moe, L.n_roles, (long long) L.n_expert, L.total / 1073741824.0,
+                  L.down_by_neuron ? ", down by neuron" : "");
     out += line;
     return out;
 }

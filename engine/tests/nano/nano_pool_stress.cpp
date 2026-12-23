@@ -54,6 +54,9 @@ void native_down_rows_invariant(const NativeFmt&, const uint8_t* blob, const voi
 }
 void native_gu_rows(const NativeFmt& f, const uint8_t* b, const void* const* a, int nt, float* const* ff, int r0, int r1) { native_gu_rows_invariant(f, b, a, nt, ff, r0, r1); }
 void native_down_rows(const NativeFmt& f, const uint8_t* b, const void* const* h, int nt, float* const* o, int r0, int r1) { native_down_rows_invariant(f, b, h, nt, o, r0, r1); }
+// (this test's blobs are not by neuron: nano_byneuron_pool.cpp)
+void native_active(const NativeFmt&, const void* const*, int, NativeActive&) { std::abort(); }
+void native_down_rows_active(const NativeFmt&, const uint8_t*, const void* const*, int, const NativeActive&, NativeArithmetic, float* const*, int, int) { std::abort(); }
 void s2_expert_vnni_q(const uint8_t* blob, const ActQ&, float* out, ExpertScratch&) { out[0] += (float) (expert_of(blob) + 1); }
 // not reached by this test
 void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }

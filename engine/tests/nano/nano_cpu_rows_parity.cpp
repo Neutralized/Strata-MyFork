@@ -1,6 +1,7 @@
 // tests/nano/nano_cpu_rows_parity.cpp - the CPU rows of NemoChonk-Nano's experts (native_gu_rows / native_down_rows and their
 // invariant forms) against nano_cpu_rows_before.hpp, bit for bit: 1..8 tokens, both arithmetics, both rounding switches, every
 // start and tail of a row range, real experts of a GGUF and synthetic extremes; then the activation on every float.
+// The down rows by neuron (mxfp4_by_neuron.hpp) are held to the same rows wherever the weights are finite.
 //   nano_cpu_rows_parity [model.gguf] [--quick]      (--quick: the activation on every 97th float)
 // STRATA_NANO_CPU_FAST=0 in the environment checks the path without prefetch and with the scalar activation.
 // CMake target nano_cpu_rows_parity links the engine's objects.  Alone, one thread, no engine library:
@@ -21,18 +22,21 @@ using cpu::MAXT;
 
 namespace {
 struct Count {
-    long long n = 0, diff = 0, nan = 0;   // nan: both sides NaN with other payload bits (not a difference)
+    long long n = 0, diff = 0, nan = 0, zero = 0;   // nan: both sides NaN with other payload bits (not a difference)
+    bool signed_zero = false;                       // by neuron: 0 against -0 is counted apart (a sum that underflowed), not as a difference
     void add(const float* a, const float* b, size_t k) {
         n += (long long) k;
         if (std::memcmp(a, b, k * 4) == 0) return;
         for (size_t i = 0; i < k; ++i)
-            if (std::memcmp(a + i, b + i, 4) != 0) ++(std::isnan(a[i]) && std::isnan(b[i]) ? nan : diff);
+            if (std::memcmp(a + i, b + i, 4) != 0) ++(std::isnan(a[i]) && std::isnan(b[i]) ? nan : signed_zero && a[i] == b[i] ? zero : diff);
     }
 };
 bool g_ok = true;
 void report(const char* what, const Count& c) {
     g_ok = g_ok && c.diff == 0 && c.n > 0;
-    std::printf("%-46s %12lld values  differ %lld  (NaN payload %lld)  %s\n", what, c.n, c.diff, c.nan, c.diff == 0 && c.n > 0 ? "OK" : "FAIL");
+    std::printf("%-46s %12lld values  differ %lld  (NaN payload %lld", what, c.n, c.diff, c.nan);
+    if (c.signed_zero) std::printf(", sign of 0 %lld", c.zero);
+    std::printf(")  %s\n", c.diff == 0 && c.n > 0 ? "OK" : "FAIL");
 }
 
 struct Rows {   // MAXT rows of n floats, filled with a mark so that a write outside the range shows
@@ -57,6 +61,32 @@ void new_up(bool inv, const uint8_t* b, const void* const* x, int nt, float* con
 }
 void new_down(bool inv, const uint8_t* b, const void* const* h, int nt, float* const* out, int r0, int r1) {
     inv ? cpu::native_down_rows_invariant(g_fmt, b, h, nt, out, r0, r1) : cpu::native_down_rows(g_fmt, b, h, nt, out, r0, r1);
+}
+
+/// The down rows by neuron, cut into `cuts` ranges, against the old rows; h: nt rows of kI values.  Even nt: one list of active neurons for
+/// all cuts, as the pool does it; odd: native_down_rows finds them itself.
+void by_neuron(const uint8_t* rows_blob, const uint8_t* neuron_blob, const void* const* h, int nt, bool inv, int cuts, Count& c) {
+    using namespace nano_rows;
+    static Rows a(kH), b(kH);
+    static cpu::NativeActive act;
+    cpu::NativeFmt f = g_fmt;
+    f.down_by_neuron = true;
+    c.signed_zero = true;
+    a.mark(); b.mark();
+    const auto ar = inv ? NativeArithmetic::WindowInvariant : NativeArithmetic::Default;
+    if (nt % 2 == 0) cpu::native_active(f, h, nt, act);
+    for (int k = 0; k < cuts; ++k) {
+        const int r0 = kH * k / cuts, r1 = kH * (k + 1) / cuts;
+        old_down(inv, rows_blob, h, nt, a.p, r0, r1);
+        if (nt % 2 == 0) cpu::native_down_rows_active(f, neuron_blob, h, nt, act, ar, b.p, r0, r1);
+        else inv ? cpu::native_down_rows_invariant(f, neuron_blob, h, nt, b.p, r0, r1) : cpu::native_down_rows(f, neuron_blob, h, nt, b.p, r0, r1);
+    }
+    c.add(b.v.data(), a.v.data(), a.v.size());
+}
+std::vector<uint8_t> to_neuron(const std::vector<uint8_t>& rows) {
+    std::vector<uint8_t> b = rows;
+    strata::kernels::mxfp4_to_neuron(rows.data() + g_fmt.down_off, b.data() + g_fmt.down_off, nano_rows::kH, nano_rows::kI);
+    return b;
 }
 
 /// One expert for nt tokens, old and new cut into `cuts` row ranges; the down rows read the old ff rows.
@@ -107,6 +137,18 @@ int main(int argc, char** argv) {
         std::printf("%zu real experts\n", blobs.size());
         report("real experts, up rows + activation", up);
         report("real experts, down rows", down);
+        // by neuron: the ff rows the experts really make
+        Count byn;
+        for (const auto& b : blobs) {
+            const std::vector<uint8_t> bn = to_neuron(b);
+            Rows ff(kI);
+            const void* xp[MAXT];
+            const void* hp[MAXT];
+            for (int t = 0; t < MAXT; ++t) { fill_x(&x[(size_t) t * kH], t % 4, g); xp[t] = &x[(size_t) t * kH]; hp[t] = ff.p[t]; }
+            old_up(true, b.data(), xp, MAXT, ff.p, 0, kI);
+            for (int nt = 1; nt <= MAXT; ++nt) for (int inv = 0; inv < 2; ++inv) for (int cuts : {1, 3, 6, 7, 48}) by_neuron(b.data(), bn.data(), hp, nt, inv != 0, cuts, byn);
+        }
+        report("real experts, down rows by neuron", byn);
     } else std::printf("no GGUF named: real experts skipped\n");
 
     // random blocks: usual scales, every scale byte with extreme inputs, all blocks skipped, NaN / inf inputs
@@ -127,6 +169,49 @@ int main(int argc, char** argv) {
         const char* const name[4] = {"random blocks", "every scale byte, extreme inputs", "all scales 0", "every scale byte, NaN / inf inputs"};
         report((std::string(name[kind]) + ", up").c_str(), up);
         report((std::string(name[kind]) + ", down").c_str(), down);
+    }
+
+    // by neuron: finite weights (scales 0 .. 252), any activations
+    for (int kind = 0; kind < 4; ++kind) {
+        for (size_t i = 0; i < blob.size(); ++i)
+            blob[i] = (uint8_t) (i % kBlk != 0 ? g() : kind == 0 ? 118 + g() % 10 : kind == 1 ? (g() % 4 ? g() % 253 : g() % 3) : g() % 5 ? 118 + g() % 10 : 0);
+        const std::vector<uint8_t> bn = to_neuron(blob);
+        Rows h(kI);
+        const void* hp[MAXT];
+        Count c;
+        for (int fill = 0; fill < 6; ++fill) {   // how many neurons are not 0: none, few, a tenth, half, all but some, all
+            static const unsigned keep[6] = {0, 5, 100, 500, 970, 1000};
+            for (int t = 0; t < MAXT; ++t) {
+                fill_x(h.p[t], kind == 1 ? 4 : kind == 3 ? 5 : t % 4, g, kI);
+                for (int i = 0; i < kI; ++i) if (g() % 1000 >= keep[fill]) h.p[t][i] = g() % 8 ? 0.0f : -0.0f;
+                hp[t] = h.p[t];
+            }
+            for (int nt = 1; nt <= MAXT; ++nt) for (int inv = 0; inv < 2; ++inv) for (int cuts : {1, 2, 3, 5, 6, 24}) by_neuron(blob.data(), bn.data(), hp, nt, inv != 0, cuts, c);
+        }
+        const char* const name[4] = {"by neuron, usual scales", "by neuron, every scale, any finite float", "by neuron, scales 0 between", "by neuron, scales 0, NaN / inf inputs"};
+        report(name[kind], c);
+        if (kind != 0) continue;
+        // every start and length, and the portable rows
+        Count r, s;
+        r.signed_zero = s.signed_zero = true;
+        cpu::NativeFmt f = g_fmt;
+        f.down_by_neuron = true;
+        Rows a(kH), b(kH);
+        for (int nt = 1; nt <= MAXT; ++nt) for (int inv = 0; inv < 2; ++inv) for (int r0 = 0; r0 < 34; r0 += 3) for (int n = 0; n < 70; n += 1 + n / 8) for (int end = 0; end < 2; ++end) {
+            const int d0 = end ? kH - r0 - n : r0;
+            a.mark(); b.mark();
+            old_down(inv != 0, blob.data(), hp, nt, a.p, d0, d0 + n);
+            inv ? cpu::native_down_rows_invariant(f, bn.data(), hp, nt, b.p, d0, d0 + n) : cpu::native_down_rows(f, bn.data(), hp, nt, b.p, d0, d0 + n);
+            r.add(b.v.data(), a.v.data(), a.v.size());
+        }
+        report("by neuron, row ranges", r);
+        for (int t = 0; t < MAXT; ++t) for (int i = 0; i < kH; ++i) {
+            const float* hh = (const float*) hp[t];
+            a.p[t][i] = cpu::mx::mx_dot_scalar(blob.data() + kUp + (size_t) i * kDownRow, hh, kI);
+            b.p[t][i] = cpu::mx::mx_neuron_dot_scalar(bn.data() + kUp, kH, i, hh, kI);
+        }
+        s.add(b.v.data(), a.v.data(), a.v.size());
+        report("by neuron, portable rows against their own", s);
     }
 
     // every start and length of a range: rows [r0, r0 + n), the rest untouched

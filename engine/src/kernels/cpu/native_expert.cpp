@@ -907,6 +907,13 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     native_down_rows_impl<NativeArithmetic::Default>(f, blob, hq, nt, out, r0, r1);
 }
 
+void native_active(const NativeFmt& f, const void* const* hq, int nt, NativeActive& active) { mx::nano_active(f, hq, nt, active); }
+
+void native_down_rows_active(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, const NativeActive& active,
+                             NativeArithmetic arithmetic, float* const* out, int r0, int r1) {
+    mx::nano_down_rows_active(f, blob, hq, nt, active, arithmetic == NativeArithmetic::Default, out, r0, r1);
+}
+
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
                               float* const* ff, int r0, int r1) {
     native_gu_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, act, nt, ff, r0, r1);

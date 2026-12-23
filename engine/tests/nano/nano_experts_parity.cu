@@ -398,7 +398,8 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&d_w1s, h_w1s.size()));
     CK(cudaMalloc(&d_w2p, h_w2p.size()));
     CK(cudaMalloc(&d_w2s, h_w2s.size()));
-    const strata::kernels::NativeExpertLayout NL = strata::kernels::native_expert_layout(39, 39, L, I);
+    strata::kernels::NativeExpertLayout NL = strata::kernels::native_expert_layout(39, 39, L, I);
+    NL.down_by_neuron = 0;
     if (!strata::kernels::native_expert_supported(39, 39, L, I) || NL.up_off != 0 || NL.down_off != kUpBytes ||
         NL.bytes != kUpBytes + kDnBytes) {
         std::printf("FAIL native_expert_layout(39): up_off %zu down_off %zu bytes %zu\n", NL.up_off, NL.down_off, NL.bytes);
@@ -707,7 +708,7 @@ int fast_paths() {
         const int64_t cap = sk::nano_plan_cap_groups((int64_t) T * K, EF);
         sk::nano_experts_force_path(path);
         sk::nano_expert_plan(d_ids, T, K, EF, d_up, up_stride, d_dn, dn_stride, d_gup, d_gdn, d_gstart, d_ng, d_etok, d_edst, cap, st);
-        sk::nano_mxfp4_grouped(d_gup, d_gdn, 0, d_gstart, d_ng, d_etok, d_edst, cap, d_x, inter, parts, L, I, L, 16.0f, st);
+        sk::nano_mxfp4_grouped(d_gup, d_gdn, 0, d_gstart, d_ng, d_etok, d_edst, cap, d_x, inter, parts, L, I, L, 16.0f, st, sk::NanoDown::Rows);
         sk::nano_expert_combine(parts, d_w, out, T, K, L, st);
     };
     for (int T : g_ts) {

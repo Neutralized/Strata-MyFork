@@ -708,7 +708,7 @@ void experts() {
             for (const auto& p : paths) {
                 const std::string at = label("rows", ne); const char* tm = at_if(f16 && kind == 0 && !scales, at);
                 before::nx::nano_experts_force_path(p.first); sk::nano_experts_force_path(p.first);
-                auto go = [&](bool old) { (old ? before::nx::nano_mxfp4_grouped : sk::nano_mxfp4_grouped)(pu, nullptr, ub, ps, pn, pt, pe, cap, x, in, o, IO, FF, IO, 16.0f, st); };
+                auto go = [&](bool old) { if (old) before::nx::nano_mxfp4_grouped(pu, nullptr, ub, ps, pn, pt, pe, cap, x, in, o, IO, FF, IO, 16.0f, st); else sk::nano_mxfp4_grouped(pu, nullptr, ub, ps, pn, pt, pe, cap, x, in, o, IO, FF, IO, 16.0f, st, sk::NanoDown::Rows); };
                 check(p.second, {out(in, (size_t) ne * FF * 2, f16 ? HALF : BF16), out(o, (size_t) ne * IO * 4, F32)}, [&] { go(true); }, [&] { go(false); }, tm);
             }
             release();
@@ -729,7 +729,7 @@ void experts() {
             uint16_t *x = up(to16(gen((size_t) RT * IO, 1.0f, kind), f16 != 0)), *in = (uint16_t*) alloc((size_t) ne * FF * 2); float* o = (float*) alloc((size_t) ne * IO * 4);
             const int path = sk::nano_experts_path_for(groups, IO, FF, IO); const std::string at = label("groups", groups); const char* tm = at_if(f16 && kind == 0 && !scales && share == 50, at);
             check("experts, a round in two launches", {out(o, (size_t) ne * IO * 4, F32)}, [&] { before::nx::nano_mxfp4_grouped(ta.p, nullptr, ub, ta.s, pn, ta.t, ta.d, groups, x, in, o, IO, FF, IO, 16.0f, st); },
-                  [&] { sk::nano_mxfp4_grouped_on(path, tb.p, nullptr, ub, tb.s, pn + 1, tb.t, tb.d, early, x, in, o, IO, FF, IO, 16.0f, st); sk::nano_mxfp4_grouped_on(path, tb.p + early, nullptr, ub, tb.s + early, pn + 2, tb.t, tb.d, groups - early, x, in, o, IO, FF, IO, 16.0f, st); }, tm);
+                  [&] { sk::nano_mxfp4_grouped_on(path, tb.p, nullptr, ub, tb.s, pn + 1, tb.t, tb.d, early, x, in, o, IO, FF, IO, 16.0f, st, sk::NanoDown::Rows); sk::nano_mxfp4_grouped_on(path, tb.p + early, nullptr, ub, tb.s + early, pn + 2, tb.t, tb.d, groups - early, x, in, o, IO, FF, IO, 16.0f, st, sk::NanoDown::Rows); }, tm);
             release();
         }
         CK(cudaFree(dw));

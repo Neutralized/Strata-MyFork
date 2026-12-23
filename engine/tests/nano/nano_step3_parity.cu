@@ -505,7 +505,7 @@ void experts() {
         for (const auto& p : paths) for (int own = 0; own < 2; ++own) {
             const std::string at = label("rows", ne); const char* tm = f16 && kind == 0 && !own ? at.c_str() : nullptr;
             before::nx::nano_experts_force_path(p.first); sk::nano_experts_force_path(p.first);
-            auto go = [&](bool old) { (old ? before::nx::nano_mxfp4_grouped : sk::nano_mxfp4_grouped)(pu, own ? pd : nullptr, own ? 0 : ub, ps, pn, pt, pe, cap, x, in, o, IO, FF, IO, 16.0f, st); };
+            auto go = [&](bool old) { if (old) before::nx::nano_mxfp4_grouped(pu, own ? pd : nullptr, own ? 0 : ub, ps, pn, pt, pe, cap, x, in, o, IO, FF, IO, 16.0f, st); else sk::nano_mxfp4_grouped(pu, own ? pd : nullptr, own ? 0 : ub, ps, pn, pt, pe, cap, x, in, o, IO, FF, IO, 16.0f, st, sk::NanoDown::Rows); };
             check(p.second, {out(in, (size_t) ne * FF * 2, f16 ? HALF : BF16), out(o, (size_t) ne * IO * 4, F32)}, [&] { go(true); }, [&] { go(false); }, tm);
         }
         release();

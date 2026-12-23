@@ -2,6 +2,7 @@
 // include/strata/kernels/nano_experts.hpp for the contract and the UP mapping; the GPU-resident ExpertRunner
 // (include/strata/nano/expert_runner_gpu.hpp) is at the end of this file.
 #include "strata/kernels/nano_experts.hpp"
+#include "strata/kernels/mxfp4_by_neuron.hpp"
 #include "strata/nano/expert_runner_gpu.hpp"
 
 #include <cuda_runtime.h>
@@ -239,6 +240,143 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
 #undef NX_DECODE8
 #undef NX_FMA8
 
+#if STRATA_LANE_OPS_AMD
+// ---- down with the weights by neuron (mxfp4_by_neuron.hpp) for groups of few entries: 128 rows a 128-thread block, 32 a wave.  A lane has
+// the 32-value blocks it has in nano_down_kernel (lane, lane + 32, ..) and walks them in that kernel's order, for its wave's rows at once
+// and only over the values that are not 0 in every entry: a product with 0 changes no sum, so with finite weights the bits are the same
+// (only a sum that underflowed to -0 would keep that sign).
+constexpr int kNvStrides = 8;   // blocks a lane, at most (n_ff / 1024)
+constexpr int kNvAhead = 8;     // columns requested together
+
+// bit p: value p ^ 7 of 8 is not 0 (NaN and infinity are not, -0 is), so rising bits are the values 7 .. 0
+__device__ __forceinline__ uint32_t nx_nonzero8(uint4 v) {
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    uint32_t r = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t t = (w[j] & 0x7FFF7FFFu) + 0x7FFF7FFFu;   // bits 15 and 31
+        r |= (((t >> 14) & 2u) | (t >> 31)) << (6 - 2 * j);
+    }
+    return r;
+}
+
+// A chunk of cnt <= 8 entries (activation rows x0 + m * n_ff) times the rows row0 .. row0 + 31 of each of the block's waves.  A wave holds
+// 64 sums at most: 32 rows at once for 1 and 2 entries, else 2 or 4 passes of 16 or 8 rows.
+template <bool H16, int R>
+__device__ __forceinline__ void nx_neuron_chunk(nx_bytes base, int cnt, const uint16_t* x0, const int32_t* dst, float* out,
+                                                uint32_t (*s_act)[32], int wid, int lane, int row0, int n_ff, int n_out) {
+    if constexpr (R < 8) {
+        if (cnt != R) { nx_neuron_chunk<H16, R + 1>(base, cnt, x0, dst, out, s_act, wid, lane, row0, n_ff, n_out); return; }
+    }
+    const int nq = n_ff >> 10;
+    lanes::lds_barrier();   // the chunk before has read its masks
+    for (int q = wid; q < nq; q += 4) {   // the block's lanes share the search
+        uint4 v[R][4];
+#pragma unroll
+        for (int m = 0; m < R; ++m) {
+            const uint4* x = reinterpret_cast<const uint4*>(x0 + (int64_t) m * n_ff + (q * 32 + lane) * 32);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) v[m][u] = x[u];
+        }
+        uint32_t act = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uint4 o = v[0][u];
+#pragma unroll
+            for (int m = 1; m < R; ++m) { o.x |= v[m][u].x; o.y |= v[m][u].y; o.z |= v[m][u].z; o.w |= v[m][u].w; }
+            act |= nx_nonzero8(o) << (8 * u);
+        }
+        s_act[q][lane] = act;
+    }
+    lanes::lds_barrier();
+
+    constexpr int RW = R <= 2 ? 32 : R <= 4 ? 16 : 8, G = RW * lanes::pow2_ceil(R) / 32;
+    constexpr int CW = RW == 8 ? 2 : 4;   // words of a column a pass reads
+    const size_t block_bytes = mxfp4_neuron_block_bytes(n_out);
+    for (int first = 0; first < 32; first += RW) {   // the pass's first row
+        const int sh = (first >> 4) * 4, word0 = (first & 15) >> 2;
+        float acc[32 * G];
+#pragma unroll
+        for (int i = 0; i < 32 * G; ++i) acc[i] = 0.0f;
+        for (int q = 0; q < nq; ++q) {
+            uint32_t act = s_act[q][lane];
+            if (act == 0) continue;
+            const int b = q * 32 + lane;
+            const nx_bytes blk = base + (size_t) b * block_bytes;
+            const uint16_t* x = x0 + b * 32;
+            const nx_bytes codes = blk + mxfp4_neuron_col_offset(n_out, 0) + (row0 >> 1) + 4 * word0;
+            const int col_bytes = (int) mxfp4_neuron_col_bytes(n_out);
+            uint32_t se[RW / 4], cw[kNvAhead][CW], xw[kNvAhead][R];
+            int n = 0;
+            auto load = [&]() {
+                n = __builtin_popcount(act);
+                int k = 0;
+#pragma unroll
+                for (int a = 0; a < kNvAhead; ++a) {
+                    k = act != 0 ? __builtin_ctz(act) ^ 7 : k;   // none left: the last one again, not used
+                    act &= act - 1;
+#pragma unroll
+                    for (int i = 0; i < CW; ++i) cw[a][i] = *(const STRATA_GLOBAL_MEM uint32_t*) (codes + k * col_bytes + 4 * i);
+#pragma unroll
+                    for (int m = 0; m < R; ++m) xw[a][m] = x[(int64_t) m * n_ff + k];
+                }
+            };
+#pragma unroll
+            for (int i = 0; i < RW / 4; ++i) se[i] = *(const STRATA_GLOBAL_MEM uint32_t*) (blk + row0 + first + 4 * i);
+            load();
+            float sc[RW];
+#pragma unroll
+            for (int i = 0; i < RW; ++i) sc[i] = 0.5f * nx_e8m0((uint8_t) (se[i >> 2] >> (8 * (i & 3))));
+            for (;;) {
+#pragma unroll
+                for (int a = 0; a < kNvAhead; ++a) {
+                    if (a >= n) continue;
+                    float xv[R];
+#pragma unroll
+                    for (int m = 0; m < R; ++m) xv[m] = H16 ? nx_half(xw[a][m]) : nx_bf16_to_f32((uint16_t) xw[a][m]);
+#pragma unroll
+                    for (int i = 0; i < RW / 4; ++i) {
+                        float f[4];
+                        nx_nib4_f32((cw[a][i & (CW - 1)] >> (RW == 32 ? (i >> 2) * 4 : sh)) & 0x0F0F0F0Fu, f);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float w = f[j] * sc[4 * i + j];
+#pragma unroll
+                            for (int m = 0; m < R; ++m) acc[m * RW + 4 * i + j] = fmaf(w, xv[m], acc[m * RW + 4 * i + j]);
+                        }
+                    }
+                }
+                if (act == 0) break;
+                load();
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float s = lanes::tsum<32>(acc + 32 * g, lane);   // 32 sums at once, lane i has the i-th
+            const int m = (32 * g + lane) / RW, r = (32 * g + lane) % RW;
+            if (m < R) out[(int64_t) dst[m] * n_out + row0 + first + r] = s;
+        }
+    }
+}
+
+template <bool H16>
+__global__ void __launch_bounds__(128) nano_down_neuron_kernel(const unsigned long long* __restrict__ grp_down, size_t down_off,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+                                                               const int32_t* __restrict__ ent_dst,
+                                                               const uint16_t* __restrict__ inter, float* __restrict__ out,
+                                                               int n_ff, int n_out) {
+    __shared__ uint32_t s_act[kNvStrides][32];   // of a lane's blocks: the values that are not 0 in every entry (nx_nonzero8's order)
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, row0 = (int) blockIdx.x * 128 + wid * 32;
+    for (int m0 = e0; m0 < e1; m0 += 8)
+        nx_neuron_chunk<H16, 1>((nx_bytes) grp_down[g] + down_off, min(8, e1 - m0), inter + (int64_t) m0 * n_ff, ent_dst + m0, out, s_act, wid, lane, row0,
+                                n_ff, n_out);
+}
+#endif
+
 // ---- the fast paths (HIP, gfx12): WMMA (bf16 x bf16 -> f32 matrix cores) and dp4a (int8 dot products) ---------------
 // Shared structure: a block = NW warps x 16 weight rows (NR = 16 NW rows of the output), blockIdx.y = a group.  The K axis
 // runs in slices of 256 values: of the slice's MXFP4 blocks of the NR rows (8 a row) the 16 code bytes go to LDS as they are,
@@ -286,6 +424,11 @@ __device__ __forceinline__ void nx_nib4_16(uint32_t x, uint32_t& p0, uint32_t& p
 }
 // half an e8m0 scale as the exponent byte of an F32: 0 for a zero or a flushed denormal, 255 stays an infinity (0.5f * nx_e8m0)
 __device__ __forceinline__ uint32_t nx_half_e8(uint32_t e) { return e == 255u ? 255u : e > 1u ? e - 1u : 0u; }
+// the same for four, one a byte: 1 less where a byte is neither 0 nor 255
+__device__ __forceinline__ uint32_t nx_half_e8x4(uint32_t w) {
+    const uint32_t some = ((w & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | w, not_all = ((~w & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | ~w;
+    return w - ((some & not_all & 0x80808080u) >> 7);
+}
 #if defined(NX_GFX12)
 typedef _Float16 nx_h8 __attribute__((ext_vector_type(8)));
 template <bool H16>
@@ -305,7 +448,9 @@ __device__ __forceinline__ uint32_t nx_nib4_i8(uint32_t x) {
 
 // MODE 0 = WMMA, 1 = dp4a.  UP: A rows = x[ent_idx[e]] (K = n_in), out = inter[e] (bf16, ClampedReLU2); else A rows =
 // inter[e] (K = n_ff), out = out[ent_idx[e]] (f32, unweighted).  MR = entries a pass (WMMA: 16 MF; dp4a: 8).
-template <int MODE, bool UP, int NW, int MF, int GT, int NTN, int RC, bool H16>
+// BYN: the weights by neuron (mxfp4_by_neuron.hpp).  Only the staging differs: a wave loads one block's 32 columns, 128 rows each (64 bytes),
+// and turns them into the row blocks' 16 code bytes, so the tiles, the scales and the order of the sums are the same.
+template <int MODE, bool UP, int NW, int MF, int GT, int NTN, int RC, bool H16, bool BYN = false>
 __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long long* __restrict__ grp_up,
                                                              const unsigned long long* __restrict__ grp_down, size_t down_off,
                                                              const int32_t* __restrict__ grp_start,
@@ -321,8 +466,9 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
     constexpr int XPT = (MR * (kKs / 8) + NT - 1) / NT;  // 16-byte activation chunks a thread stages per slice
     static_assert(NR * kBs % NT == 0, "whole passes over the slice's blocks");
     static_assert(MODE == 0 || (MR * (kKs / 8)) % NT == 0, "dp4a staging: whole 4-thread blocks a pass");
-    __shared__ __align__(16) uint4 s_w[kBs][NR + 1];     // + 1: the staging threads' 8 blocks of a row in different banks too
-    __shared__ uint8_t s_we[kBs][NR];
+    static_assert(!BYN || (!UP && NR == 128 && NT == 32 * kBs), "by neuron: a wave a block of the slice, 128 rows");
+    __shared__ __align__(16) uint4 s_w[kBs][NR + (BYN ? 5 : 1)];     // + 1: the staging threads' 8 blocks of a row in different banks too
+    __shared__ __align__(BYN ? 4 : 1) uint8_t s_we[kBs][NR];
     // WMMA: bf16 rows [MR][kXs]; dp4a: hi plane [MR][kKs], lo plane [MR][kKs] (int8), scales [MR][8]
     constexpr int kXBytes = MODE == 0 ? MR * kXs * 2 : 2 * MR * kKs;
     __shared__ __align__(16) uint8_t s_x[kXBytes];
@@ -361,9 +507,20 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
     uint32_t we[WPT];
     uint4 xreg[XPT];
     int xrow[XPT];   // the activation row of each staged chunk (-1: padding), set once a pass: no index load in the K loop
+    // by neuron: the thread's columns are 8 u + col8 of block w, its rows 32 row32 .. + 31 of the 128.  The rows of a row32 are staged a few
+    // banks further on (skew, in words), so that a wave's 32 stores of one word go to 32 banks
+    const int col8 = lane >> 2, row32 = lane & 3;
+    auto skew = [](int r32) { return 2 * (r32 & 1) + 16 * (r32 >> 1); };
     auto load_slice = [&](int ks, int row0) {
+        if constexpr (BYN) {
+            const nx_bytes blk = wbase + (size_t) ((ks >> 5) + w) * mxfp4_neuron_block_bytes(N);
+            we[0] = *(const STRATA_GLOBAL_MEM uint32_t*) (blk + row0 + 4 * lane);   // 4 rows' scales
 #pragma unroll
-        for (int u = 0; u < WPT; ++u) {
+            for (int u = 0; u < 4; ++u)
+                wreg[u] = *(const STRATA_GLOBAL_MEM nx_u4a1*) (blk + mxfp4_neuron_col_offset(N, 8 * u + col8) + (row0 >> 1) + 16 * row32);
+        }
+#pragma unroll
+        for (int u = 0; u < (BYN ? 0 : WPT); ++u) {
             const int i = threadIdx.x + u * NT, r = i >> 3, c = i & 7;
             const nx_bytes src = wbase + (size_t) (row0 + r) * row_bytes + (size_t) ((ks >> 5) + c) * kMxfp4BlockBytes;
             we[u] = src[0];
@@ -378,8 +535,27 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
         }
     };
     auto store_slice = [&]() {
+        if constexpr (BYN) {
+            // 4 x 4 bytes are turned between the lanes of 4 neighbouring columns: lane j of them ends with 4 columns of the rows 4 m + j
+            const uint32_t sel1 = (col8 & 1) ? 0x03070105u : 0x06020400u, sel2 = (col8 & 2) ? 0x03020706u : 0x05040100u;
+            uint32_t* d = reinterpret_cast<uint32_t*>(&s_w[w][0]) + 128 * row32 + skew(row32) + 4 * (col8 & 3) + (col8 >> 2);
 #pragma unroll
-        for (int u = 0; u < WPT; ++u) {
+            for (int u = 0; u < 2; ++u) {   // code bytes 8 u + col8 of a row block: columns 8 u + col8 (low nibble) and 16 further (high)
+                const uint32_t a[4] = {wreg[u].x, wreg[u].y, wreg[u].z, wreg[u].w}, b[4] = {wreg[u + 2].x, wreg[u + 2].y, wreg[u + 2].z, wreg[u + 2].w};
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t p[2] = {(a[m] & 0x0F0F0F0Fu) | ((b[m] & 0x0F0F0F0Fu) << 4), ((a[m] >> 4) & 0x0F0F0F0Fu) | (b[m] & 0xF0F0F0F0u)};
+#pragma unroll
+                    for (int h16 = 0; h16 < 2; ++h16) {   // rows 32 row32 + 16 h16 + 4 m ..
+                        const uint32_t t = __builtin_amdgcn_perm(lanes::lane_xor<4>(p[h16]), p[h16], sel1);
+                        d[64 * h16 + 16 * m + 2 * u] = __builtin_amdgcn_perm(lanes::lane_xor<8>(t), t, sel2);
+                    }
+                }
+            }
+            reinterpret_cast<uint32_t*>(&s_we[w][0])[lane] = nx_half_e8x4(we[0]);
+        }
+#pragma unroll
+        for (int u = 0; u < (BYN ? 0 : WPT); ++u) {
             const int i = threadIdx.x + u * NT, r = i >> 3, c = i & 7;
             s_w[c][r] = make_uint4(wreg[u].x, wreg[u].y, wreg[u].z, wreg[u].w);
             s_we[c][r] = (uint8_t) nx_half_e8(we[u]);
@@ -467,7 +643,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
                 for (int j = 0; j < NTN; ++j) {
                     const int wrow = (w * NTN + j) * 16 + n;
                     const float sc = __uint_as_float((uint32_t) s_we[kb][wrow] << 23);
-                    const uint2 q01 = reinterpret_cast<const uint2*>(&s_w[kb][wrow])[h];
+                    const uint2 q01 = reinterpret_cast<const uint2*>(&s_w[kb][wrow])[h + (BYN ? skew(wrow >> 5) / 2 : 0)];
                     const uint32_t q0 = q01.x, q1 = q01.y;
                     if (MODE == 0) {
                         uint32_t b[8];
@@ -661,13 +837,24 @@ bool fail(const char* what) {
 }  // namespace
 
 namespace {
+// the window's down half by neuron, after any up kernel (the shape: nano_down_by_neuron_supported)
+template <bool H16>
+void neuron_launch(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start, const int32_t* n_groups,
+                   const int32_t* ent_dst, int64_t cap_groups, const uint16_t* inter, float* out, int n_ff, int n_out, cudaStream_t s) {
+#if STRATA_LANE_OPS_AMD
+    nano_down_neuron_kernel<H16><<<dim3((unsigned) (n_out / 128), (unsigned) cap_groups), 128, 0, s>>>(grp_down ? grp_down : grp_up, grp_down ? 0 : down_off, grp_start,
+                                                                                                     n_groups, ent_dst, inter, out, n_ff, n_out);
+    fail("down by neuron");
+#endif
+}
 template <bool H16>
 void exact_launch(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start,
                   const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x,
-                  uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s) {
+                  uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s, NanoDown down) {
     const dim3 g1((unsigned) ((n_ff + 15) / 16), (unsigned) cap_groups);
     nano_up_kernel<H16><<<g1, 128, 0, s>>>(grp_up, grp_start, n_groups, ent_tok, x, inter, n_in, n_ff, clamp, nx_inv_clamp(clamp));
     if (fail("up")) return;
+    if (down == NanoDown::Neuron) { neuron_launch<H16>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, cap_groups, inter, out, n_ff, n_out, s); return; }
     const dim3 g2((unsigned) ((n_out + 3) / 4), (unsigned) cap_groups);
     nano_down_kernel<H16><<<g2, 128, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
     fail("down");
@@ -678,12 +865,20 @@ int g_debug_only = 0;
 template <int MODE, int NW, int MF, int GT, int NTN, int NWD, int NTND, int RCU, bool H16>
 void fast_launch_as(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x,
-                 uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s) {
+                 uint16_t* inter, float* out, int n_in, int n_ff, int n_out, float clamp, cudaStream_t s, NanoDown down) {
     const dim3 gu((unsigned) (n_ff / (NW * 16 * NTN * RCU)), (unsigned) cap_groups), gd((unsigned) (n_out / (NWD * 16 * NTND)), (unsigned) cap_groups);
     if (g_debug_only != 2)
         nano_fast_kernel<MODE, true, NW, MF, GT, NTN, RCU, H16><<<gu, NW * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, x,
                                                                            inter, out, n_in, n_ff, clamp, nx_inv_clamp(clamp));
     if (fail("fast up") || g_debug_only == 1) return;
+    if (down == NanoDown::Neuron) {
+        if constexpr (MODE == 0 && NWD == 8 && NTND == 1)   // the prompt's; the others take the window's kernel
+            nano_fast_kernel<MODE, false, NWD, MF, GT, NTND, 1, H16, true><<<gd, NWD * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter,
+                                                                                               inter, out, n_ff, n_out, clamp, nx_inv_clamp(clamp));
+        else neuron_launch<H16>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, cap_groups, inter, out, n_ff, n_out, s);
+        fail("fast down by neuron");
+        return;
+    }
     nano_fast_kernel<MODE, false, NWD, MF, GT, NTND, 1, H16><<<gd, NWD * 32, 0, s>>>(grp_up, grp_down, down_off, grp_start, n_groups, ent_dst, inter,
                                                                            inter, out, n_ff, n_out, clamp, nx_inv_clamp(clamp));
     fail("fast down");
@@ -718,6 +913,52 @@ bool device_is_gfx12() {
 #endif
 }  // namespace
 
+bool nano_down_by_neuron_supported(int n_ff, int n_out) {
+#if STRATA_LANE_OPS_AMD
+    return n_out % 128 == 0 && n_ff % 1024 == 0 && n_ff / 1024 <= kNvStrides;
+#else
+    (void) n_ff; (void) n_out;
+    return false;
+#endif
+}
+
+bool nano_mxfp4_down(bool prompt, bool by_neuron, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_dst, int64_t cap_groups, const uint16_t* inter, float* out, int n_ff, int n_out, void* stream) {
+    if (cap_groups <= 0) return true;
+    cudaStream_t s = (cudaStream_t) stream;
+    const bool h16 = strata::nano::g_act_f16;
+    if (prompt) {
+#if defined(NX_FAST_PATHS)
+        if (n_ff % kKs != 0 || n_out % 128 != 0 || !device_is_gfx12()) return false;
+        const dim3 gd((unsigned) (n_out / 128), (unsigned) cap_groups);
+        auto go = [&]<bool H16, bool BYN>() {   // fast_launch's down half on kNanoPathWmma
+            nano_fast_kernel<0, false, 8, 2, 4, 1, 1, H16, BYN><<<gd, 256, 0, s>>>(nullptr, grp_down, 0, grp_start, n_groups, ent_dst, inter, nullptr,
+                                                                                  out, n_ff, n_out, 1.0f, 1.0f);
+        };
+        if (h16) by_neuron ? go.template operator()<true, true>() : go.template operator()<true, false>();
+        else by_neuron ? go.template operator()<false, true>() : go.template operator()<false, false>();
+        return !fail("prompt down");
+#else
+        return false;
+#endif
+    }
+    if (by_neuron) {
+#if STRATA_LANE_OPS_AMD
+        if (!nano_down_by_neuron_supported(n_ff, n_out)) return false;
+        const dim3 gd((unsigned) (n_out / 128), (unsigned) cap_groups);
+        if (h16) nano_down_neuron_kernel<true><<<gd, 128, 0, s>>>(grp_down, 0, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+        else nano_down_neuron_kernel<false><<<gd, 128, 0, s>>>(grp_down, 0, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+        return !fail("window down by neuron");
+#else
+        return false;
+#endif
+    }
+    const dim3 gd((unsigned) ((n_out + 3) / 4), (unsigned) cap_groups);
+    if (h16) nano_down_kernel<true><<<gd, 128, 0, s>>>(nullptr, grp_down, 0, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+    else nano_down_kernel<false><<<gd, 128, 0, s>>>(nullptr, grp_down, 0, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+    return !fail("window down");
+}
+
 void nano_experts_force_path(int path) { g_force_path = path; }
 void nano_experts_debug_only(int which) { g_debug_only = which; }
 
@@ -738,41 +979,43 @@ int nano_experts_path_for(int64_t cap_groups, int n_in, int n_ff, int n_out) {
 #endif
 }
 
-void nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
+bool nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
                         int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
-                        float clamp, void* stream) {
-    if (cap_groups <= 0) return;
-    nano_mxfp4_grouped_on(nano_experts_path_for(cap_groups, n_in, n_ff, n_out), grp_up, grp_down, down_off, grp_start, n_groups, ent_tok,
-                          ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, stream);
+                        float clamp, void* stream, NanoDown down) {
+    if (cap_groups <= 0) return true;
+    return nano_mxfp4_grouped_on(nano_experts_path_for(cap_groups, n_in, n_ff, n_out), grp_up, grp_down, down_off, grp_start, n_groups, ent_tok,
+                          ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, stream, down);
 }
 
-void nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
+bool nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const unsigned long long* grp_down, size_t down_off,
                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
                            int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
-                           float clamp, void* stream) {
-    if (cap_groups <= 0) return;
+                           float clamp, void* stream, NanoDown down) {
+    if (cap_groups <= 0) return true;
+    if (down == NanoDown::Neuron && !nano_down_by_neuron_supported(n_ff, n_out)) return false;
     cudaStream_t s = (cudaStream_t) stream;
     (void) path;
 #if defined(NX_FAST_PATHS)
     switch (path) {
     case kNanoPathWmma:   // prompt: 128 rows a step (8 warps x 1 tile), up 4 row chunks a block, tiles of <= 32 entries (4 merged groups)
         fast_launch<0, 8, 2, 4, 1, 8, 1, 4>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in,
-                                         n_ff, n_out, clamp, s);
-        return;
+                                         n_ff, n_out, clamp, s, down);
+        return true;
     case kNanoPathWmmaSmall:   // decode: one group a tile (16 entries a pass), up 64 rows / down 32 rows a block
         fast_launch<0, 4, 1, 1, 1, 2, 1, 1>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in,
-                                         n_ff, n_out, clamp, s);
-        return;
+                                         n_ff, n_out, clamp, s, down);
+        return true;
     case kNanoPathDp4a:
         fast_launch<1, 4, 1, 1, 1, 2, 1, 1>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in,
-                                         n_ff, n_out, clamp, s);
-        return;
+                                         n_ff, n_out, clamp, s, down);
+        return true;
     default: break;
     }
 #endif
-    if (strata::nano::g_act_f16) exact_launch<true>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, s);
-    else exact_launch<false>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, s);
+    if (strata::nano::g_act_f16) exact_launch<true>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, s, down);
+    else exact_launch<false>(grp_up, grp_down, down_off, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, s, down);
+    return true;
 }
 
 int64_t nano_plan_cap_groups(int64_t n_entries, int n_expert) {
@@ -842,9 +1085,10 @@ bool runner_begin(void* user, const ExpertCall& call, std::string& err) {
     sk::nano_expert_plan(call.ids, call.T, kTopK, kExperts, r->table.up[call.moe_ord], up_stride, r->table.down[call.moe_ord],
                          down_stride, r->grp_up, r->grp_down, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap,
                          call.stream);
-    sk::nano_mxfp4_grouped(r->grp_up, r->grp_down, 0, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap, call.latent_in,
+    // (the resident tables are the model file's tensors as they are: rows)
+    (void) sk::nano_mxfp4_grouped(r->grp_up, r->grp_down, 0, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap, call.latent_in,
                            r->inter, r->parts, kExpertShape.n_in, kExpertShape.n_ff, kExpertShape.n_out,
-                           kExpertShape.act_clamp, call.stream);
+                           kExpertShape.act_clamp, call.stream, sk::NanoDown::Rows);
     sk::nano_expert_combine(r->parts, call.weights, call.latent_out, call.T, kTopK, kExpertShape.n_out, call.stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("nano gpu experts: ") + cudaGetErrorString(e); return false; }

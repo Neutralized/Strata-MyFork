@@ -187,6 +187,13 @@ inline int row_cut_tasks(int rows, int want) {
     const int units = (rows + 15) / 16, per = (units + want - 1) / want;
     return (units + per - 1) / per;
 }
+/// The tasks of one expert's down rows by neuron (NativeFmt::down_by_neuron) in a mode-7 batch of `experts` with at most `nt` tokens each.
+/// Every task walks all active neurons, so few long tasks cost less core time; one or two experts need more of them to keep the threads
+/// busy, and many tokens want fewer rows at once for L1 (measured on 8 threads, 768 rows).
+inline int neuron_cut_tasks(int rows, int experts, int nt) {
+    const int per = experts >= 3 && nt <= 4 ? 256 : 128;
+    return (rows + per - 1) / per;
+}
 /// Task p's first row; p == tasks: the end.
 inline int row_cut(int rows, int tasks, int p) {
     return p >= tasks ? rows : (int) ((int64_t) ((rows + 15) / 16) * p / tasks) * 16;
@@ -425,6 +432,7 @@ private:
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
+    std::vector<NativeActive> active_;   // as split_multi_, for down rows by neuron: made by the first batch that has them
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own
