@@ -7512,7 +7512,8 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         err = "verify (nano): stream creation failed";
         return false;
     }
-    if (copy_ == nullptr && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
+    // only fetch_dma copies on it: with the PCIe share off no window fetches an expert
+    if (!g_nano_share_off && copy_ == nullptr && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         copy_ = nullptr;
         err = "verify (nano): copy stream creation failed";
         return false;
