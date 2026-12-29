@@ -39,7 +39,7 @@ __device__ __forceinline__ float jn_ld_own(uint32_t bits16, bool h16) {
 }
 __device__ __forceinline__ uint16_t jn_st(float x, bool f16) {
     if (f16) {   // the largest finite value instead of an infinity, a NaN stays one
-        const __half h = __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x);
+        const __half h = __float2half(lanes::clamp_half(x));
         uint16_t r;
         __builtin_memcpy(&r, &h, 2);
         return r;
@@ -300,8 +300,14 @@ __device__ __forceinline__ float jn_q8_scale(const uint16_t* raw, int block) {
 }
 __device__ __forceinline__ float2 jn_q8_two(uint16_t q, float d) { return make_float2((float) (int8_t) (q & 0xFFu) * d, (float) (int8_t) (q >> 8) * d); }
 
-// ---- k_rmsnorm_tmpl<bf16>, a row a block, its values read once; H at most 256 * kNormK
+// ---- k_rmsnorm_tmpl<bf16>, a row a block, its values read once; H at most 256 * kNormK.  HC: H as a constant (0: any)
 constexpr int kNormK = 12;
+template <int HC>
+__device__ __forceinline__ bool jn_in(int h, int H) {   // the row has a value h
+    static_assert(HC == 0 || HC == 256 * kNormK);
+    return HC != 0 || h < H;
+}
+template <int HC>
 __device__ __forceinline__ float jn_inv_rms(float sumsq, int H, float eps) {   // 1 / rms of the row, sumsq: this thread's squares
     __shared__ float s_warp[9];
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -310,49 +316,62 @@ __device__ __forceinline__ float jn_inv_rms(float sumsq, int H, float eps) {   /
     lanes::lds_barrier();
     float tot = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) tot = lanes::lane_sum(tot);
-    if (tid == 0) s_warp[8] = rsqrtf(tot / (float) H + eps);
+    if (tid == 0) {
+        float mean;
+        if constexpr (HC != 0) mean = lanes::div_const<HC>(tot);   // (below 1e-30, where the two may differ, `+ eps` leaves eps)
+        else mean = tot / (float) H;
+        s_warp[8] = rsqrtf(mean + eps);
+    }
     lanes::lds_barrier();
     return s_warp[8];
 }
+template <int HC>
 __device__ __forceinline__ void jn_row16(const uint16_t* row, int H, uint16_t (&raw)[kNormK]) {
 #pragma unroll
-    for (int k = 0; k < kNormK; ++k) if (threadIdx.x + k * 256 < H) raw[k] = row[threadIdx.x + k * 256];
+    for (int k = 0; k < kNormK; ++k) if (jn_in<HC>(threadIdx.x + k * 256, H)) raw[k] = row[threadIdx.x + k * 256];
 }
+template <int HC>
 __device__ __forceinline__ void jn_row(const uint16_t* row, int H, bool h16, float (&x)[kNormK]) {   // x: this thread's values of the row
     uint16_t raw[kNormK];
-    jn_row16(row, H, raw);
+    jn_row16<HC>(row, H, raw);
 #pragma unroll
-    for (int k = 0; k < kNormK; ++k) if (threadIdx.x + k * 256 < H) x[k] = jn_ld(raw[k], h16);
+    for (int k = 0; k < kNormK; ++k) if (jn_in<HC>(threadIdx.x + k * 256, H)) x[k] = jn_ld_own(raw[k], h16);
 }
+template <int HC>
 __device__ __forceinline__ float jn_rms(const float (&x)[kNormK], int H, float eps) {   // the row's 1 / rms
     float sumsq = 0.0f;
 #pragma unroll
-    for (int k = 0; k < kNormK; ++k) if (threadIdx.x + k * 256 < H) sumsq = fmaf(x[k], x[k], sumsq);
-    return jn_inv_rms(sumsq, H, eps);
+    for (int k = 0; k < kNormK; ++k) if (jn_in<HC>(threadIdx.x + k * 256, H)) sumsq = fmaf(x[k], x[k], sumsq);
+    return jn_inv_rms<HC>(sumsq, H, eps);
 }
+template <int HC>
 __device__ __forceinline__ float jn_rms_row(const uint16_t* row, int H, float eps, bool h16, float (&x)[kNormK]) {
-    jn_row(row, H, h16, x);
-    return jn_rms(x, H, eps);
+    jn_row<HC>(row, H, h16, x);
+    return jn_rms<HC>(x, H, eps);
 }
+template <int HC>
 __device__ __forceinline__ void jn_norm_store(const float (&x)[kNormK], float inv, const uint16_t* w, uint16_t* out, int H, bool h16) {
+    uint16_t wb[kNormK];   // every load under way before the first is used
+    jn_row16<HC>(w, H, wb);
 #pragma unroll
-    for (int k = 0; k < kNormK; ++k) {
-        const int h = threadIdx.x + k * 256;
-        if (h < H) out[h] = jn_st(x[k] * inv * jn_ld(w[h], false), h16);
-    }
+    for (int k = 0; k < kNormK; ++k) if (const int h = threadIdx.x + k * 256; jn_in<HC>(h, H)) out[h] = jn_st(x[k] * inv * jn_ld(wb[k], false), h16);
 }
 // grid (2, T): block (i, t) row t of a or b
+template <int HC>
 __global__ void __launch_bounds__(256) k_nano_rmsnorm_concat(const uint16_t* __restrict__ a, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ b,
     const uint16_t* __restrict__ wb, uint16_t* __restrict__ out, int H, float eps, bool h16) {
+    if constexpr (HC != 0) H = HC;
     const int64_t t = blockIdx.y;
     const bool second = blockIdx.x != 0;
     float x[kNormK];
-    const float inv = jn_rms_row((second ? b : a) + t * H, H, eps, h16, x);
-    jn_norm_store(x, inv, second ? wb : wa, out + (2 * t + (second ? 1 : 0)) * H, H, h16);
+    const float inv = jn_rms_row<HC>((second ? b : a) + t * H, H, eps, h16, x);
+    jn_norm_store<HC>(x, inv, second ? wb : wa, out + (2 * t + (second ? 1 : 0)) * H, H, h16);
 }
 // the same with a = the tokens' Q8_0 rows; a token below 0: row t of `a`
+template <int HC>
 __global__ void __launch_bounds__(256) k_nano_token_concat(const uint8_t* __restrict__ table, const int32_t* __restrict__ tokens, const uint16_t* __restrict__ a,
     const uint16_t* __restrict__ wa, const uint16_t* __restrict__ b, const uint16_t* __restrict__ wb, uint16_t* __restrict__ out, int H, float eps, bool h16) {
+    if constexpr (HC != 0) H = HC;
     const int64_t t = blockIdx.y;
     const bool second = blockIdx.x != 0;
     const int id = second ? -1 : tokens[t], row_bytes = H / 32 * 34;
@@ -363,60 +382,66 @@ __global__ void __launch_bounds__(256) k_nano_token_concat(const uint8_t* __rest
 #pragma unroll
         for (int k = 0; k < kNormK; ++k) {
             const int h = threadIdx.x + k * 256;
-            if (h < H) {
+            if (jn_in<HC>(h, H)) {
                 const float2 v = jn_q8_two(raw[17 * (h >> 5) + 1 + ((h & 31) >> 1)], jn_q8_scale(raw, h >> 5));
                 x[k] = (h & 1) ? v.y : v.x;
             }
         }
-    } else jn_row((second ? b : a) + t * H, H, h16, x);
-    const float inv = jn_rms(x, H, eps);
-    jn_norm_store(x, inv, second ? wb : wa, out + (2 * t + (second ? 1 : 0)) * H, H, h16);
+    } else jn_row<HC>((second ? b : a) + t * H, H, h16, x);
+    const float inv = jn_rms<HC>(x, H, eps);
+    jn_norm_store<HC>(x, inv, second ? wb : wa, out + (2 * t + (second ? 1 : 0)) * H, H, h16);
 }
+template <int HC>
 __global__ void __launch_bounds__(256) k_nano_rmsnorm_two(const uint16_t* __restrict__ in, const uint16_t* __restrict__ wa, uint16_t* __restrict__ out_a,
     const uint16_t* __restrict__ wb, uint16_t* __restrict__ out_b, int H, float eps, bool h16) {
+    if constexpr (HC != 0) H = HC;
     const int64_t t = blockIdx.x;
     float x[kNormK];
-    const float inv = jn_rms_row(in + t * H, H, eps, h16, x);
-    jn_norm_store(x, inv, wa, out_a + t * H, H, h16);
-    jn_norm_store(x, inv, wb, out_b + t * H, H, h16);
+    const float inv = jn_rms_row<HC>(in + t * H, H, eps, h16, x);
+    jn_norm_store<HC>(x, inv, wa, out_a + t * H, H, h16);
+    jn_norm_store<HC>(x, inv, wb, out_b + t * H, H, h16);
 }
+template <int HC>
 __global__ void __launch_bounds__(256) k_nano_rmsnorm_row(const uint16_t* __restrict__ in, const int32_t* __restrict__ row, const uint16_t* __restrict__ w,
     uint16_t* __restrict__ out, int H, float eps, bool h16) {
+    if constexpr (HC != 0) H = HC;
     float x[kNormK];
-    const float inv = jn_rms_row(in + (int64_t) *row * H, H, eps, h16, x);
-    jn_norm_store(x, inv, w, out, H, h16);
+    const float inv = jn_rms_row<HC>(in + (int64_t) *row * H, H, eps, h16, x);
+    jn_norm_store<HC>(x, inv, w, out, H, h16);
 }
 // The drafter's residual (nc_add_bf16, k_rmsnorm_tmpl): a sum is rounded to 16 bits before the next step reads it, as if it had been stored.
 __device__ __forceinline__ uint16_t jn_add16(uint16_t a, uint16_t b, bool h16) { return jn_st(jn_ld_own(a, h16) + jn_ld_own(b, h16), h16); }
-template <bool H16>
+template <int HC, bool H16>
 __global__ void __launch_bounds__(256) k_nano_add_rmsnorm(uint16_t* __restrict__ x, const uint16_t* __restrict__ y, const uint16_t* __restrict__ w,
     uint16_t* __restrict__ out, int H, float eps) {
+    if constexpr (HC != 0) H = HC;
     const int64_t at = (int64_t) blockIdx.x * H;
     uint16_t a[kNormK], b[kNormK];
-    jn_row16(x + at, H, a);
-    jn_row16(y + at, H, b);
+    jn_row16<HC>(x + at, H, a);
+    jn_row16<HC>(y + at, H, b);
     float v[kNormK], sumsq = 0.0f;
 #pragma unroll
     for (int k = 0; k < kNormK; ++k) {
         const int h = threadIdx.x + k * 256;
-        if (h < H) { const uint16_t s = jn_add16(a[k], b[k], H16); x[at + h] = s; v[k] = jn_ld_own(s, H16); sumsq = fmaf(v[k], v[k], sumsq); }
+        if (jn_in<HC>(h, H)) { const uint16_t s = jn_add16(a[k], b[k], H16); x[at + h] = s; v[k] = jn_ld_own(s, H16); sumsq = fmaf(v[k], v[k], sumsq); }
     }
-    jn_norm_store(v, jn_inv_rms(sumsq, H, eps), w, out + at, H, H16);
+    jn_norm_store<HC>(v, jn_inv_rms<HC>(sumsq, H, eps), w, out + at, H, H16);
 }
-template <bool H16, bool ACT>
+template <int HC, bool H16, bool ACT>
 __global__ void __launch_bounds__(256) k_nano_add2_rmsnorm(const uint16_t* __restrict__ x, const uint16_t* __restrict__ y, const uint16_t* __restrict__ z,
     const int32_t* __restrict__ row, const uint16_t* __restrict__ w, uint16_t* __restrict__ out, int H, float eps, PlanesAct* __restrict__ act) {
+    if constexpr (HC != 0) H = HC;
     const int64_t at = (int64_t) (row != nullptr ? *row : (int) blockIdx.x) * H;
     uint16_t a[kNormK], b[kNormK], c[kNormK];
-    jn_row16(x + at, H, a);
-    jn_row16(y + at, H, b);
-    jn_row16(z + at, H, c);
+    jn_row16<HC>(x + at, H, a);
+    jn_row16<HC>(y + at, H, b);
+    jn_row16<HC>(z + at, H, c);
     float v[kNormK], sumsq = 0.0f;
 #pragma unroll
     for (int k = 0; k < kNormK; ++k)
-        if (threadIdx.x + k * 256 < H) { v[k] = jn_ld_own(jn_add16(a[k], jn_add16(b[k], c[k], H16), H16), H16); sumsq = fmaf(v[k], v[k], sumsq); }
+        if (jn_in<HC>(threadIdx.x + k * 256, H)) { v[k] = jn_ld_own(jn_add16(a[k], jn_add16(b[k], c[k], H16), H16), H16); sumsq = fmaf(v[k], v[k], sumsq); }
     uint16_t* o = out + (int64_t) blockIdx.x * H;
-    jn_norm_store(v, jn_inv_rms(sumsq, H, eps), w, o, H, H16);
+    jn_norm_store<HC>(v, jn_inv_rms<HC>(sumsq, H, eps), w, o, H, H16);
     if constexpr (ACT) {   // a warp a block of 32, from the values as stored
 #pragma unroll
         for (int k = 0; k < kNormK; ++k) planes_act_block(jn_ld_own(o[threadIdx.x + k * 256], H16), (int) (threadIdx.x >> 5) + k * 8, threadIdx.x & 31, *act);
@@ -625,7 +650,8 @@ void nano_gdp_conv_unpack(const NanoConvPart (&p)[3], void* decay, void* beta, i
 
 void nano_rmsnorm_concat(const uint16_t* a, const uint16_t* wa, const uint16_t* b, const uint16_t* wb, uint16_t* out, int T, int H, float eps, void* stream) {
     jn_norm_shape(H);
-    k_nano_rmsnorm_concat<<<dim3(2, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(a, wa, b, wb, out, H, eps, nano_act_f16());
+    const auto k = H == kJnLiveH ? k_nano_rmsnorm_concat<kJnLiveH> : k_nano_rmsnorm_concat<0>;
+    k<<<dim3(2, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(a, wa, b, wb, out, H, eps, nano_act_f16());
     jn_check("nano_rmsnorm_concat");
 }
 void nano_token_rmsnorm_concat(const void* table, const int32_t* tokens, const uint16_t* a, const uint16_t* wa, const uint16_t* b, const uint16_t* wb,
@@ -633,22 +659,26 @@ void nano_token_rmsnorm_concat(const void* table, const int32_t* tokens, const u
     if (T < 1) return;
     jn_norm_shape(H);
     jn_q8_shape("nano_token_rmsnorm_concat", table, H);
-    k_nano_token_concat<<<dim3(2, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), tokens, a, wa, b, wb, out, H, eps, nano_act_f16());
+    const auto k = H == kJnLiveH ? k_nano_token_concat<kJnLiveH> : k_nano_token_concat<0>;
+    k<<<dim3(2, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(table), tokens, a, wa, b, wb, out, H, eps, nano_act_f16());
     jn_check("nano_token_rmsnorm_concat");
 }
 void nano_rmsnorm_two(const uint16_t* in, const uint16_t* wa, uint16_t* out_a, const uint16_t* wb, uint16_t* out_b, int T, int H, float eps, void* stream) {
     jn_norm_shape(H);
-    k_nano_rmsnorm_two<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(in, wa, out_a, wb, out_b, H, eps, nano_act_f16());
+    const auto k = H == kJnLiveH ? k_nano_rmsnorm_two<kJnLiveH> : k_nano_rmsnorm_two<0>;
+    k<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(in, wa, out_a, wb, out_b, H, eps, nano_act_f16());
     jn_check("nano_rmsnorm_two");
 }
 void nano_rmsnorm_row(const uint16_t* in, const int32_t* row, const uint16_t* w, uint16_t* out, int H, float eps, void* stream) {
     jn_norm_shape(H);
-    k_nano_rmsnorm_row<<<1, 256, 0, (cudaStream_t) stream>>>(in, row, w, out, H, eps, nano_act_f16());
+    const auto k = H == kJnLiveH ? k_nano_rmsnorm_row<kJnLiveH> : k_nano_rmsnorm_row<0>;
+    k<<<1, 256, 0, (cudaStream_t) stream>>>(in, row, w, out, H, eps, nano_act_f16());
     jn_check("nano_rmsnorm_row");
 }
 void nano_add_rmsnorm(uint16_t* x, const uint16_t* y, const uint16_t* w, uint16_t* out, int T, int H, float eps, void* stream) {
     jn_norm_shape(H);
-    const auto k = nano_act_f16() ? k_nano_add_rmsnorm<true> : k_nano_add_rmsnorm<false>;
+    const auto k = H == kJnLiveH ? (nano_act_f16() ? k_nano_add_rmsnorm<kJnLiveH, true> : k_nano_add_rmsnorm<kJnLiveH, false>)
+                                 : (nano_act_f16() ? k_nano_add_rmsnorm<0, true> : k_nano_add_rmsnorm<0, false>);
     k<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(x, y, w, out, H, eps);
     jn_check("nano_add_rmsnorm");
 }
@@ -656,7 +686,9 @@ void nano_add2_rmsnorm(const uint16_t* x, const uint16_t* y, const uint16_t* z, 
     jn_norm_shape(H);
     if (act != nullptr && (!nano_planes_shape(H, 1) || (row == nullptr && T != 1))) { std::fprintf(stderr, "[nano] FATAL: head activations of %d rows of %d\n", T, H); std::abort(); }
     const bool h16 = nano_act_f16();
-    const auto k = act == nullptr ? (h16 ? k_nano_add2_rmsnorm<true, false> : k_nano_add2_rmsnorm<false, false>) : (h16 ? k_nano_add2_rmsnorm<true, true> : k_nano_add2_rmsnorm<false, true>);
+    const auto k = act != nullptr ? (h16 ? k_nano_add2_rmsnorm<kJnLiveH, true, true> : k_nano_add2_rmsnorm<kJnLiveH, false, true>)   // (nano_planes_shape's K)
+                 : H == kJnLiveH  ? (h16 ? k_nano_add2_rmsnorm<kJnLiveH, true, false> : k_nano_add2_rmsnorm<kJnLiveH, false, false>)
+                                  : (h16 ? k_nano_add2_rmsnorm<0, true, false> : k_nano_add2_rmsnorm<0, false, false>);
     k<<<row != nullptr ? 1u : (unsigned) T, 256, 0, (cudaStream_t) stream>>>(x, y, z, row, w, out, H, eps, static_cast<PlanesAct*>(act));
     jn_check("nano_add2_rmsnorm");
 }
