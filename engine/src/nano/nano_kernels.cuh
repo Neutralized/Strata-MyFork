@@ -178,6 +178,7 @@ bool nano_router_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, float* C, 
 bool nano_kv_f16();
 /// f32_mid.hpp g_act_f16: the activation rows are fp16.  The kernels' host functions here ask it themselves.
 inline bool nano_act_f16() { return strata::nano::g_act_f16; }
+bool nano_blas_wanted();   ///< a product of this start may go through the BLAS library: a scratch then makes a handle, which costs device memory
 bool nano_prompt_wmma();   ///< this card runs a prompt's Q8_0 products on matrix cores
 /// fp16 rows times an F32 / exact bf16 matrix; out: Cf (F32), else C (bf16)
 void nano_linear_h16(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, float* Cf, int M, cudaStream_t stream);

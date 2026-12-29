@@ -4,7 +4,7 @@
 //
 // One Scratch per device and stream chain: a block call uses it in stream order and keeps nothing in it between calls,
 // so every block of a stage (and the MTP block) can share one.  GPU-free header: device pointers are raw (bf16 =
-// uint16_t bits); `blas` holds the hipblasHandle_t / cublasHandle_t the prompt GEMMs run on.
+// uint16_t bits); `blas` holds the hipblasHandle_t / cublasHandle_t the prompt GEMMs run on, null where none does.
 #pragma once
 
 #include <cstddef>
@@ -18,7 +18,7 @@ struct LayerWeights;
 struct Scratch {
     int max_T = 0;
     int64_t max_ctx = 0;
-    void* blas = nullptr;                 ///< hipblasHandle_t (created by scratch_create, or the caller's)
+    void* blas = nullptr;                 ///< hipblasHandle_t (created by scratch_create, or the caller's); null when no product uses it
     bool owns_blas = false;
     void* base = nullptr;                 ///< the one device allocation everything below points into
     size_t bytes = 0;
@@ -73,7 +73,7 @@ size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0);
 /// device; 0 (the trunk's largest) on a GPU whose GEMM needs converted activations beside the weight.
 size_t widest_q8_weight(const LayerWeights& w);
 bool tight_buffers();   ///< STRATA_NANO_TIGHT_BUFFERS (default on)
-/// Allocates the scratch on the current device (and a BLAS handle unless `blas` is given).  False with `err`.
+/// Allocates the scratch on the current device (and a BLAS handle where a product may use one, unless `blas` is given).  False with `err`.
 bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0);
 /// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
 /// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.

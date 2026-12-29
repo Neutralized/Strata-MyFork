@@ -1142,7 +1142,7 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
     }
     s.base = base;
     carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, widest_weight);
-    if (blas != nullptr) {
+    if (blas != nullptr || !nano_blas_wanted()) {
         s.blas = blas;
     } else {
         cublasHandle_t h = nullptr;
@@ -1166,7 +1166,7 @@ bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t 
     }
     carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0);
     s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
-    if (blas != nullptr) {
+    if (blas != nullptr || !nano_blas_wanted()) {
         s.blas = blas;
     } else {
         cublasHandle_t h = nullptr;
