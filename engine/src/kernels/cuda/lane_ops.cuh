@@ -54,6 +54,14 @@ __device__ __forceinline__ float lane_fmax(float v) {
     if constexpr (O > 1) return lane_fmax<O / 2>(v);
     else return v;
 }
+/// the same with the larger of two unsigned integers
+template <int O = 16>
+__device__ __forceinline__ uint32_t lane_umax(uint32_t v) {
+    const uint32_t o = lane_xor<O>(v);
+    v = o > v ? o : v;
+    if constexpr (O > 1) return lane_umax<O / 2>(v);
+    else return v;
+}
 /// the largest value of the wave
 __device__ __forceinline__ uint64_t lane_max(uint64_t v) {
 #pragma unroll

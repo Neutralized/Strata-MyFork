@@ -30,6 +30,13 @@ __device__ __forceinline__ float jn_ld(uint32_t bits16, bool f16) {
     __builtin_memcpy(&h, &r, 2);
     return __half2float(h);
 }
+__device__ __forceinline__ float jn_ld_own(uint32_t bits16, bool h16) {
+    float x = jn_ld(bits16, h16);
+#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+v"(x));   // a conversion of its own: v_fma_mix, which a product or a sum may become, takes an fp16 denormal as 0
+#endif
+    return x;
+}
 __device__ __forceinline__ uint16_t jn_st(float x, bool f16) {
     if (f16) {   // the largest finite value instead of an infinity, a NaN stays one
         const __half h = __float2half(lanes::clamp_half(x));
@@ -394,13 +401,6 @@ __global__ void __launch_bounds__(256) k_nano_rmsnorm_row(const uint16_t* __rest
     jn_norm_store<HC>(x, inv, w, out, H, h16);
 }
 // The drafter's residual (nc_add_bf16, k_rmsnorm_tmpl): a sum is rounded to 16 bits before the next step reads it, as if it had been stored.
-__device__ __forceinline__ float jn_ld_own(uint16_t bits16, bool h16) {
-    float x = jn_ld(bits16, h16);
-#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
-    __asm__("" : "+v"(x));   // a conversion of its own: v_fma_mix, which a sum may become, takes an fp16 denormal as 0
-#endif
-    return x;
-}
 __device__ __forceinline__ uint16_t jn_add16(uint16_t a, uint16_t b, bool h16) { return jn_st(jn_ld_own(a, h16) + jn_ld_own(b, h16), h16); }
 template <int HC, bool H16>
 __global__ void __launch_bounds__(256) k_nano_add_rmsnorm(uint16_t* __restrict__ x, const uint16_t* __restrict__ y, const uint16_t* __restrict__ w,
