@@ -85,8 +85,8 @@ struct Up {
         return true;
     }
 
-    /// UP gguf_upload_linear's raw path: the block bytes unchanged.
-    bool raw(const std::string& name, int rows, int cols, QMat& q) {
+    /// UP gguf_upload_linear's raw path: the block bytes unchanged (`at`: into memory the caller has).
+    bool raw(const std::string& name, int rows, int cols, QMat& q, uint8_t* at = nullptr) {
         const uint8_t* p = nullptr;
         const strata::TensorInfo* t = find(name, p);
         if (t == nullptr) return false;
@@ -96,10 +96,21 @@ struct Up {
         q.cols = cols;
         q.row_bytes = row_bytes_of(t->type, cols);
         if (q.row_bytes == 0 || strata::tensor_payload_bytes(*t) != q.bytes()) { err = name + ": not [" + std::to_string(rows) + " x " + std::to_string(cols) + "]"; return false; }
-        void* d = alloc(q.bytes());
+        void* d = at != nullptr ? at : alloc(q.bytes());
         if (d == nullptr || !h2d(d, p, q.bytes())) return false;
         q.d = (const uint8_t*) d;
         return true;
+    }
+    /// Two matrices in one allocation.  AMD's runtime rounds a request below 4 MiB up to a power of two, so two of 2.39 MiB take 8 MiB
+    /// apart and 4.8 together.
+    bool raw_pair(const std::string& an, int arows, int acols, QMat& a, const std::string& bn, int brows, int bcols, QMat& b) {
+        const uint8_t* p = nullptr;
+        const strata::TensorInfo* const ta = find(an, p);
+        const strata::TensorInfo* const tb = ta != nullptr ? find(bn, p) : nullptr;
+        if (tb == nullptr) return false;
+        const size_t b_at = ((size_t) strata::tensor_payload_bytes(*ta) + 255) & ~(size_t) 255;
+        uint8_t* const d = (uint8_t*) alloc(b_at + (size_t) strata::tensor_payload_bytes(*tb));
+        return d != nullptr && raw(an, arows, acols, a, d) && raw(bn, brows, bcols, b, d + b_at);
     }
     /// The router: a F32 matrix whose values are all exact bf16 goes up as bf16 (half the VRAM and half the reads per token; the
     /// kernels widen it back, so every product has the same bits).  Any other matrix, or STRATA_NANO_ROUTER_BF16=0: raw.
@@ -263,8 +274,9 @@ struct Up {
         const int H = kHidden;
         if (wide && !f32(bp + ".hc_moe_read.weight", kStreams, o.hc_moe_read)) return false;
         return bf16(bp + ".ffn_pre_exp_norm.weight", H, o.pre_exp_norm) && router(bp + ".ffn_gate_inp.weight", kExperts, H, o.router) &&
-               f32(bp + ".exp_probs_b.bias", kExperts, o.exp_probs_b) && raw(bp + ".ffn_latent_down.weight", kLatent, H, o.latent_down) &&
-               bf16(bp + ".ffn_routed_norm.weight", kLatent, o.routed_norm) && raw(bp + ".ffn_latent_up.weight", H, kLatent, o.latent_up) &&
+               f32(bp + ".exp_probs_b.bias", kExperts, o.exp_probs_b) &&
+               raw_pair(bp + ".ffn_latent_down.weight", kLatent, H, o.latent_down, bp + ".ffn_latent_up.weight", H, kLatent, o.latent_up) &&
+               bf16(bp + ".ffn_routed_norm.weight", kLatent, o.routed_norm) &&
                raw(bp + ".ffn_up_shexp.weight", kSharedFF, H, o.shared_up) && raw(bp + ".ffn_down_shexp.weight", H, kSharedFF, o.shared_down);
     }
 };
