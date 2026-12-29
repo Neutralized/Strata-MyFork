@@ -267,6 +267,22 @@ __global__ void __launch_bounds__(RT) resolve_nano_kernel(KvStreamMap m, const i
     resolve_place(m, epoch, &s_nmiss, &s_lookups);
 }
 
+// copy_kernel for that resolve, a cell a block: its K and its V row (`n` uint4 each) are requested together, so a block waits for the bus once.
+// 32 threads: a cell's run is 512 B = 32 lanes x 16 B (a QSA block's 4,224 B fill 128 threads), and more blocks keep more PCIe reads in
+// flight for a cold window's thousands of cells.
+__global__ void __launch_bounds__(32) copy_cells_kernel(KvStreamMap m, const uint4* __restrict__ host_k, const uint4* __restrict__ host_v,
+                                                        uint4* __restrict__ slot_k, uint4* __restrict__ slot_v, int n) {
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        for (int i = threadIdx.x; i < n; i += 32) {
+            const uint4 kv = host_k[b * n + i], vv = host_v[b * n + i];
+            slot_k[sl * n + i] = kv;
+            slot_v[sl * n + i] = vv;
+        }
+    }
+}
+
 // kv_stream_warm_nano: (1) every slot evicted (its cell's table entry -1, the slot free), (2) slot i <- cell c0 + i.  Two
 // launches so no cell's new entry is cleared by (1).  The control words stay (epoch, counters); the hand goes to slot w: the
 // free slots past the warmed ones are taken first, then (wrapping) slot 0, the oldest warmed cell.
@@ -401,22 +417,11 @@ void kv_stream_resolve_nano(const KvStreamMap& m, uint16_t* slot_k, uint16_t* sl
                      (long long) m.n_slots, (long long) most, RT);
         std::exit(1);
     }
-    // the runs of kKvF16 with one cell a page and one KV head: K and V rows of `row_bf16` values (Nano: 256, 512 B)
-    QsaShapes s{};
-    s.n_head_kv = 1;
-    s.page_size = 1;
-    s.head_dim = row_bf16;
-    QsaAttnPools slots{};
-    slots.k_pool = slot_k;
-    slots.v_pool = slot_v;
-    KvHostPools host{};
-    host.k_pool = const_cast<uint16_t*>(host_k);
-    host.v_pool = const_cast<uint16_t*>(host_v);
     resolve_nano_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, topk, pos_d, pos, T);
     check("resolve nano");
-    // copy_kernel as QSA launches it, but 32 threads a block: a cell's run is 512 B = 32 lanes x 16 B (a QSA block's
-    // 4,224 B fill 128 threads), and more blocks keep more PCIe reads in flight for a cold window's thousands of cells
-    copy_kernel<<<512, 32, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, kKvF16, s));
+    // K and V rows of `row_bf16` values (Nano: 256, 512 B)
+    copy_cells_kernel<<<512, 32, 0, (cudaStream_t) stream>>>(m, reinterpret_cast<const uint4*>(host_k), reinterpret_cast<const uint4*>(host_v),
+                                                             reinterpret_cast<uint4*>(slot_k), reinterpret_cast<uint4*>(slot_v), row_bf16 / 8);
     check("copy nano");
 }
 
