@@ -6,6 +6,8 @@
 //   sum:      the wait for the pool's rows, the weighted sum and its norm in one launch against the three; no, some and all rows from the
 //             card, a flag that comes late and one that never comes (each of these waits ends after 1.2 s on Windows)
 //   plan:     the wait for a window's plan and its copy with 16 bytes a read against 4 (nano_decsig_before.cu); the same two flags
+//   layers:   both in a captured graph of several rings that read the same mapped words, other rows and another plan at each ring, against
+//             the old launches one at a time
 #include "nano_kernels.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/nano_experts.hpp"
@@ -203,6 +205,30 @@ void inner_rows() {
     g_act_f16 = act0;
 }
 
+// Launches `f`, which is to wait for a flag that is down, and says whether it was waiting `delay` seconds after it could start.  In front of
+// it stand a gate, open once `f` and all the rest are submitted, and a word that says the gate's launch is through; behind it a word that
+// must not have come yet.  w: 64 mapped words (gate, start, end, the gate's error, 16 apart).  to_end: `f` has nothing to wait for; true when it ended
+bool under_way(const Mapped<uint32_t>& w, const Go& f, double delay, bool to_end = false) {
+    volatile uint32_t* h = w.h;
+    h[0] = h[16] = h[32] = 0; fence();
+    sk::wait_handoff(w.d, 1, w.d + 48, 0ull, st); sk::end_mark(w.d + 16, 1, st);
+    f();
+    sk::end_mark(w.d + 32, 1, st); (void) cudaStreamQuery(st);
+    h[0] = 1;
+    const auto comes = [&](int i) { const double t = clock_s(); while (h[i] != 1) { strata_cpu_pause(); if (clock_s() - t > 1.0) return false; } return true; };
+    if (!comes(16)) return false;
+    if (to_end) return comes(32);
+    const double t = clock_s(); while (clock_s() - t < delay) strata_cpu_pause();
+    return h[32] == 0;
+}
+struct Late {   // cases whose flag came late
+    size_t n = 0, waited = 0, passed = 0, wrong = 0;
+    int failed() const { return waited == 0 || passed != 0 || wrong != 0; }
+    std::string text() const {
+        return "flag raised late: " + std::to_string(n) + " cases, " + std::to_string(waited) + " seen waiting, " + std::to_string(passed) + " went on without it, " + std::to_string(wrong) + " wrong";
+    }
+};
+
 // ---- a window's rings: each layer's latent and ids go to the same mapped words, the host copies them at the ring and lets the next layer go
 void doorbell() {
     constexpr int kRings = 19, kWindows = 1500;
@@ -262,7 +288,7 @@ void doorbell() {
 void sum_norm() {
     using bf = __nv_bfloat16;
     const bool act0 = g_act_f16;
-    size_t diff = 0, cases = 0, late = 0, lates = 0;
+    size_t diff = 0, cases = 0, held_n = 0, held_bad = 0; Late late;
     std::string times;
     for (int act = 0; act < 2; ++act) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 16}) for (int hits = 0; hits < 5; ++hits) {
         // hits 0: none, 1: about half, 2: all, 3: the first token's only, 4: as 1, the list in another order and with rows of other tokens
@@ -280,6 +306,7 @@ void sum_norm() {
         float *parts = (float*) alloc((size_t) ne * IO * 4), *sum = (float*) alloc((size_t) T * IO * 4);
         uint16_t* o = (uint16_t*) alloc((size_t) T * IO * 2);
         auto flag = mapped<uint32_t>(16), err = mapped<uint32_t>(16);
+        const auto way = mapped<uint32_t>(64);
         flag.h[0] = 7; fence();
         const Go old = [&] {
             sk::wait_handoff_rows(flag.d, 7, err.d, parts, y.d, hr, ne, IO, dst, cnt, st);
@@ -294,10 +321,11 @@ void sum_norm() {
         if (kind == 0) for (int i = 0; i < (T <= 3 ? 40 : 8); ++i) {
             std::fill(y.h, y.h + (size_t) ne * IO, 1e9f + (float) i); *(volatile uint32_t*) flag.h = 6; fence();
             CK(cudaMemsetAsync(o, 0xAB, on.bytes, st));
-            joined(nullptr)(); (void) cudaStreamQuery(st);
-            const double t = clock_s(); while (clock_s() - t < 1e-4 * (1 + i % 4)) strata_cpu_pause();
+            const bool all = n == ne, ok = under_way(way, joined(nullptr), 1e-4 * (1 + i % 4), all);
+            if (all) { ++held_n; held_bad += !ok; }   // every row the card's: ends without the flag
+            else { ++late.n; late.waited += ok; late.passed += !ok && *(volatile uint32_t*) (way.h + 32) == 1; }
             std::memcpy(y.h, cpu.data(), cpu.size() * 4); fence(); *(volatile uint32_t*) flag.h = 7;
-            late += differ(an, result({on})) != 0; ++lates;
+            late.wrong += differ(an, result({on})) != 0;
         }
         if (err.h[0] != 0) { std::printf("decsig sum: a wait gave up although its flag was there\n"); ++bad; }
         if (kind == 0 && act && T <= 3 && hits < 3) { char b[96]; const double t0 = us(old), t1 = us(joined(nullptr)); std::snprintf(b, sizeof b, "  T%d %s %.1f -> %.1f", T, hits == 0 ? "no hits" : hits == 1 ? "some" : "all", t0, t1); times += b; }
@@ -331,23 +359,25 @@ void sum_norm() {
         release();
     }
     g_act_f16 = act0;
-    bad += diff != 0 || late != 0;
-    std::printf("decsig sum and norm: %zu cases, %zu differing bytes; flag raised late: %zu of %zu wrong; us%s\n", cases, diff, late, lates, times.c_str());
+    bad += diff != 0 || late.failed() || held_bad != 0;
+    std::printf("decsig sum and norm: %zu cases, %zu differing bytes; %s; every row on the card: %zu cases, %zu did not end without the flag; us%s\n", cases, diff, late.text().c_str(), held_n,
+                held_bad, times.c_str());
 }
 
 // ---- a window's plan: the wait for flag A and the copy to the card
+int plan_words(int T) { const int cap = T * K, p = (4 + (cap + 1) + 2 * cap + 1) & ~1; return (p + 4 * cap + cap + 1 + 3) & ~3; }   // verify.cpp NanoWinSizes
 void plan() {
-    size_t diff = 0, cases = 0, late = 0, lates = 0;
+    size_t diff = 0, cases = 0; Late late;
     std::string times;
-    const auto words = [](int T) { const int cap = T * K, p = (4 + (cap + 1) + 2 * cap + 1) & ~1; return (p + 4 * cap + cap + 1 + 3) & ~3; };   // verify.cpp NanoWinSizes
     std::vector<int> sizes = {1, 3, 4, 5, 127, 128, 511, 512, 513, 514, 515, 516, 2049};
-    for (int T : {1, 2, 3, 4, 6, 8, 16}) sizes.push_back(words(T));
+    for (int T : {1, 2, 3, 4, 6, 8, 16}) sizes.push_back(plan_words(T));
     for (int n : sizes) for (int off : {0, 1}) {   // off: neither side on 16 bytes
         std::vector<int32_t> v((size_t) n + 8), odd((size_t) n + 8, -1);
         for (auto& x : v) x = (int32_t) rng();
         auto src = mapped<int32_t>(v.size()); std::memcpy(src.h, v.data(), v.size() * 4);
         int32_t* dst = (int32_t*) alloc(v.size() * 4);
         auto flag = mapped<uint32_t>(16), err = mapped<uint32_t>(16);
+        const auto way = mapped<uint32_t>(64);
         flag.h[0] = 7; fence();
         const Go old = [&] { decsig_before::wait_handoff_copy_i32(flag.d, 7, err.d, dst + off, src.d + off, n, st); };
         const Go now = [&] { sk::wait_handoff_copy_i32(flag.d, 7, err.d, dst + off, src.d + off, n, st); };
@@ -358,14 +388,14 @@ void plan() {
         for (int i = 0; i < 40; ++i) {   // the words and the flag only once the kernel waits
             std::memcpy(src.h, odd.data(), odd.size() * 4); *(volatile uint32_t*) flag.h = 6; fence();
             CK(cudaMemsetAsync(dst, 0xAB, v.size() * 4, st));
-            now(); (void) cudaStreamQuery(st);
-            const double t = clock_s(); while (clock_s() - t < 1e-4 * (1 + i % 4)) strata_cpu_pause();
+            const bool ok = under_way(way, now, 1e-4 * (1 + i % 4));
+            ++late.n; late.waited += ok; late.passed += !ok && *(volatile uint32_t*) (way.h + 32) == 1;
             std::memcpy(src.h, v.data(), v.size() * 4); fence(); *(volatile uint32_t*) flag.h = 7;
-            late += differ(a, result(all)) != 0; ++lates;
+            late.wrong += differ(a, result(all)) != 0;
         }
         if (err.h[0] != 0) { std::printf("decsig plan: a wait gave up although its flag was there\n"); ++bad; }
-        for (int T : {1, 2, 3, 4, 8, 16}) if (off == 0 && n == words(T)) { char b[96]; const double t0 = us(old), t1 = us(now); std::snprintf(b, sizeof b, "  %d rows' plan (%d words) %.1f -> %.1f", T, n, t0, t1); times += b; }
-        if (n == words(4) && off == 0) {   // the flag never comes
+        for (int T : {1, 2, 3, 4, 8, 16}) if (off == 0 && n == plan_words(T)) { char b[96]; const double t0 = us(old), t1 = us(now); std::snprintf(b, sizeof b, "  %d rows' plan (%d words) %.1f -> %.1f", T, n, t0, t1); times += b; }
+        if (n == plan_words(4) && off == 0) {   // the flag never comes
             *(volatile uint32_t*) flag.h = 6; fence();
             const auto b0 = run(all, old); const uint32_t e0 = err.h[0]; err.h[0] = 0; fence();
             const auto b1 = run(all, now); const uint32_t e1 = err.h[0];
@@ -375,8 +405,88 @@ void plan() {
         }
         release();
     }
-    bad += diff != 0 || late != 0;
-    std::printf("decsig plan: %zu cases, %zu differing bytes; flag raised late: %zu of %zu wrong; us%s\n", cases, diff, late, lates, times.c_str());
+    bad += diff != 0 || late.failed();
+    std::printf("decsig plan: %zu cases, %zu differing bytes; %s; us%s\n", cases, diff, late.text().c_str(), times.c_str());
+}
+
+// ---- a window's MoE layers in one graph, as nano_record strings them: ring, plan, rows.  Every ring reads its plan and the pool's rows where the
+// ring before it read others: what a cache kept from there would show as that ring's result
+void layers() {
+    using bf = __nv_bfloat16;
+    constexpr int kRings = 19, kWindows = 3 * kRings;
+    const bool act0 = g_act_f16; g_act_f16 = true;
+    for (int T : {1, 2, 3, 4, 8}) {
+        const size_t ne = (size_t) T * K, nr = ne * IO, no = (size_t) T * IO, nw = (size_t) plan_words(T), list = 4 + (ne + 1);
+        std::vector<std::vector<float>> cpu(kRings); std::vector<std::vector<int32_t>> pl(kRings);   // variant (ring + window) % kRings at a ring
+        std::vector<const int32_t*> pd(kRings); std::vector<const float*> w(kRings);
+        for (int v = 0; v < kRings; ++v) {
+            cpu[v] = gen(nr, 1.0f); pl[v].resize(nw);
+            for (auto& x : pl[v]) x = (int32_t) rng();
+            int32_t n = 0;   // the card's rows: none, about half, all, the first token's, about half
+            for (size_t i = 0; i < ne; ++i) if (v % 5 == 2 || (v % 5 == 3 && i < (size_t) K) || (v % 5 % 3 == 1 && rng() % 2)) pl[v][list + n++] = (int32_t) i;
+            pl[v][1] = n;
+            pd[v] = up(pl[v]); w[v] = up(gen(ne, 0.4f));
+        }
+        const float *hr = up(gen(nr, 1.0f)), *lat = up(gen(no / 2, 1.0f)); const int32_t* ids = up(std::vector<int32_t>(ne, 1)); const uint16_t* norm = up(to16(gen(IO, 1.0f), false));
+        float *parts = (float*) alloc(nr * 4), *sum = (float*) alloc(no * 4); uint16_t* o = (uint16_t*) alloc(kRings * no * 2);
+        int32_t *plan_d = (int32_t*) alloc(nw * 4), *seen = (int32_t*) alloc(kRings * nw * 4);
+        auto lm = mapped<float>(no / 2), y = mapped<float>(nr); auto im = mapped<int32_t>(ne), pm = mapped<int32_t>(nw);
+        auto seq = mapped<uint32_t>(16), flagA = mapped<uint32_t>(16), flag = mapped<uint32_t>(16), err = mapped<uint32_t>(16);
+        volatile uint32_t *hs = seq.h, *hA = flagA.h, *hf = flag.h;
+        std::vector<std::vector<uint16_t>> want(kRings);   // the first windows by the old launches, each ring finished before the next one's rows are written
+        *hf = 1; fence();
+        for (int win = 0; win < kRings; ++win) {
+            for (int r = 0; r < kRings; ++r) {
+                const int v = (r + win) % kRings;
+                std::memcpy(y.h, cpu[v].data(), nr * 4); fence();
+                sk::wait_handoff_rows(flag.d, 1, err.d, parts, y.d, hr, (int64_t) ne, IO, pd[v] + list, pd[v] + 1, st);
+                sk::nano_expert_combine(parts, w[r], sum, T, K, IO, st);
+                nc_rmsnorm_f32_to_bf16(sum, (const bf*) norm, (bf*) o + r * no, T, IO, kRmsEps, st, nullptr);
+                CK(cudaStreamSynchronize(st));
+            }
+            want[win] = get(o, kRings * no);
+        }
+        cudaGraph_t g; cudaGraphExec_t ex;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        for (int r = 0; r < kRings; ++r) {
+            const uint32_t k = (uint32_t) r + 1;
+            sk::doorbell_publish_value(lat, ids, nullptr, T * IO / 2, T * K, lm.d, im.d, nullptr, seq.d, k, st);
+            sk::wait_handoff_copy_i32(flagA.d, k, err.d, plan_d, pm.d, (int64_t) nw, st);
+            bad += !sk::nano_expert_combine_norm({hr, y.d, plan_d + list, plan_d + 1, flag.d, k, err.d + 1}, w[r], norm, o + r * no, nullptr, T, K, IO, kRmsEps, st);
+            sk::copy_i32_from_mapped(seen + r * nw, plan_d, (int64_t) nw, st);
+        }
+        CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0)); CK(cudaGraphDestroy(g));
+        const auto pause = [](double s) { const double t = clock_s(); while (clock_s() - t < s) strata_cpu_pause(); };
+        int never = 0, rows = 0, plans = 0;
+        for (int win = 0; win < kWindows && never == 0; ++win) {
+            *hs = *hA = *hf = 0; fence();
+            CK(cudaMemsetAsync(o, 0xAB, kRings * no * 2, st)); CK(cudaMemsetAsync(seen, 0xAB, kRings * nw * 4, st));
+            CK(cudaGraphLaunch(ex, st)); (void) cudaStreamQuery(st);
+            for (int r = 0; r < kRings; ++r) {
+                const int v = (r + win) % kRings; const uint32_t k = (uint32_t) r + 1;
+                const double t = clock_s();
+                while (*hs < k) { strata_cpu_pause(); if (clock_s() - t > 1.0) { ++never; break; } }
+                if (never) { *hA = *hf = UINT32_MAX; break; }
+                if (win % 2) pause(2e-5);   // every other window the card waits while the ring before's words still lie there
+                std::memcpy(pm.h, pl[v].data(), nw * 4); fence(); *hA = k;
+                if (win % 2) pause(4e-5);
+                std::memcpy(y.h, cpu[v].data(), nr * 4); fence(); *hf = k;
+            }
+            CK(cudaStreamSynchronize(st));
+            if (never) break;
+            const auto a = get(o, kRings * no); const auto p = get(seen, kRings * nw);
+            for (int r = 0; r < kRings; ++r) {
+                rows += std::memcmp(&a[r * no], &want[win % kRings][r * no], no * 2) != 0;
+                plans += std::memcmp(&p[r * nw], pl[(r + win) % kRings].data(), nw * 4) != 0;
+            }
+        }
+        CK(cudaGraphExecDestroy(ex));
+        bad += never || rows || plans || err.h[0] != 0 || err.h[1] != 0;
+        std::printf("decsig layers T %d: %d windows of %d rings in one graph, %d never came, %d rings with other rows than the old launches, %d with another plan, gave up %u %u\n", T, kWindows,
+                    kRings, never, rows, plans, err.h[0], err.h[1]);
+        release();
+    }
+    g_act_f16 = act0;
 }
 }  // namespace
 
@@ -393,6 +503,7 @@ int nano_decsig_parity() {
     doorbell();
     sum_norm();
     plan();
+    layers();
     CK(cudaStreamDestroy(st));
     return bad;
 }
