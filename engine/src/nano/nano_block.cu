@@ -13,6 +13,7 @@
 #include "strata/nano/weight_slice.hpp"
 #include "strata/nano/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -23,6 +24,8 @@
 #include "strata/nano/f32_mid.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <new>
 #include <memory>
 #include <cstdlib>
@@ -218,12 +221,32 @@ struct Run {
     }
 };
 
-int wy_min_t() {   // UP run_gdp_mixer: STRATA_NC_GDP_WY_MIN_T, else 512 on sm >= 90 (HIP reports gfx12 as 120), else 2048
+bool wy_never() {   // gfx12: the recurrence row after row is faster at every length (prompts of 600 to 40,000 tokens, gfx1200 and gfx1201)
+#if defined(STRATA_USE_HIP)
+    static std::atomic<int> cache[64];   // 0 not asked yet, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = cache[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p;
+        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 1 : 2;
+        cache[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+#else
+    return false;
+#endif
+}
+int wy_env() {   // STRATA_NC_GDP_WY_MIN_T, -1: not set
     static const int env = []() {
         const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
         return (e && *e) ? std::atoi(e) : -1;
     }();
-    if (env >= 0) return env;
+    return env;
+}
+int wy_min_t() {   // UP run_gdp_mixer: the variable, else never on gfx12, 512 on sm >= 90, 2048 below
+    if (wy_env() >= 0) return wy_env();
+    if (wy_never()) return INT_MAX;
     int dev = 0;
     cudaGetDevice(&dev);
     return nc_device_sm_version(dev) >= 90 ? 512 : 2048;

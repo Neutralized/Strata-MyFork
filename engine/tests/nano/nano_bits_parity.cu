@@ -636,6 +636,33 @@ int main(int argc, char** argv) {
             CK(cudaStreamSynchronize(st)); cublasDestroy(blas); nano_conv_rows_set(1); g_act_f16 = false; bad += !ok; for (int m = 1; m < 3; ++m) bad += !(es[m] < es[0] * 0.25) || !(eg[m] < eg[0] * 0.25);
             std::printf("act  SSM prompt T 96: %serror of the convolution %.2e -> %.2e, of the state %.2e -> %.2e (row after row %.2e), after the gated norm %.2e -> %.2e (%.2e), %.1f -> %.1f us\n", ok ? "" : "REFUSED ", ec[0], ec[1], std::sqrt(es[0] / rs), std::sqrt(es[1] / rs), std::sqrt(es[2] / rs), std::sqrt(eg[0] / rg), std::sqrt(eg[1] / rg), std::sqrt(eg[2] / rg), tm[0], tm[1]);
         }
+        for (int T : {512, 4096}) for (float common : {0.0f, 0.99f}) {   // a long prompt's recurrence: blocks of 32 rows against row after row, F64 on three heads; keys and queries with a common part
+            const int HD = 24, DK = 128, DV = 64, HH = 3, heads[3] = {0, 11, 23}; const float ca = std::sqrt(common), cb = std::sqrt(1 - common);
+            auto rows = [&](size_t n, int D) { const auto c = gen((size_t) D, 1.0f); auto v = gen(n, 1.0f); for (size_t i = 0; i < n; ++i) v[i] = half_to_float(float_to_half(ca * c[i % (size_t) D] + cb * v[i])); return v; };
+            const auto q = rows((size_t) T * HD * DK, DK), k = rows((size_t) T * HH * HD * DK, DK), v = rows((size_t) T * HH * HD * DV, DV), dc = gen((size_t) T * HD, 1.0f), be = gen((size_t) T * HH * HD, 1.5f), al = gen(HD, 0.3f), dt = gen(HD, 0.5f), s0 = gen((size_t) HD * DV * DK, 0.3f);
+            std::vector<float> na(HD); for (int i = 0; i < HD; ++i) na[i] = -std::exp(al[i] - 3.0f);
+            bf *dq = (bf*) upv(cv(q, 1)), *dk = (bf*) upv(cv(k, 1)), *dv = (bf*) upv(cv(v, 1)), *gd = (bf*) upv(dc), *gb = (bf*) upv(be); float *A = (float*) upv(na), *bias = (float*) upv(dt), *ss = (float*) alloc(s0.size() * 4), *out = (float*) alloc((size_t) T * HD * DV * 4);
+            const size_t wb = nc_gdp_wy_workspace_bytes(1024, HD); void* ws = alloc(wb); cublasHandle_t blas; bool ok = cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS; double es[2] = {}, eo[2] = {}, rs = 0, ro = 0, tm[2]; std::vector<float> a[2], b[2];
+            for (int m = 0; m < 2; ++m) {
+                auto go = [&] { CK(cudaMemcpyAsync(ss, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice, st)); if (m == 0) ok &= nc_gdp_wy_prefill(blas, ws, wb, dq, dk, dv, gd, gb, A, bias, ss, (bf*) out, T, HD, -1e30f, st, true, true, 3u); else nc_gdp_recurrence(dq, dk, dv, gd, gb, A, bias, ss, (bf*) out, T, HD, DK, DV, HH, -1e30f, st, nullptr, true, true, false, 3u); };
+                go(); a[m] = fl(ss, s0.size()); b[m] = fl(out, (size_t) T * HD * DV); tm[m] = us(go);
+            }
+            CK(cudaStreamSynchronize(st)); cublasDestroy(blas); auto sp = [](double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); };
+            for (int h : heads) {
+                std::vector<double> S(s0.begin() + (long long) h * DV * DK, s0.begin() + (long long) (h + 1) * DV * DK), n(DK);
+                auto unit = [&](const float* x, double by) { double n2 = 1e-6; for (int i = 0; i < DK; ++i) n2 += (double) x[i] * x[i]; for (int i = 0; i < DK; ++i) n[(size_t) i] = x[i] / std::sqrt(n2) * by; };
+                for (int t = 0; t < T; ++t) {
+                    const double g = std::exp((double) na[h] * sp((double) dc[(size_t) t * HD + h] + dt[h])); for (double& x : S) x *= g;
+                    for (int u = 0; u < HH; ++u) { const size_t ki = ((size_t) t * HH + u) * HD + h; unit(&k[ki * DK], 1); const double bt = 1 / (1 + std::exp(-(double) be[ki])); for (int r = 0; r < DV; ++r) { double* Z = &S[(size_t) r * DK]; double d = 0; for (int i = 0; i < DK; ++i) d += Z[i] * n[i]; d = (v[ki * DV + r] - d) * bt; for (int i = 0; i < DK; ++i) Z[i] += d * n[i]; } }
+                    unit(&q[((size_t) t * HD + h) * DK], 1 / std::sqrt(128.0)); for (int r = 0; r < DV; ++r) { double d = 0; for (int i = 0; i < DK; ++i) d += S[(size_t) r * DK + i] * n[i]; ro += d * d; for (int m = 0; m < 2; ++m) { const double e = b[m][((size_t) t * HD + h) * DV + r] - d; eo[m] += e * e; } }
+                }
+                for (size_t i = 0; i < S.size(); ++i) { rs += S[i] * S[i]; for (int m = 0; m < 2; ++m) { const double e = a[m][(size_t) h * DV * DK + i] - S[i]; es[m] += e * e; } }
+            }
+            // the output must be nearer to F64 row after row; the state's error is the same few 1e-7 in both, either may be ahead
+            ok &= eo[1] < eo[0] && es[1] < es[0] * 1.7; bad += !ok;
+            std::printf("act  SSM recurrence T %4d, common part %.2f: %serror of the state %.2e in blocks, %.2e row after row; of the output %.2e, %.2e; %.1f -> %.1f us\n", T, common, ok ? "" : "FAILED ", std::sqrt(es[0] / rs), std::sqrt(es[1] / rs), std::sqrt(eo[0] / ro), std::sqrt(eo[1] / ro), tm[0], tm[1]);
+            for (void* p : {(void*) dq, (void*) dk, (void*) dv, (void*) gd, (void*) gb, (void*) A, (void*) bias, (void*) ss, (void*) out, ws}) CK(cudaFree(p));
+        }
         {   // a layer's two updates written one after the other (the second without the mix) against both at once
             const int H = 3072, T = 5; const auto s0 = gen((size_t) T * 3 * H, 3.0f), u = gen((size_t) T * H, 1.0f), x = gen((size_t) T * H, 0.7f); const std::vector<float> wr = {0.9f, 1.1f, 0.4f}, ret = {0.97f, 0.99f, 0.95f}; bf *du = (bf*) upv(u), *dx = (bf*) upv(x); float *dw = (float*) upv(wr), *dr = (float*) upv(ret), *a = (float*) upv(s0), *b = (float*) upv(s0);
             nc_wide_write(a, du, dx, dw, dr, 1.0f, T, H, 3, st, true, true); nc_wide_write(b, dx, nullptr, dw, dr, 1.0f, T, H, 3, st, true, true); nc_wide_write(b, du, nullptr, dw, nullptr, 1.0f, T, H, 3, st, true, true); const auto p = fl(a, s0.size()), q = fl(b, s0.size()); double e = 0, r = 0; for (size_t i = 0; i < p.size(); ++i) { e += (double) (p[i] - q[i]) * (p[i] - q[i]); r += (double) p[i] * p[i]; }
