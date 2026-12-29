@@ -1853,7 +1853,7 @@ struct Prefill::NanoPf {
     float* streams = nullptr;            ///< device F32 [rows_cap][9216]: the wide residual of a chunk / super-chunk
     int64_t rows_cap = 0;
     uint16_t* emb_d = nullptr;           ///< device [chunk][3072] of 16 bits: token rows as Q8_0 (kTokenRowBytes each) or a picture's rows
-    uint16_t* emb_h = nullptr;           ///< pinned
+    uint16_t* emb_h = nullptr;           ///< pinned; the first stage only
     uint16_t* h_d = nullptr;             ///< last stage: device bf16 [rows_cap][3072], the final normed h (on_chunk's rows)
     float* hand[2] = {};                 ///< pinned F32 [hand_cap][9216]: the hand-off to the next stage, used in turn
     int64_t hand_cap = 0;
@@ -1865,7 +1865,8 @@ struct Prefill::NanoPf {
     uint16_t* inter = nullptr;           ///< device bf16 [ent_cap][4096]
     int32_t* ids_h = nullptr;            ///< pinned [ent_cap]
     uint16_t* lat_h = nullptr;           ///< pinned bf16 [chunk][768]
-    float* y_h = nullptr;                ///< pinned F32 [ent_cap][768]: the CPU share's rows, packed (their places: edst_h behind the groups' entries)
+    float* y_h = nullptr;                ///< pinned F32 [y_cap][768]: the CPU share's rows, packed (their places: edst_h behind the groups' entries)
+    int64_t y_cap = 0;                   ///< nano_share_rows
     unsigned long long *gptr_h = nullptr, *gptr_d = nullptr;   ///< [grp_cap]
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
     int32_t *etok_h = nullptr, *etok_d = nullptr, *edst_h = nullptr, *edst_d = nullptr;   ///< [ent_cap]
@@ -10571,6 +10572,8 @@ uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bf
     b += 0x7FFFu + ((b >> 16) & 1u);
     return (uint16_t) (b >> 16);
 }
+/// The most rows the CPU share computes in one call of `chunk` tokens: it takes experts of up to cpu_share_nt() tokens, each once.
+int64_t nano_share_rows(int64_t chunk) { return std::min<int64_t>(chunk * kNK, (int64_t) cpu_share_nt() * kNExp); }
 size_t nano_slot_stride() { return (size_t) ((kNBlob + 255) / 256 * 256); }
 /// The staging slots a prompt path asks for: STRATA_NANO_PF_SLOTS, else one whole expert row (512 blobs, 1.6 GiB) so a
 /// layer's streamed experts stay staged for every sub-chunk of a layer-major super-chunk.
@@ -11015,11 +11018,12 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     const size_t T = (size_t) chunk;
     p.ent_cap = (int64_t) T * kNK;
     p.grp_cap = p.ent_cap + kNExp + 1;
+    p.y_cap = nano_share_rows(chunk);
     const size_t ent = (size_t) p.ent_cap, grp = (size_t) p.grp_cap;
-    bool ok = dev_alloc(T * kHidden * 2, (void**) &p.emb_d) && (!carve_loan || (p.h_d = (decltype(p.h_d)) loan_take((size_t) rows_planned * kHidden * 2)) != nullptr) && host_alloc(T * kHidden * 2, (void**) &p.emb_h) &&
+    bool ok = dev_alloc(T * kHidden * 2, (void**) &p.emb_d) && (!carve_loan || (p.h_d = (decltype(p.h_d)) loan_take((size_t) rows_planned * kHidden * 2)) != nullptr) && (stage_lb_ != 0 || host_alloc(T * kHidden * 2, (void**) &p.emb_h)) &&
               dev_alloc(ent * kNIo * 4, (void**) &p.parts) && dev_alloc(ent * kExpertFF * 2, (void**) &p.inter) &&
               host_alloc(ent * 4, (void**) &p.ids_h) && host_alloc(T * kNIo * 2, (void**) &p.lat_h) &&
-              host_alloc(ent * kNIo * 4, (void**) &p.y_h) &&
+              host_alloc((size_t) p.y_cap * kNIo * 4, (void**) &p.y_h) &&
               host_alloc(grp * 8, (void**) &p.gptr_h) && dev_alloc(grp * 8, (void**) &p.gptr_d) &&
               host_alloc((grp + 1) * 4, (void**) &p.gstart_h) && dev_alloc((grp + 1) * 4, (void**) &p.gstart_d) &&
               host_alloc(ent * 4, (void**) &p.etok_h) && dev_alloc(ent * 4, (void**) &p.etok_d) &&
@@ -11521,6 +11525,7 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
                                                           n.n_rounds, !n.pre_fut.valid(), (int) kNK, tables, n.round_g0);
     const int64_t g = n.round_g0[(size_t) n.n_rounds];
     if (g > n.grp_cap || ei + n.n_cpu_ent > n.ent_cap) { err = "prefill (nano): group tables overflow"; return false; }
+    if (n.n_cpu_ent > n.y_cap) { err = "prefill (nano): the CPU share took " + std::to_string(n.n_cpu_ent) + " rows, its buffer holds " + std::to_string(n.y_cap); return false; }
     // the CPU share's entries behind them, in the order of its packed rows (the job list below)
     n.cpu_at = ei;
     int64_t ec = ei;
