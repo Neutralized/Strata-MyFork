@@ -30,6 +30,13 @@ __device__ __forceinline__ float jn_ld(uint32_t bits16, bool f16) {
     __builtin_memcpy(&h, &r, 2);
     return __half2float(h);
 }
+__device__ __forceinline__ float jn_ld_own(uint32_t bits16, bool h16) {
+    float x = jn_ld(bits16, h16);
+#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+v"(x));   // a conversion of its own: v_fma_mix, which a product or a sum may become, takes an fp16 denormal as 0
+#endif
+    return x;
+}
 __device__ __forceinline__ uint16_t jn_st(float x, bool f16) {
     if (f16) {   // the largest finite value instead of an infinity, a NaN stays one
         const __half h = __float2half(x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x);
@@ -178,7 +185,8 @@ __global__ void __launch_bounds__(256) k_nano_wide_write_out(const float4* __res
 }
 
 // ---- the GDP convolution (k_gdp_conv1d_silu_qkv) with k_gdp_replay_pack / k_gdp_replay_unpack.  A replay row: q | k | v as the
-// convolution's inputs (16 bits each), then decay | beta as F32.  A thread takes one channel or one gate through all rows.
+// convolution's inputs (16 bits each), then decay | beta as F32.  A thread takes two neighbouring channels of a part (their weights and
+// states in one load each) or one gate through all rows.
 __device__ __forceinline__ float jn_silu(float x) { return x / (1.0f + expf(-x)); }
 
 struct JnConv {
@@ -187,13 +195,15 @@ struct JnConv {
     size_t row_bytes;
     void *decay, *beta;
     int dd, db, T;
-    bool gates32, h16;
+    bool gates32;
 };
-template <bool COMMIT>
+// a pair of values, each a conversion of its own (jn_ld_own)
+__device__ __forceinline__ float2 jn_ld2_own(uint32_t pair, bool h16) { return make_float2(jn_ld_own(pair & 0xFFFFu, h16), jn_ld_own(pair >> 16, h16)); }
+template <bool COMMIT, bool H16>
 __global__ void __launch_bounds__(256) k_nano_gdp_conv_replay(const JnConv a) {
-    const int g = blockIdx.x * 256 + threadIdx.x, dc = a.p[0].d + a.p[1].d + a.p[2].d;
+    const int g = 2 * (int) (blockIdx.x * 256 + threadIdx.x), dc = a.p[0].d + a.p[1].d + a.p[2].d;
     if (g >= dc) {
-        int c = g - dc;
+        int c = (g - dc) / 2;
         if (c >= a.dd + a.db) return;
         float* gate = reinterpret_cast<float*>(a.replay + (size_t) dc * 2) + c;
         void* q = a.decay;
@@ -212,42 +222,48 @@ __global__ void __launch_bounds__(256) k_nano_gdp_conv_replay(const JnConv a) {
     const int part = g < a.p[0].d ? 0 : g < a.p[0].d + a.p[1].d ? 1 : 2;
     const NanoConvPart p = a.p[part];
     const int c = part == 0 ? g : part == 1 ? g - a.p[0].d : g - a.p[0].d - a.p[1].d;
-    uint16_t* raw = reinterpret_cast<uint16_t*>(a.replay) + g;
-    const int64_t raw_step = (int64_t) (a.row_bytes / 2);
-    const uint16_t* in = COMMIT ? raw : p.in + c;
-    const int64_t step = COMMIT ? raw_step : p.d;
-    float w[4], s[3];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) w[i] = jn_ld(p.w[(int64_t) c * 4 + i], false);
-#pragma unroll
-    for (int i = 0; i < 3; ++i) s[i] = jn_ld(p.state[(int64_t) c * 3 + i], a.h16);
+    uint32_t* raw = reinterpret_cast<uint32_t*>(a.replay) + g / 2;
+    const int64_t raw_step = (int64_t) (a.row_bytes / 4);
+    const uint32_t* in = COMMIT ? raw : reinterpret_cast<const uint32_t*>(p.in + c);
+    const int64_t step = COMMIT ? raw_step : p.d / 2;
+    uint32_t* out = reinterpret_cast<uint32_t*>(p.out + c);
+    uint3* st = reinterpret_cast<uint3*>(p.state + 3 * c);   // s0 s1 s2 of one channel, then of the next
+    const uint4 wv = reinterpret_cast<const uint4*>(p.w)[c / 2];
+    const float2 a01 = jn_ld2(wv.x, false), a23 = jn_ld2(wv.y, false), b01 = jn_ld2(wv.z, false), b23 = jn_ld2(wv.w, false);
+    const uint3 sb = *st;
+    const float2 sx = jn_ld2_own(sb.x, H16), sy = jn_ld2_own(sb.y, H16), sz = jn_ld2_own(sb.z, H16);
+    float2 s0 = make_float2(sx.x, sy.y), s1 = make_float2(sx.y, sz.x), s2 = make_float2(sy.x, sz.y);
     for (int t = 0; t < a.T; t += 8) {
-        uint16_t xb[8];   // the rows requested together
+        uint32_t xb[8];   // the rows requested together
 #pragma unroll
         for (int i = 0; i < 8; ++i) if (t + i < a.T) xb[i] = in[(int64_t) (t + i) * step];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             if (t + i < a.T) {
                 if (!COMMIT) raw[(int64_t) (t + i) * raw_step] = xb[i];
-                const float x = jn_ld(xb[i], a.h16);
+                const float2 x = jn_ld2_own(xb[i], H16);
                 if (!COMMIT || part != 0) {   // a commit's filtered q has no reader
-                    const float y = fmaf(s[0], w[0], fmaf(s[1], w[1], fmaf(s[2], w[2], x * w[3])));
-                    p.out[(int64_t) (t + i) * p.d + c] = jn_st(jn_silu(y), a.h16);
+                    const float y0 = fmaf(s0.x, a01.x, fmaf(s1.x, a01.y, fmaf(s2.x, a23.x, x.x * a23.y)));
+                    const float y1 = fmaf(s0.y, b01.x, fmaf(s1.y, b01.y, fmaf(s2.y, b23.x, x.y * b23.y)));
+                    out[(int64_t) (t + i) * (p.d / 2)] = jn_st2(jn_silu(y0), jn_silu(y1), H16);
                 }
-                s[0] = s[1]; s[1] = s[2]; s[2] = x;
+                s0 = s1; s1 = s2; s2 = x;
             }
         }
     }
-    if (COMMIT) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) p.state[(int64_t) c * 3 + i] = jn_st(s[i], a.h16);
-    }
+    if (COMMIT) *st = make_uint3(jn_st2(s0.x, s1.x, H16), jn_st2(s2.x, s0.y, H16), jn_st2(s1.y, s2.y, H16));
 }
 template <bool COMMIT>
 void jn_conv(const NanoConvPart (&p)[3], void* decay, void* beta, int dd, int db, bool gates32, void* replay, int row0, size_t row_bytes, int T, void* stream) {
     if (T < 1) return;
-    JnConv a{{p[0], p[1], p[2]}, static_cast<uint8_t*>(replay) + (size_t) row0 * row_bytes, row_bytes, decay, beta, dd, db, T, gates32, nano_act_f16()};
-    k_nano_gdp_conv_replay<COMMIT><<<(unsigned) ((p[0].d + p[1].d + p[2].d + dd + db + 255) / 256), 256, 0, (cudaStream_t) stream>>>(a);
+    bool pairs = ((reinterpret_cast<uintptr_t>(replay) | row_bytes) & 3u) == 0;   // two channels a load
+    for (const NanoConvPart& x : p)
+        pairs = pairs && (x.d & 1) == 0 && ((reinterpret_cast<uintptr_t>(x.in) | reinterpret_cast<uintptr_t>(x.out) | reinterpret_cast<uintptr_t>(x.state)) & 3u) == 0 &&
+                (reinterpret_cast<uintptr_t>(x.w) & 15u) == 0;
+    if (!pairs) { std::fprintf(stderr, "[nano] FATAL: the GDP convolution of %d, %d and %d channels\n", p[0].d, p[1].d, p[2].d); std::abort(); }
+    const JnConv a{{p[0], p[1], p[2]}, static_cast<uint8_t*>(replay) + (size_t) row0 * row_bytes, row_bytes, decay, beta, dd, db, T, gates32};
+    const auto k = nano_act_f16() ? k_nano_gdp_conv_replay<COMMIT, true> : k_nano_gdp_conv_replay<COMMIT, false>;
+    k<<<(unsigned) (((p[0].d + p[1].d + p[2].d) / 2 + dd + db + 255) / 256), 256, 0, (cudaStream_t) stream>>>(a);
     jn_check(COMMIT ? "nano_gdp_conv_unpack" : "nano_gdp_conv_pack");
 }
 
@@ -364,13 +380,6 @@ __global__ void __launch_bounds__(256) k_nano_rmsnorm_row(const uint16_t* __rest
     jn_norm_store(x, inv, w, out, H, h16);
 }
 // The drafter's residual (nc_add_bf16, k_rmsnorm_tmpl): a sum is rounded to 16 bits before the next step reads it, as if it had been stored.
-__device__ __forceinline__ float jn_ld_own(uint16_t bits16, bool h16) {
-    float x = jn_ld(bits16, h16);
-#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__)
-    __asm__("" : "+v"(x));   // a conversion of its own: v_fma_mix, which a sum may become, takes an fp16 denormal as 0
-#endif
-    return x;
-}
 __device__ __forceinline__ uint16_t jn_add16(uint16_t a, uint16_t b, bool h16) { return jn_st(jn_ld_own(a, h16) + jn_ld_own(b, h16), h16); }
 template <bool H16>
 __global__ void __launch_bounds__(256) k_nano_add_rmsnorm(uint16_t* __restrict__ x, const uint16_t* __restrict__ y, const uint16_t* __restrict__ w,
