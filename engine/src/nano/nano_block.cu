@@ -1114,6 +1114,8 @@ bool tight_buffers() {
     return on;
 }
 
+bool scratch_makes_blas() { return nano_blas_wanted(); }
+
 size_t widest_q8_weight(const LayerWeights& w) {
     int dev = 0;
     cudaGetDevice(&dev);

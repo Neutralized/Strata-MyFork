@@ -51,6 +51,32 @@ int main() {
                                       "room differs from the old expression (fb " + std::to_string(fb >> 20) + " MiB, reserve " +
                                           std::to_string(vr) + "/" + std::to_string(vl) + ", later " + std::to_string(later) + ")");
                             }
+    // the check after a later card's slots are written; the free figures are from the traces of earlier starts
+    for (int64_t late : {int64_t(552), int64_t(672)}) {   // what is priced for later without and with the BLAS handles and copy streams
+        const int64_t M = 1 << 20, reserve = 2300, kept = (reserve + late) * M, want = after_write_bytes(kept, reserve, true);
+        check(want == (late + kReaderPeakMib) * M, "what comes later and the picture reader's room");
+        check(after_write_bytes(kept, reserve, false) == (late + kLowFreeMib) * M, "without pictures: the low line");
+        for (int64_t free_mib : {int64_t(1716), int64_t(1876), int64_t(1906), int64_t(2125), int64_t(2159), int64_t(2355), int64_t(2556)})
+            check(give_back_bytes(free_mib * M, want) == 0, "an ordinary start with " + std::to_string(free_mib) + " MiB gives nothing back");
+        for (int64_t drop : {int64_t(0), int64_t(765), int64_t(859), int64_t(1002), int64_t(1103)})
+            check(give_back_bytes(kept - drop * M, want) == 0, "nor does a drop of " + std::to_string(drop) + " MiB");
+        // the start that ended with 77 MiB: 283 to 408 MiB are taken after the write
+        for (int64_t free_mib : {int64_t(77 + 283), int64_t(77 + 408)}) {
+            const int64_t give = give_back_bytes(free_mib * M, want);
+            check(give > 0 && free_mib * M + give >= want, "a start that is really short gives the shortage back");
+            check(give_back_bytes(free_mib * M + give, want) == 0, "and one try is enough");
+        }
+        check(after_write_bytes((300 + late) * M, 300, false) == (300 + late) * M, "a reserve below the low line is kept whole");
+    }
+    {   // the slots given back: whole ones from the end, down to a working cache, never to none
+        const int64_t slot = 3342336;
+        auto same = [&](size_t) { return slot; };
+        check(slots_left(2231, 0, 263, same) == 2231, "nothing to give back");
+        check(slots_left(2231, 1, 263, same) == 2230 && slots_left(2231, slot, 263, same) == 2230 && slots_left(2231, slot + 1, 263, same) == 2229, "rounded up to slots");
+        check(slots_left(2231, int64_t(1) << 40, 263, same) == 263, "not below a working cache");
+        check(slots_left(150, int64_t(1) << 40, 263, same) == 150, "a smaller cache stays as it is");
+        check(slots_left(10, 24, 0, [](size_t i) { return (int64_t) i; }) == 7, "each slot by its own size, the last one first");
+    }
     // the configuration of #3702: default reserves (700), borrowed prompt buffers, CUDA1 = the last card with the drafter
     {
         Inputs in;

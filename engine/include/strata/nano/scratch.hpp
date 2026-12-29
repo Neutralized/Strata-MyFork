@@ -76,6 +76,7 @@ size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0, int k
 /// device; 0 (the trunk's largest) on a GPU whose GEMM needs converted activations beside the weight.
 size_t widest_q8_weight(const LayerWeights& w);
 bool tight_buffers();   ///< STRATA_NANO_TIGHT_BUFFERS (default on)
+bool scratch_makes_blas();   ///< scratch_create makes a BLAS handle of its own when it is given none (nk::nano_blas_wanted)
 /// Allocates the scratch on the current device (and a BLAS handle where a product may use one, unless `blas` is given).  False with `err`.
 bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0, int kv_T = 0);
 /// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must

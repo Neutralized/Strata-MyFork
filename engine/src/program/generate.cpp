@@ -7454,7 +7454,10 @@ int main(int argc, char** argv) {
     // reserve it was asked to keep.  A card holds one verifier, and with --pipeline-windows a second one for the odd windows.
     // The first holds the batch windows too (batch_max_t, known later: at most this); the second only the --spec rows.
     // STRATA_NANO_TIGHT_BUFFERS=0: priced for the widest window the build allows, whatever --spec is.
-    constexpr int64_t kNanoGraphMib = 64;
+    // The runtime's own memory is priced where it is taken: 32 MiB a BLAS handle (each verifier, and the prompt path in what is allocated
+    // late), 12 a copy stream.
+    const int64_t nano_blas_mib = strata::nano::scratch_makes_blas() ? 32 : 0;
+    const int64_t kNanoGraphMib = 20 + nano_blas_mib + (nano_share_off ? 0 : 12);
     const int nano_rows = strata::nano::window_rows(strata::nano::tight_buffers(), o.spec, o.batch);
 #if defined(STRATA_NANO)
     strata::core::nano_set_replay(nano_rows, o.pipeline_windows > 0 ? 2 : 1);   // before the sessions are sized
@@ -7532,7 +7535,7 @@ int main(int argc, char** argv) {
         const int64_t pf = search && split_own_auto && !place_with_reserve ? 0 : split_pf_mib;
         // what a later stage allocates after its cache and nothing prices (cuBLAS, the modules and the MMQ pool the prompt path warms up, ~250 MiB measured): the single card prices
         // it (kLateAllocMib, #4474); a stage did not, and two 16 GB cards ended a start with 131 MiB free and ran out of memory in the first long prompt.  Not under STRATA_DEFAULTS=026.
-        const int64_t late_alloc = later && !strata::qwen_defaults_026() ? strata::program::split_walk::kStageLateAllocMib : 0;
+        const int64_t late_alloc = later && !strata::qwen_defaults_026() ? strata::program::split_walk::kStageLateAllocMib - (32 - nano_blas_mib) : 0;
         const int64_t base_reserve =
             (later && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib) + late_alloc +
             (search ? 0 : nano_verifiers_mib(later));   // (a later stage of two is the last: the head is there)
@@ -9829,7 +9832,8 @@ int main(int argc, char** argv) {
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     // NemoChonk-Nano: the second verifier is in nano_verifiers_mib, so only the snapshots are left here.  (The later stages keep
     // kPipeWindowMib and stage_reserve's kWindowMib beside it: Windows lowers a desktop card's budget while its cache fills,
-    // ~800 MiB on a 16 GB card, which their plan does not see, so they already end below the reserve they were asked to keep.)
+    // ~800 MiB on a 16 GB card, which their plan does not see, so they already end below the reserve they were asked to keep;
+    // stage_reserve::after_write_bytes says what they must keep.)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
         : (strata::nano::tight_buffers() ? 0 : kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
     if (pipe_first > 0)
@@ -10002,7 +10006,8 @@ int main(int argc, char** argv) {
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
         // the WDDM floor after all late allocations and graph captures.
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        const int64_t late_mib = std::max<int64_t>(strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) -
+                                                       (32 - nano_blas_mib), 0);   // (without the prompt path's BLAS handle where none is made)
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
@@ -10704,12 +10709,10 @@ int main(int argc, char** argv) {
                              herr.empty() ? "type or build not movable" : herr.c_str());
             }
         }
-        {
-            size_t fb = 0, tb = 0;
-            cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
-                         st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
-        }
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
+                     st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         std::vector<int64_t> sized;
         int64_t used = 0;
         for (const auto& pr : st.profile) {
@@ -10722,26 +10725,45 @@ int main(int argc, char** argv) {
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.
-        bool stage_open = false;
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
         if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
             st.cache.set_segment_bytes(o.vram_segment_mib << 20);
-        for (int attempt = 0; !sized.empty(); ++attempt) {
-            stage_open = native_pack ? st.cache.open_sized(sized, n_xrows, g.n_expert, err)
-                                     : st.cache.open((int64_t) sized.size(), n_xrows, g.n_expert, (int64_t) lay.max_blob, err);
-            if (stage_open || attempt >= 3) break;
-            (void) cudaGetLastError();
-            const size_t keep = sized.size() * 9 / 10;
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
-                                 "(try %d of 3)\n", st.dev, err.c_str(), keep, sized.size(), attempt + 1);
-            if (keep == 0) break;
-            st.cache.close();
-            sized.resize(keep);
-        }
-        if (!stage_open) {
+        auto open_stage = [&] {
+            for (int attempt = 0; !sized.empty(); ++attempt) {
+                if (native_pack ? st.cache.open_sized(sized, n_xrows, g.n_expert, err)
+                                : st.cache.open((int64_t) sized.size(), n_xrows, g.n_expert, (int64_t) lay.max_blob, err)) return true;
+                if (attempt >= 3) break;
+                (void) cudaGetLastError();
+                const size_t keep = sized.size() * 9 / 10;
+                std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
+                                     "(try %d of 3)\n", st.dev, err.c_str(), keep, sized.size(), attempt + 1);
+                if (keep == 0) break;
+                st.cache.close();
+                sized.resize(keep);
+            }
             std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
                          sized.empty() ? "no room" : err.c_str());
-            return 1;
+            return false;
+        };
+        if (!open_stage()) return 1;
+        // As CUDA0's cache above, the free figure is read again once the slots are WRITTEN (open() zeroes them); too little: the last ones are given
+        // back, down to a working cache.  Before the fill, so the profile, the RAM copy and the page-locked list, all made from what the cache
+        // holds, follow by themselves.
+        const int64_t want = strata::program::stage_reserve::after_write_bytes(
+            (int64_t) fb - room, o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib, o.vision);
+        for (int tries = 0;; ++tries) {
+            cudaDeviceSynchronize();
+            cudaMemGetInfo(&fb, &tb);
+            const size_t keep = tries >= 6 ? sized.size() : strata::program::stage_reserve::slots_left(
+                sized.size(), strata::program::stage_reserve::give_back_bytes((int64_t) fb, want), (size_t) strata::program::split_walk::kWorkingCacheSlots,
+                [&](size_t i) { return native_pack ? strata::core::ExpertCache::slot_stride(sized[i], slot_guard) : (int64_t) lay.max_blob; });
+            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %llu MiB free once its %zu slots are written (at least %lld MiB wanted)", st.dev,
+                         (unsigned long long) (fb >> 20), sized.size(), (long long) (want >> 20));
+            if (keep == sized.size()) { std::fprintf(stderr, "\n"); break; }
+            std::fprintf(stderr, "; shrinking its expert cache to %zu\n", keep);
+            st.cache.close();
+            sized.resize(keep);
+            if (!open_stage()) return 1;
         }
         int64_t filled = 0;
         NibbleCache& nib_c = nib_st.emplace_back();   // STRATA_EXPERT_NIBBLE: this stage's converted slots
