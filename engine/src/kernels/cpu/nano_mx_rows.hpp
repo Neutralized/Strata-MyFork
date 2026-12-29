@@ -233,20 +233,25 @@ constexpr int kMxNeuronAhead = 14;    // columns asked for ahead: the hardware p
 
 MX_AVX2 inline void mx_active_avx2(const float* const* h, int nt, int K, NativeActive& A) {
     const __m256 z = _mm256_setzero_ps();
+    // the packed bytes of values 0 .. 31 lie as 0-3, 8-11, 16-19, 24-27 | 4-7, 12-15, ..: put lane by lane, i, i + 8, i + 16, i + 24
+    const __m256i by_lane = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
     int n = 0;
+    uint32_t* const col = A.col.data();
     float* a = A.a.data();
     for (int b = 0; b < K; b += 32) {
-        uint32_t u = 0;
+        __m256 any[4] = {z, z, z, z};
         for (int t = 0; t < nt; ++t)
             for (int j = 0; j < 4; ++j)   // NaN is not 0, -0 is
-                u |= (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(h[t] + b + 8 * j), z, _CMP_NEQ_UQ)) << (8 * j);
-        for (int i = 0; u != 0 && i < 8; ++i) {
-            uint32_t m = (u >> i) & 0x01010101u;
-            for (int left = __builtin_popcount(m); m != 0; m &= m - 1) {
-                const int k = b + i + __builtin_ctz(m);
-                A.col[(size_t) n++] = (uint32_t) k | (uint32_t) --left << 16;
-                for (int t = 0; t < nt; ++t) *a++ = h[t][k];
-            }
+                any[j] = _mm256_or_ps(any[j], _mm256_cmp_ps(_mm256_loadu_ps(h[t] + b + 8 * j), z, _CMP_NEQ_UQ));
+        const __m256i v = _mm256_packs_epi16(_mm256_packs_epi32(_mm256_castps_si256(any[0]), _mm256_castps_si256(any[1])),
+                                             _mm256_packs_epi32(_mm256_castps_si256(any[2]), _mm256_castps_si256(any[3])));
+        // bit 4 i + j: value i + 8 j
+        for (uint32_t u = (uint32_t) _mm256_movemask_epi8(_mm256_shuffle_epi8(v, by_lane)), rest; u != 0; u = rest) {
+            rest = u & (u - 1);
+            const int p = __builtin_ctz(u), k = b + (p >> 2) + 8 * (p & 3);
+            const int left = __builtin_popcount(rest & (15u << (p & 28)));   // of the same lane
+            col[n++] = (uint32_t) k | (uint32_t) left << 16;
+            for (int t = 0; t < nt; ++t) *a++ = h[t][k];
         }
     }
     A.n = n;

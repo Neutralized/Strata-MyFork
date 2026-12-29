@@ -312,4 +312,28 @@ void nano_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             [out](int t, int r, float v) { out[t][r] = v; });
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+/// the list of active neurons of nano_mx_rows.hpp at 9cd099bab, verbatim
+__attribute__((target("avx2,fma"))) inline void mx_active_avx2(const float* const* h, int nt, int K, NativeActive& A) {
+    const __m256 z = _mm256_setzero_ps();
+    int n = 0;
+    float* a = A.a.data();
+    for (int b = 0; b < K; b += 32) {
+        uint32_t u = 0;
+        for (int t = 0; t < nt; ++t)
+            for (int j = 0; j < 4; ++j)   // NaN is not 0, -0 is
+                u |= (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(h[t] + b + 8 * j), z, _CMP_NEQ_UQ)) << (8 * j);
+        for (int i = 0; u != 0 && i < 8; ++i) {
+            uint32_t m = (u >> i) & 0x01010101u;
+            for (int left = __builtin_popcount(m); m != 0; m &= m - 1) {
+                const int k = b + i + __builtin_ctz(m);
+                A.col[(size_t) n++] = (uint32_t) k | (uint32_t) --left << 16;
+                for (int t = 0; t < nt; ++t) *a++ = h[t][k];
+            }
+        }
+    }
+    A.n = n;
+}
+#endif
+
 }  // namespace before

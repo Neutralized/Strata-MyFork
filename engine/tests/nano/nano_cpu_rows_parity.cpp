@@ -2,7 +2,9 @@
 // invariant forms) against nano_cpu_rows_before.hpp, bit for bit: 1..8 tokens, both arithmetics, both rounding switches, every
 // start and tail of a row range, real experts of a GGUF and synthetic extremes; then the activation on every float.
 // The down rows by neuron (mxfp4_by_neuron.hpp) are held to the same rows wherever the weights are finite.
+// The list of active neurons those rows read is held to the one before: the same neurons, order, marks and values.
 //   nano_cpu_rows_parity [model.gguf] [--quick]      (--quick: the activation on every 97th float)
+//   nano_cpu_rows_parity --time                      only the time to find an expert's active neurons, before and now, one thread
 // STRATA_NANO_CPU_FAST=0 in the environment checks the path without prefetch and with the scalar activation.
 // CMake target nano_cpu_rows_parity links the engine's objects.  Alone, one thread, no engine library:
 //   clang++ -O3 -std=c++20 -DNANO_ROWS_STANDALONE -I engine/include -I <build>/strata_geometry nano_cpu_rows_parity.cpp
@@ -108,14 +110,98 @@ void expert(const uint8_t* blob, const float* const* x, int nt, bool inv, int cu
     }
     down.add(ob.v.data(), oa.v.data(), oa.v.size());
 }
+
+#if defined(STRATA_MX_AVX2)
+cpu::NativeActive make_list(int nt) {   // behind the last neuron and value a mark, so that a write there shows
+    cpu::NativeActive a;
+    a.col.assign((size_t) nano_rows::kI + 8, 0xA5A5A5A5u);
+    a.a.assign((size_t) nano_rows::kI * (size_t) nt + 8, -77.25f);
+    return a;
+}
+/// The active neurons of nt rows of K values, before and now; the values are compared as bytes (NaN payloads and -0 too).
+void active_list(const float* const* h, int nt, int K, Count& c) {
+    cpu::NativeActive a = make_list(nt), b = make_list(nt);
+    before::mx_active_avx2(h, nt, K, a);
+    cpu::mx::mx_active_avx2(h, nt, K, b);
+    c.n += 1 + (long long) a.n * (1 + nt);
+    c.diff += a.n != b.n;
+    c.diff += a.col != b.col;
+    c.diff += std::memcmp(a.a.data(), b.a.data(), a.a.size() * 4) != 0;
+}
+void active_lists() {
+    using namespace nano_rows;
+    std::mt19937 g(20261229);
+    Rows h(kI);
+    const float* hp[MAXT];
+    for (int t = 0; t < MAXT; ++t) hp[t] = h.p[t];
+    // every set of active neurons of four lanes at once (16 bits), in the lower and in the upper lanes, beside a full and an empty block
+    Count sets;
+    std::fill(h.v.begin(), h.v.end(), 0.0f);
+    for (uint32_t s = 0; s < 65536; ++s)
+        for (int up = 0; up < 2; ++up) {
+            for (int i = 0; i < 96; ++i) h.p[0][i] = 0.0f;
+            for (int i = 0; i < 32; ++i) h.p[0][i] = 1.0f + (float) i;
+            for (int p = 0; p < 16; ++p) if (s >> p & 1) h.p[0][32 + 4 * up + p % 4 + 8 * (p / 4)] = (float) (p + 1);
+            active_list(hp, 1, 96, sets);
+        }
+    report("active neurons, every set of four lanes", sets);
+    // any activity and any value, 1 .. 8 tokens, tokens alike or not, every length in blocks
+    Count c;
+    static const unsigned keep[] = {0, 1, 5, 50, 155, 218, 500, 970, 999, 1000};
+    for (unsigned per : keep)
+        for (int kind = 0; kind < 6; ++kind)
+            for (int alike = 0; alike < 2; ++alike) {
+                std::vector<uint8_t> on(kI);
+                for (int i = 0; i < kI; ++i) on[(size_t) i] = g() % 1000 < per;
+                for (int t = 0; t < MAXT; ++t) {
+                    fill_x(h.p[t], kind, g, kI);
+                    for (int i = 0; i < kI; ++i) {
+                        if (!(alike ? on[(size_t) i] != 0 : g() % 1000 < per)) h.p[t][i] = g() % 4 ? 0.0f : -0.0f;
+                        else if (g() % 64 == 0) h.p[t][i] = std::numeric_limits<float>::denorm_min() * (g() & 1 ? 1.0f : -1.0f);
+                    }
+                }
+                for (int nt = 1; nt <= MAXT; ++nt) for (int K : {0, 32, 64, 1024, kI}) active_list(hp, nt, K, c);
+            }
+    report("active neurons, any activity and value", c);
+}
+void time_active() {
+    using namespace nano_rows;
+    constexpr int kSets = 32;   // so many experts in turn: the branches cannot be learned
+    std::mt19937 g(1);
+    std::printf("us to find an expert's active neurons, one thread, the fastest of 40 rounds over %d experts\n%8s %8s %10s %10s\n", kSets, "tokens", "active", "before", "now");
+    for (int nt : {1, 2, 3, 8}) for (int per : {50, 155, 350, 1000}) {
+        std::vector<float> x((size_t) kSets * (size_t) nt * kI);
+        for (float& v : x) v = (int) (g() % 1000) < per ? 1.5f : 0.0f;
+        cpu::NativeActive a = make_list(nt);
+        double best[2] = {1e9, 1e9};
+        for (int r = 0; r < 80; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int s = 0; s < kSets; ++s) {
+                const float* hp[MAXT];
+                for (int t = 0; t < nt; ++t) hp[t] = &x[((size_t) s * (size_t) nt + (size_t) t) * kI];
+                r % 2 ? cpu::mx::mx_active_avx2(hp, nt, kI, a) : before::mx_active_avx2(hp, nt, kI, a);
+            }
+            best[r % 2] = std::min(best[r % 2], std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kSets);
+        }
+        std::printf("%8d %7.1f%% %10.2f %10.2f\n", nt, per / 10.0, best[0], best[1]);
+    }
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
     using namespace nano_rows;
     const char* gguf = nullptr;
-    bool quick = false;
-    for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--quick") == 0) quick = true; else gguf = argv[i];
+    bool quick = false, timing = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+        else if (std::strcmp(argv[i], "--time") == 0) timing = true;
+        else gguf = argv[i];
     if (!cpu::cpu_avx2_ok()) { std::printf("nano_cpu_rows_parity: no AVX2/FMA on this CPU - skipped\n"); return 77; }
+#if defined(STRATA_MX_AVX2)
+    if (timing) { time_active(); return 0; }
+    active_lists();
+#endif
     const auto t0 = std::chrono::steady_clock::now();
         std::mt19937 g(20261222);
     auto each_mode = [](auto&& body) {
@@ -264,6 +350,7 @@ int main(int argc, char** argv) {
     }
 #endif
     (void) quick;
+    (void) timing;
     std::printf("nano_cpu_rows_parity: %s  (%.0f s)\n", g_ok ? "PASS" : "FAIL", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return g_ok ? 0 : 1;
 }
