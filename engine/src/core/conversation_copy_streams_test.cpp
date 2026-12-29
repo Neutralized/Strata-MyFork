@@ -95,8 +95,13 @@ int main(int argc, char** argv) {
         const long long used = (long long) free0 - (long long) free1;
         std::printf("conversation_copy_streams_test: the first copy stream + event of the card took %lld KiB of device memory\n",
                     used / 1024);
-        // the restore's guard (program/conv_cache.hpp kRestoreFirstUseMib = 64) is 4x this bound
+        // the restore's guard (program/conv_cache.hpp kRestoreFirstUseMib = 64) is above this bound
+#if defined(STRATA_USE_HIP)
+        // (HIP's first stream is a hardware queue with buffers of its own: 26 MiB on RX 9060 XT and 9070 XT under Windows)
+        check(used <= (48ll << 20), "a card's first copy stream and event take under 48 MiB");
+#else
         check(used <= (16ll << 20), "a card's first copy stream and event take under 16 MiB");
+#endif
         bool pooled = false;
         std::thread t2([&] { pooled = copy_stream_ready(0); });
         t2.join();
