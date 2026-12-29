@@ -69,7 +69,8 @@ struct Scratch {
 /// A weight that does not fit `deq` is still multiplied, in slices or 6 rows at a time: slower, and the 6-row way quantizes the
 /// activations to Q8_1 as a window of up to 6 rows does, so its low bits differ from the wide product.
 /// STRATA_NANO_TIGHT_BUFFERS=0: always the largest.
-/// kv_T > max_T: the MTP block's K/V-only calls hold that many rows, everything else max_T.
+/// kv_T > max_T: the MTP block's K/V-only calls hold that many rows, everything else max_T.  On matrix cores `deq` then holds a slice of
+/// the widest weight (weight_slice.hpp): the same bits.
 size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0, int kv_T = 0);
 /// The elements of the largest Q8_0 weight the MTP block `w` multiplies, for scratch_bytes / scratch_create on the current
 /// device; 0 (the trunk's largest) on a GPU whose GEMM needs converted activations beside the weight.

@@ -9,6 +9,7 @@
 // should compile src/nano/*.cu with -fgpu-flush-denormals-to-zero too (only denormal inputs differ without it).
 #include "nano_kernels.cuh"
 #include "strata/nano/f32_mid.hpp"
+#include "strata/nano/weight_slice.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -6311,7 +6312,7 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
     if (!(g_nano_lin_mode == 1 || nano_wmma_env())) return false;
     if (b.deq == nullptr || (Cf == nullptr && b.f32 == nullptr) || K % 64 != 0) return false;
     if (cudaPeekAtLastError() != cudaSuccess) return false;   // Gemm::bf16: the WMMA "false" is hipGetLastError
-    const int64_t rows_w = std::min<int64_t>(N, (int64_t) (b.deq_elems / (size_t) K));
+    const int64_t rows_w = slice_rows(N, K, b.deq_elems);   // (every value is one row's product with one activation row: the slices change no bit)
     if (rows_w <= 0) return false;
     bool first = true;
     for (int64_t n0 = 0; n0 < N; n0 += rows_w) {

@@ -8,6 +8,7 @@
 #include "strata/nano/expert_runner_ref.hpp"
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/scratch.hpp"
+#include "strata/nano/weight_slice.hpp"
 #include "strata/nano/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -1059,6 +1060,8 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, int kv
     s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
     // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace.  Windows of up to 8 rows
     // dequantize nothing, and a scratch for given blocks only needs their largest weight (scratch.hpp)
+    // the drafter's prompt pass on matrix cores multiplies slices of its widest weight: the values do not depend on the slices
+    if (Tm <= kNanoNarrowT && Tkv > (size_t) kNanoNarrowT && nano_linear_mode() != 0 && nano_prompt_wmma()) widest = std::min(widest, (size_t) (kKvSliceRows * kMtpEhIn));
     const size_t max_q = !tight_buffers() ? (size_t) kGdpFusedRows * H
                          : Tkv <= (size_t) kNanoNarrowT ? 0
                          : widest > 0 ? std::min(widest, (size_t) kGdpFusedRows * H) : (size_t) kGdpFusedRows * H;
