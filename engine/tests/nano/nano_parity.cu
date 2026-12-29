@@ -11,6 +11,7 @@
 // the F32 streams' changed part (reported); GDP state bit-exact (<= 1e-5 relative required).
 #include "strata/nano/f32_mid.hpp"
 #include "nano_kernels.cuh"
+#include "nano_select_before.hpp"
 #include "ref_api.hpp"
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/expert_runner_ref.hpp"

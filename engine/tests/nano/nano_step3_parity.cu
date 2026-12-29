@@ -3,6 +3,7 @@
 // bit (a NaN equals a NaN: which one a sum of two gives depends on the operands' order), both timed.
 // Inputs: random; few distinct values (ties) with zeros of both signs; denormals, huge values, infinities and NaN.
 #include "nano_kernels.cuh"
+#include "nano_select_before.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/nano_experts.hpp"
 #include "strata/kernels/sampler.hpp"

@@ -44,7 +44,7 @@ enum PromptItem : int {
     kIAlways,                                  ///< what a call of up to 8 rows (a prompt's tail) uses, small: at no other buffer's place
     kIEmb, kIMix, kIShared, kIRouted, kIStage, kIInter, kIParts, kIAccum, kILatentNorm,
     kGNormed, kGShortcut, kGRouterLogits, kGDeq, kGF32, kGWy, kGQ, kGK, kGV, kGGate, kGGates, kGQc, kGKc, kGVc, kGO32, kGONorm, kGFfnIn, kGInner,
-    kSNormed, kSShortcut, kSRouterLogits, kSDeq, kSF32, kSQ, kSK, kSV, kSIdxK, kSIdxW, kSQinRows, kSIdxQ, kSScores, kSTopk, kSO, kSFfnIn, kSInner,
+    kSNormed, kSShortcut, kSRouterLogits, kSDeq, kSF32, kSQ, kSK, kSV, kSIdxK, kSIdxW, kSQinRows, kSIdxQ, kSLists, kSTopk, kSO, kSFfnIn, kSInner,
     kPromptItems
 };
 
@@ -62,14 +62,14 @@ inline constexpr size_t kPromptMixFloats = 8 * (size_t) (3 * kHidden + kGdpO), k
 inline constexpr size_t kPromptXqBytes = 8 * (size_t) (kDenseFF / 32) * 36;
 /// F32 rows of an up projection on their way to 16 bits, 1024 at a time; up to 8 rows of any product
 constexpr size_t prompt_f32_floats(int64_t T) { return std::max((size_t) std::min<int64_t>(T, 1024) * kDenseFF, (size_t) std::min<int64_t>(T, 8) * kGdpFusedRows); }
-/// The largest weight unpacked at once, per kind; the GDP's recurrence takes as many 32-row blocks a launch as fit its workspace
+/// The largest weight unpacked at once, per kind; the GDP's recurrence in blocks of 32 rows (off gfx12) takes as many a launch as fit its workspace
 inline constexpr size_t kPromptGdpWeight = (size_t) kGdpFusedRows * kHidden;
 inline constexpr size_t kPromptDsaWeight = (size_t) std::max<int>(kDsaFusedRows, kSharedFF) * kHidden;
 constexpr size_t prompt_wy_bytes(int64_t T) { return std::max(kPromptGdpWeight * 2, (size_t) T * 4 * (kDenseFF + kHidden)); }
-/// The least room of the indexer's scores where a call has so many (and always 16 rows, one launch's least): the region grows for it.
-/// Above it they get what is free in the region while they are alive (prompt_layout): more rows a launch are fewer launches
-inline constexpr size_t kPromptScoreBytes = (size_t) 128 << 20;
-constexpr size_t prompt_score_row(int64_t cells) { return (size_t) ((cells + 63) / 64 * 64) * 4; }
+/// The indexer's selection (nano_dsa_select): a row's list holds up to twice the keys it picks, 8 bytes each (its bound and count included), whatever
+/// the context.  Calls of more than 4096 rows select in parts
+inline constexpr int kPromptListKeys = 2 * kIdxTopK;
+inline constexpr size_t kPromptListRow = (size_t) kPromptListKeys * 8, kPromptListBytes = 4096 * kPromptListRow;
 
 constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& n) {
     const size_t T = (size_t) n.T, bf = 2, f32 = 4, H = kHidden;
@@ -118,7 +118,7 @@ constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& 
     b[kSIdxW] = {T * kIdxHeads * bf, steps(kSIn, kSScore)};
     b[kSQinRows] = {T * H * bf, steps(kSQin, kSQuery)};
     b[kSIdxQ] = {T * kIdxHeads * kIdxDim * bf, steps(kSQuery, kSScore)};
-    b[kSScores] = {std::max(16 * prompt_score_row(n.cells), std::min(T * prompt_score_row(n.cells), kPromptScoreBytes)), step(kSScore)};
+    b[kSLists] = {std::min(T * kPromptListRow, kPromptListBytes), step(kSScore)};
     b[kSTopk] = {T * kIdxTopK * sizeof(int32_t), steps(kSScore, kSAttn)};
     b[kSO] = {T * kDsaQ * bf, steps(kSAttn, kSOut)};
     b[kSFfnIn] = {T * H * bf, steps(kSWrite, kSUp)};
@@ -131,8 +131,9 @@ struct PromptLayout {
     size_t total = 0;
 };
 
-/// The biggest first, each at the lowest place that is free during all of its steps.  Then the scores take the whole gap they lie in.
-constexpr PromptLayout prompt_place(const std::array<PromptBuffer, kPromptItems>& item) {
+/// The biggest first, each at the lowest place that is free during all of its steps.
+constexpr PromptLayout prompt_layout(const PromptNeed& n) {
+    const std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
     PromptLayout l;
     std::array<int, kPromptItems> order{};
     for (int i = 0; i < kPromptItems; ++i) {
@@ -158,38 +159,11 @@ constexpr PromptLayout prompt_place(const std::array<PromptBuffer, kPromptItems>
         l.at[(size_t) i] = at;
         l.total = std::max(l.total, at + l.bytes[(size_t) i]);
     }
-    size_t lo = 0, hi = l.total;
-    for (int q = 0; q < kPromptItems; ++q) {
-        if (!shares(q, kSScores)) continue;
-        if (l.at[(size_t) q] < l.at[kSScores]) lo = std::max(lo, l.at[(size_t) q] + l.bytes[(size_t) q]);
-        else hi = std::min(hi, l.at[(size_t) q]);
-    }
-    l.at[kSScores] = lo;
-    l.bytes[kSScores] = hi - lo;
     return l;
 }
 
-/// The region's bytes: with the scores' least.
-constexpr size_t prompt_region_bytes(const PromptNeed& n) { return prompt_place(prompt_items(n)).total; }
-
-/// The layout: a region of prompt_region_bytes, in which the scores are as large as the buffers alive beside them allow (the total less those,
-/// at most the whole call's scores, in 1 MiB steps: the biggest that still finds a place).
-constexpr PromptLayout prompt_layout(const PromptNeed& n) {
-    std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
-    const PromptLayout least = prompt_place(item);
-    size_t beside = 0;
-    for (int i = 0; i < kPromptItems; ++i)
-        if (i != kSScores && (item[(size_t) i].live & item[kSScores].live) != 0) beside += least.bytes[(size_t) i];
-    for (size_t want = std::min(least.total - beside, (size_t) n.T * prompt_score_row(n.cells)); want > least.bytes[kSScores];
-         want -= std::min(want, (size_t) 1 << 20)) {
-        item[kSScores].bytes = want;
-        PromptLayout l = prompt_place(item);
-        if (l.total > least.total) continue;
-        l.total = least.total;
-        return l;
-    }
-    return least;
-}
+/// The region's bytes.
+constexpr size_t prompt_region_bytes(const PromptNeed& n) { return prompt_layout(n).total; }
 
 /// The device buffers of a stage's prompt path in front of its staging slots, in the loan's order: take(which, bytes) for each.  The loan's
 /// price, its first carve and a new one all read this one list.

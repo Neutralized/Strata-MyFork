@@ -1,5 +1,5 @@
 // tests/nano/nano_bits_parity.cu - NemoChonk-Nano kernels that replace another one with the same bits: both run on the same random
-// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 or pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig, trunk alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
+// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 or pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig, trunk, select alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 //   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
@@ -12,6 +12,7 @@
 //           drafter's norm; the hand-off without its copies, bit for bit (nano_borders_parity.cu)
 //   step3kernels, step3probe: the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
 //   pass2:  kernels that compute the same with less work, against the ones before, and the time of both (nano_pass2_*.cu)
+//   select: a prompt's selection without a table of the scores, against the one with it, and the time of both (nano_select_parity.cu)
 //   shorthead: the drafter's head over some rows only, against the whole one: bits, pick, probability, time (nano_short_head_parity.cu)
 //   byneuron: the experts' down product with the weights by neuron against the GGUF rows: layout, bits, time (nano_byneuron_parity.cu)
 //   q2: the drafter's experts in Q2_0 against the same weights as MXFP4 and against the host, and their time (nano_q2_parity.cu)
@@ -22,6 +23,7 @@
 //   deckern: a window's, a commit's and a draft's kernels with the live sizes as constants against the ones before (nano_deckern_parity.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
 #include "nano_kernels.cuh"
+#include "nano_select_before.hpp"
 #include "nano_planes.hpp"
 #include "strata/nano/state.hpp"
 #include "strata/nano/act16.hpp"
@@ -55,6 +57,7 @@ void grouped(const unsigned long long* grp_up, const unsigned long long* grp_dow
 int nano_pass2_topk();   // nano_pass2_topk.cu
 int nano_pass2_sampler();   // nano_pass2_sampler.cu
 int nano_pass2_gdp();   // nano_pass2_gdp.cu
+int nano_select_parity();   // nano_select_parity.cu
 int nano_step3_parity();   // nano_step3_parity.cu
 int nano_upload_parity();   // nano_upload_parity.cu
 int nano_step3b_launches();   // nano_step3b_launches.cu
@@ -302,8 +305,8 @@ int main(int argc, char** argv) {
     auto part = [&](const char* p) { return std::find(names.begin(), names.end(), p) != names.end(); };
     int group = -1;
     for (const auto& n : names) {
-        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : n == "deckern" ? 13 : n == "decsig" ? 14 : n == "trunk" ? 15 : 11;
-        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig, trunk in one call"); return 1; }
+        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : n == "deckern" ? 13 : n == "decsig" ? 14 : n == "trunk" ? 15 : n == "select" ? 16 : 11;
+        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig, trunk, select in one call"); return 1; }
         group = g;
     }
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
@@ -325,6 +328,7 @@ int main(int argc, char** argv) {
         if (part("q2")) bad += nano_q2_parity();
         if (part("deckern")) bad += nano_deckern_parity();
         if (part("trunk")) bad += nano_trunk_parity();
+        if (part("select")) bad += nano_select_parity();
         std::printf(bad ? "FAIL (%d)\n" : part("q2") || part("trunk") ? "ALL PASSED\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0;
     }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -642,12 +646,13 @@ int main(int argc, char** argv) {
             const auto q = rows((size_t) T * HD * DK, DK), k = rows((size_t) T * HH * HD * DK, DK), v = rows((size_t) T * HH * HD * DV, DV), dc = gen((size_t) T * HD, 1.0f), be = gen((size_t) T * HH * HD, 1.5f), al = gen(HD, 0.3f), dt = gen(HD, 0.5f), s0 = gen((size_t) HD * DV * DK, 0.3f);
             std::vector<float> na(HD); for (int i = 0; i < HD; ++i) na[i] = -std::exp(al[i] - 3.0f);
             bf *dq = (bf*) upv(cv(q, 1)), *dk = (bf*) upv(cv(k, 1)), *dv = (bf*) upv(cv(v, 1)), *gd = (bf*) upv(dc), *gb = (bf*) upv(be); float *A = (float*) upv(na), *bias = (float*) upv(dt), *ss = (float*) alloc(s0.size() * 4), *out = (float*) alloc((size_t) T * HD * DV * 4);
+            const bool was_f16 = g_act_f16; g_act_f16 = true;   // q, k, v are fp16
             const size_t wb = nc_gdp_wy_workspace_bytes(1024, HD); void* ws = alloc(wb); cublasHandle_t blas; bool ok = cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS; double es[2] = {}, eo[2] = {}, rs = 0, ro = 0, tm[2]; std::vector<float> a[2], b[2];
             for (int m = 0; m < 2; ++m) {
                 auto go = [&] { CK(cudaMemcpyAsync(ss, s0.data(), s0.size() * 4, cudaMemcpyHostToDevice, st)); if (m == 0) ok &= nc_gdp_wy_prefill(blas, ws, wb, dq, dk, dv, gd, gb, A, bias, ss, (bf*) out, T, HD, -1e30f, st, true, true, 3u); else nc_gdp_recurrence(dq, dk, dv, gd, gb, A, bias, ss, (bf*) out, T, HD, DK, DV, HH, -1e30f, st, nullptr, true, true, false, 3u); };
                 go(); a[m] = fl(ss, s0.size()); b[m] = fl(out, (size_t) T * HD * DV); tm[m] = us(go);
             }
-            CK(cudaStreamSynchronize(st)); cublasDestroy(blas); auto sp = [](double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); };
+            CK(cudaStreamSynchronize(st)); cublasDestroy(blas); g_act_f16 = was_f16; auto sp = [](double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); };
             for (int h : heads) {
                 std::vector<double> S(s0.begin() + (long long) h * DV * DK, s0.begin() + (long long) (h + 1) * DV * DK), n(DK);
                 auto unit = [&](const float* x, double by) { double n2 = 1e-6; for (int i = 0; i < DK; ++i) n2 += (double) x[i] * x[i]; for (int i = 0; i < DK; ++i) n[(size_t) i] = x[i] / std::sqrt(n2) * by; };
@@ -658,8 +663,9 @@ int main(int argc, char** argv) {
                 }
                 for (size_t i = 0; i < S.size(); ++i) { rs += S[i] * S[i]; for (int m = 0; m < 2; ++m) { const double e = a[m][(size_t) h * DV * DK + i] - S[i]; es[m] += e * e; } }
             }
-            // the output must be nearer to F64 row after row; the state's error is the same few 1e-7 in both, either may be ahead
-            ok &= eo[1] < eo[0] && es[1] < es[0] * 1.7; bad += !ok;
+            // both are at rounding level (else the inputs are read wrongly); which one is nearer depends on the keys
+            for (int m = 0; m < 2; ++m) ok &= std::sqrt(es[m] / rs) < 5e-6 && std::sqrt(eo[m] / ro) < 5e-6;
+            bad += !ok;
             std::printf("act  SSM recurrence T %4d, common part %.2f: %serror of the state %.2e in blocks, %.2e row after row; of the output %.2e, %.2e; %.1f -> %.1f us\n", T, common, ok ? "" : "FAILED ", std::sqrt(es[0] / rs), std::sqrt(es[1] / rs), std::sqrt(eo[0] / ro), std::sqrt(eo[1] / ro), tm[0], tm[1]);
             for (void* p : {(void*) dq, (void*) dk, (void*) dv, (void*) gd, (void*) gb, (void*) A, (void*) bias, (void*) ss, (void*) out, ws}) CK(cudaFree(p));
         }

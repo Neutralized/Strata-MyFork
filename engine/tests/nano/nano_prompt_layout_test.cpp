@@ -4,7 +4,7 @@
 // kernels, not from the table under test.  From them follow, whatever the placement:
 //   - the steps in which each buffer holds something: exactly the table's (so any step taken out of the table is noticed, or added to it);
 //   - the pairs of buffers that hold data together: each has a step in common in the table.
-// Then, over many chunks and contexts: no two buffers with a step in common overlap.  The rest: the scores' room, a walk's super-chunks,
+// Then, over many chunks and contexts: no two buffers with a step in common overlap.  The rest: the room of the selection's lists, a walk's super-chunks,
 // the staging slots, and that no request lends more than the start.  The drafter's prompt pass has a scratch and rows of its own.
 #include "strata/nano/prompt_layout.hpp"
 #include "strata/program/split_ring.hpp"
@@ -72,8 +72,9 @@ struct Walk {
             add(kSQuery, {kSF32}, {}, {kSIdxQ});
             add(kSScore, {}, {kSTopk});
             for (int k = 0; k < 3; ++k) {
-                add(kSScore, {kSIdxQ, kSIdxW}, {kSScores});
-                add(kSScore, {kSScores}, {}, {kSTopk});
+                add(kSScore, {kSIdxQ, kSIdxW}, {kSLists});              // the rows' bounds and counts
+                add(kSScore, {kSIdxQ, kSIdxW}, {}, {kSLists});          // their lists, then the exact search's
+                add(kSScore, {kSLists}, {}, {kSTopk});
             }
             add(kSAttn, staged ? Items{kSQ, kSTopk, kIStage} : Items{kSQ, kSTopk}, {kSO});
             add(kSOut, {}, {kSDeq});
@@ -250,24 +251,19 @@ int main() {
                     const PromptNeed need{T, cells, staged ? (size_t) cells * 1024 : 0, first};
                     const PromptLayout l = prompt_layout(need);
                     const auto items = prompt_items(need);
-                    size_t beside = 0;
                     CHECK(l.total == prompt_region_bytes(need), "T %lld cells %lld: priced %zu, laid out %zu", (long long) T, (long long) cells,
                           prompt_region_bytes(need), l.total);
                     for (int i = 0; i < kPromptItems; ++i) {
                         CHECK(l.at[(size_t) i] % 256 == 0, "T %lld buffer %d is not 256-aligned", (long long) T, i);
                         CHECK(l.bytes[(size_t) i] >= items[(size_t) i].bytes, "T %lld buffer %d is too small", (long long) T, i);
                         CHECK(l.at[(size_t) i] + l.bytes[(size_t) i] <= l.total, "T %lld buffer %d leaves the region", (long long) T, i);
-                        if (i != kSScores && (items[(size_t) i].live & items[kSScores].live) != 0) beside += l.bytes[(size_t) i];
                         for (int j = 0; j < i; ++j)
                             CHECK(l.bytes[(size_t) i] == 0 || l.bytes[(size_t) j] == 0 || (items[(size_t) i].live & items[(size_t) j].live) == 0 || separate(l, i, j),
                                   "T %lld cells %lld: buffers %d and %d lie on each other", (long long) T, (long long) cells, i, j);
                     }
-                    const size_t row = prompt_score_row(cells), whole = (size_t) T * row, scores = l.bytes[kSScores];
-                    CHECK(scores / row >= 16 && scores >= std::min(whole, kPromptScoreBytes), "T %lld cells %lld: %zu bytes of scores", (long long) T, (long long) cells, scores);
-                    CHECK(scores + beside <= l.total, "T %lld cells %lld: the scores and what lives beside them outgrow the region", (long long) T, (long long) cells);
+                    CHECK(l.bytes[kSLists] >= (size_t) std::min<int64_t>(T, 4096) * kPromptListRow, "T %lld: %zu bytes for the selection's lists", (long long) T, l.bytes[kSLists]);
                     if (cells == 327680 && first && staged == (T > 2048) && T >= 256 && T % 256 == 0)
-                        std::printf("chunk %5lld: region %6.1f MiB, scores %6.1f, free beside the others then %6.1f\n", (long long) T, l.total / 1048576.0,
-                                    scores / 1048576.0, (l.total - beside) / 1048576.0);
+                        std::printf("chunk %5lld: region %6.1f MiB, lists %6.1f\n", (long long) T, l.total / 1048576.0, l.bytes[kSLists] / 1048576.0);
                 }
         }
 

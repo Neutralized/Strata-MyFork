@@ -10,6 +10,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "nano_kernels.cuh"
+#include "nano_select_before.hpp"
 #include "nano_joined.hpp"
 #include "strata/nano/f32_mid.hpp"
 

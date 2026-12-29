@@ -311,12 +311,13 @@ void nc_mqa_attention(const __nv_bfloat16* q, const void* k_cache, const void* v
 // ---- The DSA mixer's prompt kernels on gfx12 matrix cores (nano_dsa.cu).  STRATA_NANO_DSA_WMMA=0: off
 bool nano_dsa_wmma_on();
 void nano_dsa_wmma_set(int on);   ///< tests: 0 = nano_kernels.cu's kernels, -1 = as above
-/// scores[t * stride + j] for j <= pos_start + t (4 heads x 128)
-void nano_dsa_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, float* scores, int stride,
-                          int pos_start, int T, cudaStream_t st);
-/// k_dsa_radix_topk's output for T rows (`stride` a multiple of 4)
-void nano_dsa_topk_rows(const float* scores, int stride, int32_t* out, int pos_start, int T, int topk, cudaStream_t st);
-/// Decode window: scores (nano_dsa_scores_wmma's, bit for bit) and ordered top-k of rows pos_d[0] + t, t < T <= 8; the launch is
+/// The indexer's selection for the rows pos_start + t, t < T: out[t][topk] = the positions j <= pos_start + t with the largest scores (4 heads x
+/// 128; of equal ones the lowest), ascending, then -1 where there are fewer: k_dsa_radix_topk's output.  `work`: memory the rows' lists lie in,
+/// at best prompt::kPromptListRow bytes a row, at least 16 rows' (or T's); less than all rows' takes several rounds.  `aim` (tests): how many keys a list
+/// is meant to get; too few or too many send rows through the exact search, with the same output.  0: between topk and what a list holds
+void nano_dsa_select(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, int32_t* out, int pos_start, int T,
+                     int topk, void* work, size_t work_bytes, cudaStream_t st, int aim = 0);
+/// Decode window: scores (as nano_dsa_select's, bit for bit) and ordered top-k of rows pos_d[0] + t, t < T <= 8; the launch is
 /// the same for every position (captured graphs).  `parts`: 1 scores | 2 selection.  False: not taken.  STRATA_NANO_DSA_DECODE=0: off
 bool nano_dsa_window(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, float* scores, int32_t* out,
                      const int32_t* pos_d, int T, int capacity, int topk, cudaStream_t st, int parts = 3);

@@ -5,6 +5,7 @@
 // Part "step3probe" (nano_step3b_probe): what this card's instructions give, for decisions about kernels (prints; fails only where the engine
 // relies on the answer).  Its kernels: nano_step3b_probe.cuh, compiled in both F32 denormal modes.
 #include "nano_kernels.cuh"
+#include "nano_select_before.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"

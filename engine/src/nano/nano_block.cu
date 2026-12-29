@@ -535,33 +535,12 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         if (!fused) r.linear_as(x_in, d.idx_proj, B(s.idx_w), f16);
         nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr, a16);
         idx_query();
-        const int idx_q_stride = kIdxHeads * kIdxDim;
-        // prompt rows on matrix cores: as many rows a launch as the score area holds (memory that is idle here: carve), so a few long
-        // launches instead of one score / select pair per 32 rows
-        const int stride = (pos_start + T + 63) & ~63;
-        const int rows = wmma ? (int) std::min<size_t>((size_t) T, s.p_scores_floats / (size_t) stride / 16 * 16) : 0;
-        if (rows >= std::min(T, 16)) {
-            float* scores = s.p_scores;
-            for (int t0 = 0; t0 < T; t0 += rows) {
-                const int tc = std::min(rows, T - t0);
-                nano_dsa_scores_wmma(B(s.idx_q) + (size_t) t0 * idx_q_stride, p_iw + (size_t) t0 * idx_w_dim, B(c.idx_k), scores, stride,
-                                     pos_start + t0, tc, r.st);
-                nano_dsa_topk_rows(scores, stride, s.idx_topk + (size_t) t0 * kIdxTopK, pos_start + t0, tc, kIdxTopK, r.st);
-            }
+        if (wmma) {   // all rows in four launches; their lists lie in memory that is idle here (carve)
+            nano_dsa_select(B(s.idx_q), p_iw, B(c.idx_k), s.idx_topk, pos_start, T, kIdxTopK, s.p_select, s.p_select_bytes, r.st);
             if (dsa_check_on() && !f16) dsa_check(r, c, p_iw, pos_start);
-        } else if (s.idx_scores == nullptr) {
-            std::fprintf(stderr, "[nano] FATAL: the prompt scratch holds no 16 rows of indexer scores (%d positions, %zu floats)\n", stride, s.p_scores_floats);
-            std::abort();
         } else for (int t0 = 0; t0 < T; t0 += kIdxTile) {
             const int tc = std::min(kIdxTile, T - t0);
-            if (f16) {   // a small scratch: the score buffer of the 32-row kernels, the matrix-core kernels on it
-                const int cap = (int) c.capacity;
-                nano_dsa_scores_wmma(B(s.idx_q) + (size_t) t0 * idx_q_stride, p_iw + (size_t) t0 * idx_w_dim, B(c.idx_k), s.idx_scores, cap,
-                                     pos_start + t0, tc, r.st);
-                nano_dsa_topk_rows(s.idx_scores, cap, s.idx_topk + (size_t) t0 * kIdxTopK, pos_start + t0, tc, kIdxTopK, r.st);
-                continue;
-            }
-            nc_dsa_indexer_topk(B(s.idx_q) + (size_t) t0 * idx_q_stride, p_iw + (size_t) t0 * idx_w_dim, B(c.idx_k),
+            nc_dsa_indexer_topk(B(s.idx_q) + (size_t) t0 * kIdxHeads * kIdxDim, p_iw + (size_t) t0 * idx_w_dim, B(c.idx_k),
                                 s.idx_scores, s.idx_topk + (size_t) t0 * kIdxTopK, pos_start + t0, tc, kIdxHeads, kIdxDim,
                                 kIdxTopK, r.st, s.idx_topk_scratch, false);
         }
@@ -1175,13 +1154,13 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, int kv
     s.gdp_decay = bf_(T * kGdpVHeads); s.gdp_beta = bf_(T * kGdpBeta);
     s.gdp_q_c = bf_(T * kGdpQ); s.gdp_k_c = bf_(T * kGdpK); s.gdp_v_c = bf_(T * kGdpV);
     s.gdp_o = bf_(T * kGdpO); s.gdp_onorm = bf_(T * kGdpO);
-    // a prompt's F32 rows and scores have no buffers of their own here.  The three updates lie in the fused GDP product (18528 bf16 a row, 9216
+    // a prompt's F32 rows and the selection's lists have no buffers of their own here.  The three updates lie in the fused GDP product (18528 bf16 a row, 9216
     // F32 needed), which a call that splits its products never writes; the SSM's output takes the q rows once the convolution has read
-    // them, the gates the drafter's input, idle in the trunk.  A DSA block leaves all of the GDP part idle until its last product: the scores
+    // them, the gates the drafter's input, idle in the trunk.  A DSA block leaves all of the GDP part idle until its last product: the selection's lists
     s.p_mix = reinterpret_cast<float*>(s.gdp_fused); s.p_shared = s.p_mix + T * H; s.p_routed = s.p_shared + T * H;
     s.p_gdp_o = reinterpret_cast<float*>(s.gdp_q);
-    s.p_scores = s.p_mix;
-    s.p_scores_floats = (size_t) (reinterpret_cast<uint8_t*>(s.gdp_onorm + T * kGdpO) - reinterpret_cast<uint8_t*>(s.gdp_fused)) / 4;
+    s.p_select = s.p_mix;
+    s.p_select_bytes = (size_t) (reinterpret_cast<uint8_t*>(s.gdp_onorm + T * kGdpO) - reinterpret_cast<uint8_t*>(s.gdp_fused));
     s.dsa_fused = bf_(std::max(T * kDsaFusedRows, Tkv * (2 * kDsaHeadDim + kIdxDim)));
     s.dsa_q = bf_(T * kDsaQ); s.dsa_k = bf_(Tkv * kDsaHeadDim); s.dsa_v = bf_(Tkv * kDsaHeadDim);
     s.idx_k = bf_(Tkv * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_kn = bf_(T * kIdxDim); s.idx_qin = bf_(T * H);
@@ -1346,7 +1325,7 @@ bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt:
     dsa.normed = h16(kSNormed); dsa.shortcut = h16(kSShortcut); dsa.ffn_in = h16(kSFfnIn); dsa.router_logits = f32(kSRouterLogits);
     dsa.deq = h16(kSDeq); dsa.deq_elems = kPromptDsaWeight; dsa.lin_f32 = f32(kSF32);
     dsa.dsa_q = h16(kSQ); dsa.dsa_k = h16(kSK); dsa.dsa_v = h16(kSV); dsa.idx_k = h16(kSIdxK); dsa.idx_w = h16(kSIdxW);
-    dsa.idx_qin = h16(kSQinRows); dsa.idx_q = h16(kSIdxQ); dsa.p_scores = f32(kSScores); dsa.p_scores_floats = l.bytes[kSScores] / 4;
+    dsa.idx_qin = h16(kSQinRows); dsa.idx_q = h16(kSIdxQ); dsa.p_select = at(kSLists); dsa.p_select_bytes = l.bytes[kSLists];
     dsa.idx_topk = reinterpret_cast<int32_t*>(at(kSTopk)); dsa.dsa_o = h16(kSO);
     dsa.shared_inter = h16(kSInner);
     return true;

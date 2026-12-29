@@ -1,5 +1,5 @@
-// src/nano/nano_dsa.cu - the DSA mixer's prompt kernels on gfx12 (RDNA4) matrix cores: indexer scores, ordered top-k over
-// many rows, sparse attention.  Prompt rows only (T > 8, host position); decode windows keep nano_kernels.cu's kernels.
+// src/nano/nano_dsa.cu - the DSA mixer's prompt kernels on gfx12 (RDNA4) matrix cores: the selection (indexer scores and
+// each row's ordered top-k), sparse attention.  Prompt rows only (T > 8, host position); decode windows keep nano_kernels.cu's kernels.
 //
 // Precision: bf16 operands enter the matrix cores exactly and every sum is FP32.  Against nano_kernels.cu's kernels only
 // the order of the additions differs; tests/nano/nano_parity ("dsa" mode) measures both against a double sum.
@@ -7,6 +7,7 @@
 // of B B[(l / 16) * 8 + i][l % 16], of C / D D[(l / 16) * 8 + i][l % 16], i = 0..7.
 #include "nano_kernels.cuh"
 #include "strata/nano/f32_mid.hpp"
+#include "strata/nano/prompt_layout.hpp"
 #include "strata/nano/state.hpp"
 #include "../kernels/cuda/lane_ops.cuh"
 
@@ -70,10 +71,8 @@ static int g_dsa_set = -1;
 void nano_dsa_wmma_set(int on) { g_dsa_set = on; }
 // STRATA_NANO_DSA_V2: the selection's faster loops, a bit each, all with the same bits as what they replace (0: none, unset: all).
 // 1: a window of up to 4 rows scores a key tile in 8 matrix products instead of 32; 2: the top-k passes keep 4 reads in flight;
-// 4: a prompt's row tiles walk the same keys side by side once those are more than kSideBytes; 8: a long row is read about once, not five times.
+// 8: a long row is read about once, not five times.  (4: only the prompt's selection before nano_dsa_select, kept in tests/nano/nano_select_before.cu.)
 int g_dsa_v2 = [] { const char* e = std::getenv("STRATA_NANO_DSA_V2"); return e == nullptr || e[0] == 0 ? 15 : std::atoi(e); }();
-constexpr int64_t kSideBytes = (int64_t) 24 << 20;   // below it the keys stay in the cache of either card (32 / 64 MB)
-constexpr int kOnceRows = 131072;   // prompt rows: shorter ones are not faster read once (many blocks a card, 40 KB of local memory each)
 void nano_dsa_v2_set(int bits) { g_dsa_v2 = bits; }
 
 bool nano_dsa_wmma_on() {
@@ -117,11 +116,11 @@ __device__ __forceinline__ void nd_load_queries(NdQueries& Q, const __nv_bfloat1
     __syncwarp();
     Q.w = w;
 }
-/// Keys j0 .. j0 + 15 (past `last`: key `last` again, not stored) against the 16 rows: this lane's 8 rows at key j0 + lane % 16.
+/// 16 keys, `key` the one of lanes n and n + 16, against the 16 rows: this lane's 8 rows at its key.
 /// A row's value does not depend on the other rows, so prompt rows and decode windows of any width score alike, bit for bit.
 template <bool F16>
-__device__ __forceinline__ void nd_score_tile(const NdQueries& Q, const __nv_bfloat16* idx_k, int j0, int last, int lane, float* tot) {
-    const __nv_bfloat16* kp = idx_k + (int64_t) min(j0 + (lane & 15), last) * 128 + 8 * (lane >> 4);
+__device__ __forceinline__ void nd_score_tile(const NdQueries& Q, const __nv_bfloat16* idx_k, int key, int lane, float* tot) {
+    const __nv_bfloat16* kp = idx_k + (int64_t) key * 128 + 8 * (lane >> 4);
     nd_s8 kb[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) kb[k] = *reinterpret_cast<const nd_s8*>(kp + k * 16);
@@ -149,54 +148,378 @@ __device__ __forceinline__ void nd_score_tile(const NdQueries& Q, const __nv_bfl
 }
 #endif
 
+// ---- a prompt's selection (nano_dsa_select): each row's `topk` best positions, ascending.  A key's place in a row's order: the larger score
+// first (nd_key, so NaN and infinities have a place too), of equal scores the lower position.  No two keys share a place, so "the first
+// topk" is one set, and any bound with at least topk keys above it finds that set.  The scores are never stored.  Four launches for all rows:
+//   k_nano_select_bound   one key in 8 is scored; a histogram of a row's sample gives it a bound with about sqrt(topk x room) keys above
+//   k_nano_select_list    every key is scored; what lies above the bound is gathered in local memory and goes to the row's list as (key, position), in any order
+//   k_nano_select_bound<ALL>   only for rows whose list is short of topk or had no room for all (its count goes on past the room, so this is
+//                         always noticed): the exact bound from histograms of all keys, then the list again.  The other rows' blocks end at once
+//   k_nano_select_rows    the first topk of the list, by position
 constexpr int kScRun = 32;   // tiles of 16 keys a wave walks
-
-// SIDE: the grid is (row tiles, key runs), so blocks that start together read the same keys (a long history's keys do not fit the
-// card's cache); else (key runs, row tiles).
-template <bool SIDE, bool F16>
-__global__ void __launch_bounds__(128) k_nano_dsa_scores_wmma(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
-                                                              const __nv_bfloat16* __restrict__ idx_k, float* __restrict__ scores,
-                                                              int pos_start, int T, int stride, float w_scale) {
+constexpr int kListMax = strata::nano::prompt::kPromptListKeys;
+constexpr int kNoLimit = 0x7fffffff;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-    const int lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
-    const int t0 = (SIDE ? blockIdx.x : blockIdx.y) * 16, rows = min(16, T - t0);
-    const int last = pos_start + t0 + rows - 1;   // the furthest key a query of this tile sees
-    const int tile0 = ((SIDE ? blockIdx.y : blockIdx.x) * 4 + (threadIdx.x >> 5)) * kScRun;
-    if (tile0 * 16 > last) return;
-    __shared__ __align__(16) float4 s_w[4][16];
-    NdQueries Q;
-    nd_load_queries<F16>(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale, s_w[threadIdx.x >> 5]);
-    for (int tl = tile0; tl < tile0 + kScRun; ++tl) {
-        if (tl * 16 > last) break;
-        const int j = tl * 16 + n;
-        float tot[8];
-        nd_score_tile<F16>(Q, idx_k, tl * 16, last, lane, tot);
+/// whether a key of position j lies above a row's bound (lo, lim)
+__device__ __forceinline__ bool nd_above(uint32_t key, int j, uint32_t lo, int lim) { return key > lo || (key == lo && j <= lim); }
+
+/// The bin that holds the want-th largest of the keys counted in BINS bins (count(b): bin b's, the highest bin first), by one whole wave; every
+/// lane gets the bin, its count `in` and the wanted key's `rank` inside it (0: fewer keys than `want`).
+template <int BINS, class Count>
+__device__ __forceinline__ uint32_t nd_rank_bin(Count count, uint32_t want, int lane, uint32_t& rank, uint32_t& in) {
+    constexpr int per = BINS / 32;
+    const int top = BINS - 1 - lane * per;
+    uint32_t own = 0;
+    for (int i = 0; i < per; ++i) own += count(top - i);
+    const uint32_t before = lanes::lane_scan(own, lane) - own;
+    const bool here = before < want && want <= before + own;   // one lane
+    uint32_t r = 0, c = 0;
+    int b = top;
+    if (here) {
+        r = want - before;
+        for (c = count(b); c < r; c = count(b)) { r -= c; --b; }
+    }
+    const uint32_t m = __builtin_amdgcn_ballot_w32(here);
+    const int at = m != 0 ? __builtin_ctz(m) : 0;
+    rank = lanes::lane_read(r, at);
+    in = lanes::lane_read(c, at);
+    return (uint32_t) lanes::lane_read(b, at);
+}
+
+/// The keys a wave has found for its 16 rows and not written yet, in local memory: the lists' counts in the card's memory are then asked once for
+/// many keys, and nothing of it takes registers from the queries.
+template <int ROOM>   // of a row; written out when a further tile of 16 keys might not fit
+struct NdFound {
+    uint2 e[16][ROOM];
+    uint32_t n[16], at[16];
+};
+/// One wave: what it found goes to the lists, a row's keys in one piece.
+template <int ROOM>
+__device__ __forceinline__ void nd_found_write(NdFound<ROOM>& f, int lane, int room, uint32_t* count, uint2* list) {
+    const int r = lane & 15;
+    __syncwarp();
+    const uint32_t n = f.n[r];
+    if (lane < 16) f.at[r] = n != 0 ? atomicAdd(&count[r], n) : 0u;
+    __syncwarp();
+    const uint32_t at = f.at[r];
+    for (uint32_t i = lane >> 4; i < n; i += 2)
+        if (at + i < (uint32_t) room) list[(int64_t) r * room + at + i] = f.e[r][i];
+    __syncwarp();
+    if (lane < 16) f.n[r] = 0;
+    __syncwarp();
+}
+/// Keys j0 .. j0 + 15 of 16 rows (row r sees positions up to p0 + r): those above the rows' bounds.
+template <bool F16, int ROOM>
+__device__ __forceinline__ void nd_list_tile(const NdQueries& Q, const __nv_bfloat16* idx_k, int j0, int last, int p0, int lane, int room,
+                                             const uint32_t* lo, const int* lim, uint32_t* count, uint2* list, NdFound<ROOM>& f) {
+    const int hh = lane >> 4, j = j0 + (lane & 15);
+    float tot[8];
+    nd_score_tile<F16>(Q, idx_k, min(j, last), lane, tot);
+    uint32_t most = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int r = 8 * hh + i;
-            if (r < rows && j <= pos_start + t0 + r) scores[(int64_t) (t0 + r) * stride + j] = tot[i];
+    for (int i = 0; i < 8; ++i) {
+        const int r = 8 * hh + i;
+        const uint32_t key = nd_key(tot[i]);
+        if (j <= p0 + r && nd_above(key, j, lo[r], lim[r])) {
+            const uint32_t at = __atomic_fetch_add(&f.n[r], 1u, __ATOMIC_RELAXED);
+            f.e[r][at] = make_uint2(key, (uint32_t) j);
+            most = max(most, at);
         }
+    }
+    if (__builtin_amdgcn_ballot_w32(most + 1u > (uint32_t) (ROOM - 16)) != 0) nd_found_write(f, lane, room, count, list);
+}
+
+/// The state of a bound's search for 16 rows.  A row's keys from `from` to `from + span` are still in question; the bound is the want-th largest of
+/// them.  `tied`: they are all the one key `tie`, and what is searched is ~position.
+template <bool ALL>
+struct NdBounds {
+    static constexpr int BINS = ALL ? 512 : 1024;
+    uint32_t hist[ALL ? 16 : 8][BINS];   // the sample's: two rows a word, 16 bits each
+    float4 w[8][16];
+    uint32_t from[16], span[16], tie[16], want[16], lo[16], open;
+    int lim[16];
+    uint8_t shift[16], tied[16];
+};
+#endif
+
+/// The bounds of 16 rows a block.  Not ALL: from one key in 2^skip (one at a scattered place of each group of 2^skip), so that about
+/// `want` << skip keys lie above; a bin with up to want / 4 of the sample's keys is near enough and taken as evenly filled.  Also clears the counts.
+/// ALL: see above; exact, from all keys.
+/// First pass: 16 or 32 bins an octave from 2^-16 to 2^16, and one for exact zeros (a ReLU makes many).  Then the found bin alone in BINS
+/// bins, and so on; where that ends at one key which more positions share than are wanted, their positions the same way.
+template <bool F16, bool ALL>
+__global__ void __launch_bounds__(256) k_nano_select_bound(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
+                                                           const __nv_bfloat16* __restrict__ idx_k, uint2* __restrict__ bound,
+                                                           uint32_t* __restrict__ count, uint2* __restrict__ list, int pos_start, int T,
+                                                           int topk, int room, int want, int skip, float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    using S = NdBounds<ALL>;
+    constexpr int BINS = S::BINS, LG = ALL ? 9 : 10, SH0 = ALL ? 19 : 18;   // SH0: the first pass's bins, 2^SH0 keys each
+    constexpr uint32_t ZERO = 0x80000000u, BASE = (ZERO | (127u - 16u) << 23) >> SH0;   // the keys of 0 and of 2^-16
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, n = lane & 15, hh = lane >> 4;
+    const int t0 = blockIdx.x * 16, rows = min(16, T - t0), p0 = pos_start + t0, last = p0 + rows - 1;
+    count += t0;
+    // the rows to search
+    bool mine = false;
+    if (lane < rows) {
+        const int kv = p0 + lane + 1;
+        if (ALL) {
+            const uint32_t c = count[lane];
+            mine = kv > topk && (c < (uint32_t) topk || c > (uint32_t) room);
+        } else mine = kv > room;   // else the list has room for every key
+    }
+    const uint32_t todo = __builtin_amdgcn_ballot_w32(mine);
+    if (ALL && todo == 0) return;
+    __shared__ S s;
+    if (tid < 16) {
+        s.want[tid] = (uint32_t) want;
+        s.tied[tid] = 0;
+        s.lo[tid] = ~0u;   // nothing: a row of up to topk keys takes them all without a list, and a good list stays
+        s.lim[tid] = -1;
+        if (!ALL && !mine && p0 + tid + 1 > topk) { s.lo[tid] = 0; s.lim[tid] = kNoLimit; }
+    }
+    if (tid == 0) s.open = todo;
+    if (todo != 0) {
+        NdQueries Q;
+        nd_load_queries<F16>(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale, s.w[wave]);
+        uint32_t open = todo;   // the rows without a bound yet
+        for (int pass = 0; open != 0; ++pass) {
+            for (int i = tid; i < (int) (sizeof s.hist / 4); i += 256) s.hist[i / BINS][i % BINS] = 0;
+            lanes::lds_barrier();
+            for (int tl = wave;; tl += 8) {
+                int j = tl * 16 + n;
+                if (ALL) { if (tl * 16 > last) break; }
+                else {
+                    if (((int64_t) (tl * 16) << skip) > last) break;
+                    j = (j << skip) + (int) (((uint32_t) j * 0x9E3779B1u) >> (32 - skip));
+                }
+                float tot[8];
+                nd_score_tile<F16>(Q, idx_k, min(j, last), lane, tot);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = 8 * hh + i;
+                    if (((open >> r) & 1u) == 0 || j > p0 + r) continue;
+                    const uint32_t k = nd_key(tot[i]);
+                    uint32_t b;
+                    if (pass == 0) b = k < ZERO ? 0u : k == ZERO ? 1u : min(max(k >> SH0, BASE) - BASE, (uint32_t) (BINS - 3)) + 2u;
+                    else {
+                        const uint32_t d = !s.tied[r] ? k - s.from[r] : k == s.tie[r] ? ~(uint32_t) j - s.from[r] : ~0u;
+                        if (d > s.span[r]) continue;
+                        b = d >> s.shift[r];
+                    }
+                    if (ALL) __atomic_fetch_add(&s.hist[r][b], 1u, __ATOMIC_RELAXED);
+                    else __atomic_fetch_add(&s.hist[i][b], hh ? 0x10000u : 1u, __ATOMIC_RELAXED);
+                }
+            }
+            lanes::lds_barrier();
+            for (int r = 2 * wave; r < 2 * wave + 2; ++r) {
+                if (((open >> r) & 1u) == 0) continue;
+                uint32_t rank, in;
+                const uint32_t b = nd_rank_bin<BINS>([&](int x) -> uint32_t {
+                    if constexpr (ALL) return s.hist[r][x];
+                    else return (s.hist[r & 7][x] >> (r & 8 ? 16 : 0)) & 0xFFFFu;
+                }, s.want[r], lane, rank, in);
+                if (lane != 0) continue;
+                uint32_t from, span;
+                if (pass != 0) { from = s.from[r] + (b << s.shift[r]); span = min(s.span[r] - (b << s.shift[r]), (1u << s.shift[r]) - 1u); }
+                else if (b == 0) { from = 0; span = ZERO - 1u; }
+                else if (b == 1) { from = ZERO; span = 0; }
+                else if (b == 2) { from = ZERO + 1u; span = ((BASE + 1u) << SH0) - 1u - from; }
+                else { from = (BASE + b - 2u) << SH0; span = b == (uint32_t) (BINS - 1) ? ~0u - from : (1u << SH0) - 1u; }
+                bool found = rank == in;   // the whole bin is wanted (rank 0, the sample has fewer keys than wanted: every key, below)
+                if (!ALL && in <= (uint32_t) max(want / 4, 1) && span != 0 && (pass != 0 || (b != 0 && b != 2 && b != (uint32_t) (BINS - 1)))) {
+                    from += (uint32_t) ((float) (in - rank) / (float) max(in, 1u) * ((float) span + 1.0f));
+                    found = true;
+                }
+                if (!ALL && rank == 0) { from = 0; found = true; }
+                if (found) {
+                    s.lo[r] = s.tied[r] ? s.tie[r] : from;
+                    s.lim[r] = s.tied[r] ? (int) ~from : kNoLimit;
+                    __atomic_fetch_and(&s.open, ~(1u << r), __ATOMIC_RELAXED);
+                    continue;
+                }
+                if (span == 0) {   // (never of a position: one key alone is a whole bin)
+                    s.tie[r] = from;
+                    s.tied[r] = 1;
+                    span = (uint32_t) (p0 + r);   // ~position: from the row's last one to 0's
+                    from = ~span;
+                }
+                s.from[r] = from;
+                s.span[r] = span;
+                s.want[r] = rank;
+                s.shift[r] = (uint8_t) max(0, 32 - __builtin_clz(span) - LG);
+            }
+            lanes::lds_barrier();
+            open = s.open;
+        }
+        if (ALL) {
+            if (tid < 16 && mine) count[tid] = 0;
+            using Found = NdFound<28>;
+            static_assert(!ALL || sizeof s.hist >= 8 * sizeof(Found));
+            Found& f = reinterpret_cast<Found*>(s.hist)[wave];   // (the histograms are done with)
+            lanes::lds_barrier();
+            if (lane < 16) f.n[lane] = 0;
+            __syncthreads();   // the counts in the card's memory, before the atomics on them
+            for (int tl = wave; tl * 16 <= last; tl += 8)
+                nd_list_tile<F16>(Q, idx_k, tl * 16, last, p0, lane, room, s.lo, s.lim, count, list + (int64_t) t0 * room, f);
+            nd_found_write(f, lane, room, count, list + (int64_t) t0 * room);
+            return;
+        }
+    }
+    lanes::lds_barrier();
+    if (tid < rows) {
+        count[tid] = 0;
+        bound[t0 + tid] = make_uint2(s.lo[tid], (uint32_t) s.lim[tid]);
     }
 #endif
 }
 
-void nano_dsa_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, float* scores, int stride,
-                          int pos_start, int T, cudaStream_t st) {
-    const dim3 g((unsigned) ((pos_start + T + 64 * kScRun - 1) / (64 * kScRun)), (unsigned) ((T + 15) / 16));
+/// The keys above the bounds into the lists.  The grid is (row tiles, key runs): blocks that start together read the same keys.
+template <bool F16>
+__global__ void __launch_bounds__(128) k_nano_select_list(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
+                                                          const __nv_bfloat16* __restrict__ idx_k, const uint2* __restrict__ bound,
+                                                          uint32_t* __restrict__ count, uint2* __restrict__ list, int pos_start, int T, int topk,
+                                                          int room, float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int t0 = blockIdx.x * 16, rows = min(16, T - t0), p0 = pos_start + t0, last = p0 + rows - 1;   // the furthest key a row of this tile sees
+    const int tile0 = (blockIdx.y * 4 + wave) * kScRun;
+    if (tile0 * 16 > last || last < topk) return;   // (up to topk keys: all of them are taken)
+    __shared__ __align__(16) float4 s_w[4][16];
+    __shared__ uint32_t s_lo[4][16];
+    __shared__ int s_lim[4][16];
+    __shared__ __align__(8) NdFound<32> s_found[4];
+    if (lane < 16) {
+        s_found[wave].n[lane] = 0;
+        const uint2 b = lane < rows ? bound[t0 + lane] : make_uint2(~0u, ~0u);   // a row that is not there: nothing lies above
+        s_lo[wave][lane] = b.x;
+        s_lim[wave][lane] = (int) b.y;
+    }
+    NdQueries Q;
+    nd_load_queries<F16>(Q, q_idx + (int64_t) t0 * 512, w_idx + (int64_t) t0 * 4, rows, lane, w_scale, s_w[wave]);   // (ends with __syncwarp)
+    for (int tl = tile0; tl < tile0 + kScRun && tl * 16 <= last; ++tl)
+        nd_list_tile<F16>(Q, idx_k, tl * 16, last, p0, lane, room, s_lo[wave], s_lim[wave], count + t0, list + (int64_t) t0 * room, s_found[wave]);
+    nd_found_write(s_found[wave], lane, room, count + t0, list + (int64_t) t0 * room);
+#endif
+}
+
+/// One block a row: the first topk of its list in a row's order, written by ascending position; a row of up to topk keys: all, then -1.
+__global__ void __launch_bounds__(256) k_nano_select_rows(const uint2* __restrict__ list, const uint32_t* __restrict__ count, int32_t* __restrict__ out,
+                                                          int pos_start, int topk, int room) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr int PER = kListMax / 256, WORDS = 4096;   // a thread's entries of the list; the positions a window of the bit map holds / 32
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, kv = pos_start + t + 1;
+    int32_t* dst = out + (int64_t) t * topk;
+    if (kv <= topk) {
+        for (int i = tid; i < topk; i += 256) dst[i] = i < kv ? i : -1;
+        return;
+    }
+    __shared__ uint32_t s_bits[WORDS], s_a[8];
+    const int n = min((int) count[t], room);
+    uint2 e[PER];
+#pragma unroll
+    for (int u = 0; u < PER; ++u) e[u] = tid + u * 256 < n ? list[(int64_t) t * room + tid + u * 256] : make_uint2(0u, 0u);
+    uint32_t lo = 0;
+    int lim = kNoLimit;
+    if (n > topk) {   // the topk-th: 11 + 11 + 10 bits of the key, then of ~position among those that share the key
+        uint32_t want = (uint32_t) topk, pref = 0;
+        for (int p = 0; p < 6; ++p) {
+            const int q = p % 3, shift = q == 0 ? 21 : q == 1 ? 10 : 0;
+            const uint32_t mask = q == 0 ? 0u : q == 1 ? ~0u << 21 : ~0u << 10;
+            for (int i = tid; i < 2048; i += 256) s_bits[i] = 0;
+            lanes::lds_barrier();
+#pragma unroll
+            for (int u = 0; u < PER; ++u) {
+                const uint32_t x = p < 3 ? e[u].x : ~e[u].y;
+                if (tid + u * 256 < n && (p < 3 || e[u].x == lo) && (x & mask) == pref) __atomic_fetch_add(&s_bits[(x & ~mask) >> shift], 1u, __ATOMIC_RELAXED);
+            }
+            lanes::lds_barrier();
+            if (wave == 0) {
+                uint32_t rank, in;
+                const uint32_t b = nd_rank_bin<2048>([&](int i) { return s_bits[i]; }, want, lane, rank, in);
+                if (lane == 0) { s_a[0] = b; s_a[1] = rank; s_a[2] = in; }
+            }
+            lanes::lds_barrier();
+            pref |= s_a[0] << shift;
+            want = s_a[1];
+            const bool whole = want == s_a[2];   // all of the bin
+            if (p < 3 && (whole || p == 2)) lo = pref;
+            if (p >= 3 && whole) lim = (int) ~pref;
+            lanes::lds_barrier();
+            if (whole) break;   // (at the latest at a single position)
+            if (p == 2) pref = 0;
+        }
+    }
+    // the taken positions as bits, 131,072 positions at a time
+    uint32_t done = 0;
+    for (int w0 = 0; w0 < kv; w0 += WORDS * 32) {
+        for (int i = tid; i < WORDS; i += 256) s_bits[i] = 0;
+        lanes::lds_barrier();
+#pragma unroll
+        for (int u = 0; u < PER; ++u) {
+            const uint32_t d = e[u].y - (uint32_t) w0;
+            if (tid + u * 256 < n && d < (uint32_t) WORDS * 32u && nd_above(e[u].x, (int) e[u].y, lo, lim)) __atomic_fetch_or(&s_bits[d >> 5], 1u << (d & 31u), __ATOMIC_RELAXED);
+        }
+        lanes::lds_barrier();
+        constexpr int OWN = WORDS / 256;   // words a thread reads out, in order
+        uint32_t own = 0;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) own += __builtin_popcount(s_bits[tid * OWN + i]);
+        const uint32_t incl = lanes::lane_scan(own, lane);
+        if (lane == 31) s_a[wave] = incl;
+        lanes::lds_barrier();
+        uint32_t at = done + incl - own;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i < wave) at += s_a[i];
+            done += s_a[i];
+        }
+        for (int i = 0; i < OWN; ++i)
+            for (uint32_t m = s_bits[tid * OWN + i]; m != 0; m &= m - 1u) dst[at++] = w0 + (tid * OWN + i) * 32 + __builtin_ctz(m);
+        lanes::lds_barrier();
+    }
+#endif
+}
+
+void nano_dsa_select(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k, int32_t* out, int pos_start, int T, int topk,
+                     void* work, size_t work_bytes, cudaStream_t st, int aim) {
+    constexpr size_t kRowBytes = strata::nano::prompt::kPromptListRow;
+    // all rows at once where the area holds their lists, else in even parts
+    const int fit = (int) std::min<size_t>((size_t) T, work_bytes / kRowBytes), whole = fit < T ? fit / 16 * 16 : T;
+    if (whole < 1 || topk * 3 / 2 > kListMax) {
+        std::fprintf(stderr, "[nano] FATAL: no room for a prompt's selection (%d rows, %zu bytes, %d keys a row)\n", T, work_bytes, topk);
+        std::abort();
+    }
+    const int parts = (T + whole - 1) / whole, step = std::min(whole, ((T + parts - 1) / parts + 15) / 16 * 16);
+    const int room = (int) std::min<size_t>((size_t) kListMax, (work_bytes / (size_t) step - sizeof(uint2) - sizeof(uint32_t)) / sizeof(uint2));
+    uint2 *list = static_cast<uint2*>(work), *bound = list + (size_t) step * (size_t) room;
+    uint32_t* count = reinterpret_cast<uint32_t*>(bound + step);
+    int skip = 3;
+    while (((pos_start + T) >> skip) >= 65535) ++skip;   // the sample's counts have 16 bits
+    if (aim <= 0) aim = (int) std::sqrt((float) topk * (float) room);
+    const int want = std::max(aim >> skip, 1);
     const float ws = 1.0f / sqrtf(512.0f);
-    const bool side = (g_dsa_v2 & 4) && (int64_t) (pos_start + T) * 256 > kSideBytes, f16 = nano_kv_f16();
-    const dim3 gs = side ? dim3(g.y, g.x) : g;
-    if (side && f16) k_nano_dsa_scores_wmma<true, true><<<gs, 128, 0, st>>>(q_idx, w_idx, idx_k, scores, pos_start, T, stride, ws);
-    else if (side) k_nano_dsa_scores_wmma<true, false><<<gs, 128, 0, st>>>(q_idx, w_idx, idx_k, scores, pos_start, T, stride, ws);
-    else if (f16) k_nano_dsa_scores_wmma<false, true><<<gs, 128, 0, st>>>(q_idx, w_idx, idx_k, scores, pos_start, T, stride, ws);
-    else k_nano_dsa_scores_wmma<false, false><<<gs, 128, 0, st>>>(q_idx, w_idx, idx_k, scores, pos_start, T, stride, ws);
+    const bool f16 = nano_kv_f16();
+    for (int t0 = 0; t0 < T; t0 += step) {
+        const int n = std::min(step, T - t0), pos = pos_start + t0, keys = pos + n, tiles = (n + 15) / 16;
+        const __nv_bfloat16 *q = q_idx + (size_t) t0 * 512, *w = w_idx + (size_t) t0 * 4;
+        auto go = [&](auto f) {
+            constexpr bool F16 = decltype(f)::value;
+            k_nano_select_bound<F16, false><<<tiles, 256, 0, st>>>(q, w, idx_k, bound, count, list, pos, n, topk, room, want, skip, ws);
+            const dim3 g((unsigned) tiles, (unsigned) ((keys + 64 * kScRun - 1) / (64 * kScRun)));
+            k_nano_select_list<F16><<<g, 128, 0, st>>>(q, w, idx_k, bound, count, list, pos, n, topk, room, ws);
+            if (keys > room) k_nano_select_bound<F16, true><<<tiles, 256, 0, st>>>(q, w, idx_k, bound, count, list, pos, n, topk, room, topk, 0, ws);
+        };
+        if (keys > topk) { if (f16) go(std::true_type{}); else go(std::false_type{}); }
+        k_nano_select_rows<<<n, 256, 0, st>>>(list, count, out + (size_t) t0 * topk, pos, topk, room);
+    }
 }
 
 // ---- ordered top-k, one block a row: the exact threshold key by three radix passes (11 + 11 + 10 bits), then every key above it
 // and the lowest positions equal to it, in ascending position: k_dsa_radix_topk's output bit for bit, without its serial
 // histogram walk and block-wide prefix sums.  `stride` a multiple of 4 (four scores a thread and read).
-// pos_d (captured decode windows): the first row's position on the device.  NW waves a block: 8 for prompt rows (many blocks a card),
-// 32 for the few rows of a window.  U: reads a thread keeps in flight.
+// pos_d (captured decode windows): the first row's position on the device.  NW waves a block: 32 for the few rows of a window (8: the bench's
+// comparison).  U: reads a thread keeps in flight.
 template <int NW, int U, bool ONCE>
 __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restrict__ scores, int stride, int32_t* __restrict__ out,
                                                             int pos_start, int topk, const int32_t* __restrict__ pos_d) {
@@ -448,12 +771,6 @@ __global__ void __launch_bounds__(NW * 32) k_nano_topk_rows(const float* __restr
 #endif
 }
 
-void nano_dsa_topk_rows(const float* scores, int stride, int32_t* out, int pos_start, int T, int topk, cudaStream_t st) {
-    if ((g_dsa_v2 & 8) && pos_start + T > kOnceRows) k_nano_topk_rows<8, 4, true><<<T, 256, 0, st>>>(scores, stride, out, pos_start, topk, nullptr);
-    else if (g_dsa_v2 & 2) k_nano_topk_rows<8, 4, false><<<T, 256, 0, st>>>(scores, stride, out, pos_start, topk, nullptr);
-    else k_nano_topk_rows<8, 1, false><<<T, 256, 0, st>>>(scores, stride, out, pos_start, topk, nullptr);
-}
-
 // ---- decode windows (T <= 8, captured graphs, the position on the device): the prompt kernel's arithmetic, so a row scores the same in
 // a window of any width and in a prompt.  A fixed number of waves walks the keys up to the window's last position, each key read once
 // for all rows: one launch fits every history, and an empty context costs nothing.
@@ -472,8 +789,8 @@ __global__ void __launch_bounds__(128) k_nano_dsa_scores_win(const __nv_bfloat16
     nd_load_queries<F16>(Q, q_idx, w_idx, T, lane, w_scale, s_w[threadIdx.x >> 5]);
     for (; j0 <= last; j0 += kDecBlocks * 4 * 16) {
         float tot[8];
-        nd_score_tile<F16>(Q, idx_k, j0, last, lane, tot);
         const int j = j0 + (lane & 15);
+        nd_score_tile<F16>(Q, idx_k, min(j, last), lane, tot);
 #pragma unroll
         for (int i = 0; i < 8; ++i)   // rows 0 .. 7: the lower lanes (one test outside the loop would move the tile's sums behind it: spills)
             if (lane < 16 && i < T && j <= pos + i) scores[(int64_t) i * stride + j] = tot[i];

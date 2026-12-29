@@ -3,6 +3,7 @@
 // kernel as it was).
 #include "nano_kernels.cuh"
 #include "nano_pass2.hpp"
+#include "nano_select_before.hpp"
 #include "../../src/kernels/cuda/lane_ops.cuh"
 
 using namespace strata::nano::nk;

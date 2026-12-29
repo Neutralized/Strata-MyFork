@@ -28,7 +28,7 @@ struct Scratch {
     // block-level rows (bf16 [T][3072] unless noted)
     uint16_t *normed, *shortcut, *ffn_in, *mixer_out, *ffn_out, *routed_out, *shared_out;
     uint8_t* act_q8;                      ///< Q8_1 activation image, 6 rows of the widest K (12288)
-    uint16_t* deq;                        ///< bf16 dequant scratch for T > 8 GEMMs (also the GDP WY workspace); its size: scratch_bytes
+    uint16_t* deq;                        ///< bf16 dequant scratch for T > 8 GEMMs (also the GDP WY workspace, off gfx12); its size: scratch_bytes
     size_t deq_elems;
     // the dense linears on the Qwen4 kernels (nano_q8_linear): FP32 product rows before the bf16 rounding
     // (min(max_T, 1024) rows of the widest N, 18528; with fp16 rows of the widest up projection, 12288) and the q8_1 blocks of up to 8 activation rows of the widest K (12288)
@@ -59,9 +59,9 @@ struct Scratch {
     uint16_t* latent_normed;              ///< [T][768]
     /// Calls of more than 8 rows with F32 updates (a prompt): the three updates [T][3072], the SSM's output [T][1536], decay [T][24], beta [T][72]
     float *p_mix, *p_shared, *p_routed, *p_gdp_o, *p_decay, *p_beta;
-    float* p_scores;                      ///< the prompt indexer's scores, as many rows a launch as fit; idle memory while a DSA block selects
-    size_t p_scores_floats;
-    uint16_t* wy;                         ///< the GDP's WY workspace
+    void* p_select;                       ///< the prompt selection's lists (nano_dsa_select); idle memory while a DSA block selects
+    size_t p_select_bytes;
+    uint16_t* wy;                         ///< the GDP's WY workspace; gfx12 computes row after row and leaves it alone (unless STRATA_NC_GDP_WY_MIN_T is set)
     size_t wy_bytes;
     // MTP
     uint16_t *mtp_normed_h, *mtp_concat, *mtp_res;   ///< [T][3072], [T][6144], [T][3072]
