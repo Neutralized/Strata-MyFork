@@ -13,6 +13,7 @@
 //   step3kernels, step3probe: the kernels with the live shapes as constants against the ones before; what the card's instructions give (nano_step3b_kernels.cu)
 //   pass2:  kernels that compute the same with less work, against the ones before, and the time of both (nano_pass2_*.cu)
 //   select: a prompt's selection without a table of the scores, against the one with it, and the time of both (nano_select_parity.cu)
+//   flow: a prompt's up projections, weights in slices and experts in batches, against the ways they replace (nano_flow_parity.cu)
 //   shorthead: the drafter's head over some rows only, against the whole one: bits, pick, probability, time (nano_short_head_parity.cu)
 //   byneuron: the experts' down product with the weights by neuron against the GGUF rows: layout, bits, time (nano_byneuron_parity.cu)
 //   q2: the drafter's experts in Q2_0 against the same weights as MXFP4 and against the host, and their time (nano_q2_parity.cu)
@@ -58,6 +59,7 @@ int nano_pass2_topk();   // nano_pass2_topk.cu
 int nano_pass2_sampler();   // nano_pass2_sampler.cu
 int nano_pass2_gdp();   // nano_pass2_gdp.cu
 int nano_select_parity();   // nano_select_parity.cu
+int nano_flow_parity();     // nano_flow_parity.cu
 int nano_step3_parity();   // nano_step3_parity.cu
 int nano_upload_parity();   // nano_upload_parity.cu
 int nano_step3b_launches();   // nano_step3b_launches.cu
@@ -305,8 +307,8 @@ int main(int argc, char** argv) {
     auto part = [&](const char* p) { return std::find(names.begin(), names.end(), p) != names.end(); };
     int group = -1;
     for (const auto& n : names) {
-        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : n == "deckern" ? 13 : n == "decsig" ? 14 : n == "trunk" ? 15 : n == "select" ? 16 : 11;
-        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig, trunk, select in one call"); return 1; }
+        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : n == "deckern" ? 13 : n == "decsig" ? 14 : n == "trunk" ? 15 : n == "select" ? 16 : n == "flow" ? 17 : 11;
+        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig, trunk, select, flow in one call"); return 1; }
         group = g;
     }
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
@@ -329,6 +331,7 @@ int main(int argc, char** argv) {
         if (part("deckern")) bad += nano_deckern_parity();
         if (part("trunk")) bad += nano_trunk_parity();
         if (part("select")) bad += nano_select_parity();
+        if (part("flow")) bad += nano_flow_parity();
         std::printf(bad ? "FAIL (%d)\n" : part("q2") || part("trunk") ? "ALL PASSED\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0;
     }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));

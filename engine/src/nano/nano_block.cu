@@ -1142,8 +1142,8 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, int kv
     s.deq = bf_(s.deq_elems);
     s.wy = s.deq;
     s.wy_bytes = s.deq_elems * sizeof(uint16_t);
-    // the F32 rows of a product before their 16-bit form.  gfx12 (fp16 rows): only an up projection's, whose ReLU^2 is taken from them,
-    // and the 8 rows of a window's fallback; the other products are written in their final form
+    // the F32 rows of a product before their 16-bit form.  gfx12 (fp16 rows): only for an up projection the matrix
+    // cores refuse, and the 8 rows of a window's fallback; the products are written in their final form
     s.lin_f32_elems = std::max(std::min<size_t>(T, 1024) * (size_t) (tight_buffers() && nano_act_f16() ? kDenseFF : kGdpFusedRows),
                                std::max(std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) kGdpFusedRows, std::min<size_t>(Tkv, (size_t) kNanoNarrowT) * (size_t) H));
     s.lin_f32 = c.take<float>(s.lin_f32_elems);
@@ -1274,6 +1274,17 @@ bool trunk_file_ready(std::string& err) {
     if (miss != nullptr) err = std::string("a trunk file needs ") + miss;
     return miss == nullptr;
 }
+bool prompt_wy() {
+    static const bool any = [] {
+        if (wy_env() >= 0) return true;
+        int dev = 0, n = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceCount(&n) != cudaSuccess) return true;
+        bool blocks = false;
+        for (int d = 0; d < n && !blocks; ++d) blocks = cudaSetDevice(d) != cudaSuccess || !wy_never();
+        return cudaSetDevice(dev) != cudaSuccess || blocks;
+    }();
+    return any;
+}
 bool prompt_lean() { return g_act_f16 && nano_kv_f16() && f32_mid() && nano_linear_mode() != 0 && nano_q8x_on() && nano_prompt_wmma(); }
 
 bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt::PromptLayout& l, int max_T, int64_t max_ctx, std::string& err, void* blas) {
@@ -1315,7 +1326,7 @@ bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt:
     // a GDP block (its FFN dense, MoE or none)
     gdp.normed = h16(kGNormed); gdp.shortcut = h16(kGShortcut); gdp.ffn_in = h16(kGFfnIn); gdp.router_logits = f32(kGRouterLogits);
     gdp.deq = h16(kGDeq); gdp.deq_elems = kPromptGdpWeight; gdp.lin_f32 = f32(kGF32);
-    gdp.wy = h16(kGWy); gdp.wy_bytes = prompt_wy_bytes(max_T);
+    gdp.wy = l.bytes[kGWy] == 0 ? nullptr : h16(kGWy); gdp.wy_bytes = l.bytes[kGWy];
     gdp.gdp_q = h16(kGQ); gdp.gdp_k = h16(kGK); gdp.gdp_v = h16(kGV); gdp.gdp_gate = h16(kGGate);
     gdp.p_decay = f32(kGGates); gdp.p_beta = gdp.p_decay + (size_t) max_T * kGdpVHeads;
     gdp.gdp_q_c = h16(kGQc); gdp.gdp_k_c = h16(kGKc); gdp.gdp_v_c = h16(kGVc);

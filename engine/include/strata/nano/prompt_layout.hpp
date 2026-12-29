@@ -51,8 +51,9 @@ enum PromptItem : int {
 struct PromptNeed {
     int64_t T = 0;                 ///< the rows of one block call: the chunk
     int64_t cells = 0;             ///< the context
-    size_t stage_bytes = 0;        ///< one DSA layer's staged K/V, 0: it is not staged here
+    size_t stage_bytes = 0;        ///< one DSA layer's staged K/V (the cells the request fills), 0: it is not staged here
     bool first = false;            ///< the stage embeds
+    bool wy = false;               ///< the GDP's recurrence may run in blocks of 32 rows (prompt_wy(): not on gfx12), which takes a workspace
 };
 struct PromptBuffer { size_t bytes; uint64_t live; };
 
@@ -60,12 +61,17 @@ struct PromptBuffer { size_t bytes; uint64_t live; };
 /// 8 parts, each 256-aligned
 inline constexpr size_t kPromptMixFloats = 8 * (size_t) (3 * kHidden + kGdpO), kPromptGateFloats = (size_t) strata::kernels::kWindowMaxT * (kGdpVHeads + kGdpBeta);
 inline constexpr size_t kPromptXqBytes = 8 * (size_t) (kDenseFF / 32) * 36;
-/// F32 rows of an up projection on their way to 16 bits, 1024 at a time; up to 8 rows of any product
-constexpr size_t prompt_f32_floats(int64_t T) { return std::max((size_t) std::min<int64_t>(T, 1024) * kDenseFF, (size_t) std::min<int64_t>(T, 8) * kGdpFusedRows); }
-/// The largest weight unpacked at once, per kind; the GDP's recurrence in blocks of 32 rows (off gfx12) takes as many a launch as fit its workspace
-inline constexpr size_t kPromptGdpWeight = (size_t) kGdpFusedRows * kHidden;
-inline constexpr size_t kPromptDsaWeight = (size_t) std::max<int>(kDsaFusedRows, kSharedFF) * kHidden;
-constexpr size_t prompt_wy_bytes(int64_t T) { return std::max(kPromptGdpWeight * 2, (size_t) T * 4 * (kDenseFF + kHidden)); }
+/// Rounded copies (fp16) of a product's inputs that are read again afterwards, 4096 rows at a time; F32 rows of any product of up to 8 rows
+constexpr size_t prompt_f32_floats(int64_t T) { return std::max((size_t) std::min<int64_t>(T, 4096) * kHidden / 2, (size_t) std::min<int64_t>(T, 8) * kGdpFusedRows); }
+/// A weight is unpacked in slices of at most so many values, which are still in the card's cache when the product reads them
+inline constexpr size_t kPromptSlice = (size_t) 4096 * kHidden;
+inline constexpr size_t kPromptGdpWeight = std::min((size_t) kGdpFusedRows * kHidden, kPromptSlice);
+inline constexpr size_t kPromptDsaWeight = std::min((size_t) std::max<int>(kDsaFusedRows, kSharedFF) * kHidden, kPromptSlice);
+/// The GDP's recurrence in blocks of 32 rows takes as many a launch as fit its workspace
+constexpr size_t prompt_wy_bytes(int64_t T) { return std::max((size_t) kGdpFusedRows * kHidden * 2, (size_t) T * 4 * (kDenseFF + kHidden)); }
+/// The experts' neurons between their two products: entries at a time.  At least T, so the entries of one expert are never cut.  A batch more
+/// costs about 30 us a layer, half the buffer saves some 40 slots of the expert cache's loan
+constexpr size_t prompt_inter_rows(int64_t T) { return (size_t) std::min<int64_t>(T * kTopK, std::max<int64_t>(4 * T, 10240)); }
 /// The indexer's selection (nano_dsa_select): a row's list holds up to twice the keys it picks, 8 bytes each (its bound and count included), whatever
 /// the context.  Calls of more than 4096 rows select in parts
 inline constexpr int kPromptListKeys = 2 * kIdxTopK;
@@ -82,7 +88,7 @@ constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& 
     b[kIShared] = {T * H * f32, steps(kGDown, kGAdd) | steps(kSDown, kSBack) | steps(kRunExperts, kRoutedWrite) | after};
     b[kIRouted] = {T * H * f32, steps(kGRoutedUp, kRoutedWrite) | after};
     b[kIStage] = {n.stage_bytes, steps(kSStageAfter0, kSBack)};
-    b[kIInter] = {T * kTopK * kExpertFF * bf, step(kRunExperts)};
+    b[kIInter] = {prompt_inter_rows(n.T) * kExpertFF * bf, step(kRunExperts)};
     b[kIParts] = {T * kTopK * kLatent * f32, steps(kRunExperts, kCombine)};
     b[kIAccum] = {T * kLatent * f32, steps(kCombine, kRoutedNorm)};
     b[kILatentNorm] = {T * kLatent * bf, steps(kRoutedNorm, kSRoutedUp)};
@@ -92,7 +98,7 @@ constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& 
     b[kGRouterLogits] = {T * kExperts * f32, step(kGRouter)};
     b[kGDeq] = {kPromptGdpWeight * bf, step(kGLatent) | step(kGIn) | step(kGOut) | steps(kGUp, kGDown) | step(kGRoutedUp)};
     b[kGF32] = {prompt_f32_floats(n.T) * f32, step(kGLatent) | step(kGIn) | steps(kGUp, kGDown)};
-    b[kGWy] = {prompt_wy_bytes(n.T), step(kGRec)};
+    b[kGWy] = {n.wy ? prompt_wy_bytes(n.T) : 0, step(kGRec)};
     b[kGQ] = {T * kGdpQ * bf, steps(kGIn, kGConv)};
     b[kGK] = {T * kGdpK * bf, steps(kGIn, kGConv)};
     b[kGV] = {T * kGdpV * bf, steps(kGIn, kGConv)};
@@ -165,12 +171,25 @@ constexpr PromptLayout prompt_layout(const PromptNeed& n) {
 /// The region's bytes.
 constexpr size_t prompt_region_bytes(const PromptNeed& n) { return prompt_layout(n).total; }
 
+/// `whole` (its staged K/V holds every cell) for a request that ends at cell `end` (0: not known): the K/V of the cells up to there, on a grid.
+/// A smaller buffer can make the first fit above a larger region; the whole one stays then, since the start's loan was sized with it.
+constexpr PromptNeed prompt_need_to(const PromptNeed& whole, int64_t end) {
+    const int64_t cells = (end + 4095) / 4096 * 4096;
+    if (end <= 0 || cells >= whole.cells || whole.stage_bytes == 0) return whole;
+    PromptNeed n = whole;
+    n.stage_bytes = whole.stage_bytes / (size_t) whole.cells * (size_t) cells;
+    return prompt_region_bytes(n) <= prompt_region_bytes(whole) ? n : whole;
+}
+
 /// The device buffers of a stage's prompt path in front of its staging slots, in the loan's order: take(which, bytes) for each.  The loan's
 /// price, its first carve and a new one all read this one list.
 /// (With `lean` the embedding rows, the experts' rows and the staged K/V take turns with the blocks' working memory in kNbScratch.)
 enum PromptBuf { kNbScratch, kNbStreams, kNbEmb, kNbH, kNbParts, kNbInter, kNbGptr, kNbGstart, kNbEtok, kNbEdst, kNbGcount, kNbLat, kNbIds, kNbWts, kNbKvStage, kNbCount };
 inline constexpr int kPromptMaxRounds = 64;                                      ///< the rounds a layer's streamed experts may take
-inline constexpr size_t kPromptCountBytes = ((size_t) kPromptMaxRounds + 1) * 4;
+/// The batches a layer's experts run in: two that follow each other in a round hold more than prompt_inter_rows entries together, so there
+/// are fewer than 2 * 10 / 4 beside one a round and the one in front of them
+inline constexpr int kPromptMaxBatches = kPromptMaxRounds + 1 + kTopK;
+inline constexpr size_t kPromptCountBytes = (size_t) kPromptMaxBatches * 4;
 struct PromptLoan {
     PromptNeed need;               ///< the region's (its T may be above the chunk's)
     int64_t T = 0, rows = 0;       ///< the chunk; the rows of a super-chunk

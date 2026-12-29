@@ -21899,6 +21899,7 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
 #if defined(STRATA_NANO)
                 strata::prefill::Prefill::set_nano_request_rows(0);   // (the next lend says its own)
+                strata::prefill::Prefill::set_nano_request_end(0);
                 // every stage at once, each through its prompt path's own copy machinery (Stager threads + pinned ring, pinned blobs
                 // by DMA) instead of one thread's pageable copies stage after stage; a stage whose early job runs or is done keeps it
                 const bool fast = n_parts > 0 && refill_fast_ok();
@@ -21973,6 +21974,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_NANO)
                 if (!refill_settle(e)) return false;   // (no loan is looked at while a job still gives one back)
                 strata::prefill::Prefill::set_nano_request_rows(tokens);   // the loan prices this read's own rows
+                strata::prefill::Prefill::set_nano_request_end(n);
 #endif
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();

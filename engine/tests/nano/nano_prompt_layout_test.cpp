@@ -248,7 +248,11 @@ int main() {
             if (T > cells) continue;
             for (const bool staged : {false, true})
                 for (const bool first : {false, true}) {
-                    const PromptNeed need{T, cells, staged ? (size_t) cells * 1024 : 0, first};
+                  for (const bool wy : {false, true})
+                  for (const int64_t end : {int64_t(0), T, cells / 3}) {
+                    if (end > 0 && !staged) continue;
+                    const PromptNeed need = prompt_need_to({T, cells, staged ? (size_t) cells * 1024 : 0, first, wy}, end);
+                    CHECK(!staged || (int64_t) need.stage_bytes >= end * 1024, "T %lld: the staged cells end before the request", (long long) T);
                     const PromptLayout l = prompt_layout(need);
                     const auto items = prompt_items(need);
                     CHECK(l.total == prompt_region_bytes(need), "T %lld cells %lld: priced %zu, laid out %zu", (long long) T, (long long) cells,
@@ -262,8 +266,9 @@ int main() {
                                   "T %lld cells %lld: buffers %d and %d lie on each other", (long long) T, (long long) cells, i, j);
                     }
                     CHECK(l.bytes[kSLists] >= (size_t) std::min<int64_t>(T, 4096) * kPromptListRow, "T %lld: %zu bytes for the selection's lists", (long long) T, l.bytes[kSLists]);
-                    if (cells == 327680 && first && staged == (T > 2048) && T >= 256 && T % 256 == 0)
-                        std::printf("chunk %5lld: region %6.1f MiB, lists %6.1f\n", (long long) T, l.total / 1048576.0, l.bytes[kSLists] / 1048576.0);
+                    if (cells == 327680 && first && !wy && staged == (T > 2048) && T >= 256 && T % 256 == 0)
+                        std::printf("chunk %5lld, a request to %6lld: region %6.1f MiB, lists %6.1f\n", (long long) T, (long long) (end > 0 ? end : cells), l.total / 1048576.0, l.bytes[kSLists] / 1048576.0);
+                  }
                 }
         }
 
@@ -311,10 +316,10 @@ int main() {
         std::vector<int32_t> res((size_t) (n::kLayers * n::kExperts), -1);
         for (int64_t s = 0; s < slots; ++s) res[(size_t) ((lo + s % (hi - lo)) * n::kExperts + s / (hi - lo))] = (int32_t) s;   // (fewer than 512 a layer)
         for (const int64_t cells : {65536, 131072, 327680}) {
-            const auto front = [&](int64_t T, int64_t rows) {
+            const auto front = [&](int64_t T, int64_t rows, int64_t end = 0) {
                 const int64_t g = prompt_grid(T);
                 PromptLoan p;
-                p.need = {g, cells, g > 2048 ? (size_t) cells * 1024 : 0, lo == 0};
+                p.need = prompt_need_to({g, cells, g > 2048 ? (size_t) cells * 1024 : 0, lo == 0}, end);
                 p.T = T;
                 p.rows = rows;
                 p.last = hi == n::kLayers;
@@ -331,7 +336,9 @@ int main() {
             int64_t most = 0, over = 0;
             for (int64_t T = 1; T <= chunk; T += T % 256 == 0 || T == chunk ? 1 : std::min<int64_t>(chunk - T, 255 - T % 256 + (T % 256 == 255)))
                 for (const int64_t rows : {T, std::max(T, planned / 2), planned}) {
-                    const int64_t k = lent(front(T, rows), cap);
+                    int64_t k = lent(front(T, rows), cap);
+                    if (prompt_grid(T) > 2048)   // wherever the request ends
+                        for (int64_t end = 4096; end < cells; end += 4096) k = std::max(k, lent(front(T, rows, end), cap));
                     most = std::max(most, k);
                     over += k > plain;
                     CHECK(k <= start, "%lld slots, chunk %lld, %lld rows: a request lends %lld slots, the start %lld", (long long) slots, (long long) T, (long long) rows, (long long) k, (long long) start);

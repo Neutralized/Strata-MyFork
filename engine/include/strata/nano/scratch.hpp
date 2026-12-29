@@ -89,6 +89,8 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
 /// Every row of a prompt call goes through the fp16 / F32 path (STRATA_NANO_ACT_F16, _KV_F16, _F32_MID on matrix cores).  Its bf16 updates,
 /// the fused products, the 32-row selection, the window attention's partials and the MTP block's rows then have no writer and no reader.
 bool prompt_lean();
+/// Whether a prompt's GDP recurrence may run in blocks of 32 rows: a card that is not gfx12, or STRATA_NC_GDP_WY_MIN_T is set.  One answer for all cards
+bool prompt_wy();
 /// Whether this start computes with a trunk file's matrices (--trunk-gguf) on the current card; else `err` says what is missing.  Asked before the
 /// blocks run: they stop the program at such a matrix otherwise
 bool trunk_file_ready(std::string& err);

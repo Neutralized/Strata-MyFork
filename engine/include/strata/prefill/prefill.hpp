@@ -98,13 +98,15 @@ public:
     /// chunks never takes the layer-major walk, so its loan prices one chunk of wide rows instead of a super-chunk's.  `rows`: at
     /// least so many wide rows, for the request's other reads in the same loan (nano_read_rows of each).
     static void set_nano_request_rows(int64_t tokens, int64_t rows = 0);
+    /// NANO: the position the request's prompt ends at (0: not known): the staged K/V of its loans holds the cells up to there.
+    static void set_nano_request_end(int64_t end);
     /// NANO: stage `ss` borrows from `cache`; `host_res` is the live table of the cache slot of every (layer, expert).  From then on
     /// bytes_needed prices the staging slots by the experts its layers really miss.  At the start, before a loan or the RAM copies of the
     /// lent experts are sized; calls before it (the caches' own sizing) count the most staging slots there can be.
     static void set_nano_lender(const core::SessionState& ss, const core::ExpertCache& cache, const int32_t* host_res);
     /// NANO: the wide rows a read of `tokens` tokens in chunks of `chunk` needs.
     static int64_t nano_read_rows(int64_t tokens, int64_t chunk);
-    /// NANO: the layout's wide rows cover the read set_nano_request_rows() announced (a loan can fit its chunk but not its super-chunk).
+    /// NANO: the layout's wide rows and staged cells cover the read set_nano_request_rows() / _end() announced (a loan can fit its chunk but not its super-chunk).
     bool nano_loan_rows_ok() const;
     /// NANO (STRATA_NANO_REFILL_FAST, default on): gives the lent slots their experts back through this path's own copy machinery
     /// (pinned blobs by DMA, the others through the Stager's threads and pinned ring) on its copy stream; returns once they landed.

@@ -1867,7 +1867,7 @@ struct Prefill::NanoPf {
     // ---- experts (one MoE block call of up to `chunk` tokens)
     int64_t ent_cap = 0, grp_cap = 0;
     float* parts = nullptr;              ///< device F32 [ent_cap][768]: one unweighted row per routed entry
-    uint16_t* inter = nullptr;           ///< device bf16 [ent_cap][4096]
+    uint16_t* inter = nullptr;           ///< device bf16 [inter_rows][4096]
     int32_t* ids_h = nullptr;            ///< pinned [ent_cap]
     uint16_t* lat_h = nullptr;           ///< pinned bf16 [chunk][768]
     float* y_h = nullptr;                ///< pinned F32 [y_cap][768]: the CPU share's rows, packed (their places: edst_h behind the groups' entries)
@@ -1876,7 +1876,7 @@ struct Prefill::NanoPf {
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
     int32_t *etok_h = nullptr, *etok_d = nullptr, *edst_h = nullptr, *edst_d = nullptr;   ///< [ent_cap]
     static constexpr int kMaxRounds = strata::nano::prompt::kPromptMaxRounds;
-    int32_t *gcount_h = nullptr, *gcount_d = nullptr;          ///< [kMaxRounds + 1] groups of each round, then those that run before round 0
+    int32_t *gcount_h = nullptr, *gcount_d = nullptr;          ///< [kPromptMaxBatches] groups of each batch
     // ---- the staging slots: streamed expert blobs [up | down] in VRAM, mapped per layer (a layer-major walk reads
     // each layer's streamed experts once per super-chunk: the map survives the sub-chunks of a layer)
     uint8_t* slots = nullptr;
@@ -1903,6 +1903,8 @@ struct Prefill::NanoPf {
     std::vector<int32_t> used;              ///< the experts with entries, ascending
     std::vector<int32_t> at, miss, few, free_s;   ///< begin_cb's lists: the next place in `order`, the streamed experts, those the CPU may take, the slots
     std::vector<std::vector<int32_t>> round_e;   ///< per round (n_rounds; more may be kept): the experts it streams
+    int64_t inter_rows = 0;                 ///< the entries `inter` holds
+    std::vector<int32_t> batch_g0, round_b0;   ///< batch_prompt_groups' cut and of
     std::vector<int32_t> round_g0;          ///< per round: its first group (round_g0[n_rounds] = the groups; those before round_g0[0] wait for nothing)
     int n_rounds = 0;
     int64_t n_cpu_e = 0, n_cpu_ent = 0;
@@ -1951,6 +1953,7 @@ struct Prefill::NanoPf {
     // staged into it in turn; its own copy stream for STRATA_KV_PREFETCH (the Qwen path's kv_copy / kv_released / kv_ready)
     uint16_t* kv_stage_k = nullptr;
     uint16_t* kv_stage_v = nullptr;
+    int64_t kv_stage_cells = 0;          ///< the cells the pool holds
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
     bool kv_shared = false;              ///< the pool is in the prompt region: the layer's experts take its place (kv_leave comes before them)
@@ -10601,6 +10604,7 @@ bool nano_one_pass(int64_t tokens, int64_t chunk);
 int64_t nano_one_pass_min();
 std::atomic<int64_t> g_nano_req_tokens{0};   // the tokens the next loan is for (Prefill::set_nano_request_rows, from the lend; 0: not known)
 std::atomic<int64_t> g_nano_req_rows{0};     // the wide rows the request's reads need at least (as above)
+std::atomic<int64_t> g_nano_req_end{0};      // where its prompt ends (set_nano_request_end; 0: not known)
 std::atomic<int> g_nano_start_slots{kNExp};   // the start-up layout's most staging slots: a loan's experts have copies in RAM up to there
 struct NanoLender { const core::SessionState* ss; const core::ExpertCache* cache; const int32_t* host_res; };
 std::vector<NanoLender> g_nano_lenders;       // the stages' expert caches (Prefill::set_nano_lender, at the start; read by the loan's price)
@@ -10739,7 +10743,8 @@ bool nano_kv_prefetch_on() {
 /// that pool stays a buffer of its own.
 strata::nano::prompt::PromptNeed nano_prompt_need(const core::SessionState& ss, int64_t chunk) {
     chunk = strata::nano::prompt::prompt_grid(chunk);
-    return {chunk, nano_ctx_of(ss), nano_kv_prefetch_on() ? 0 : (size_t) nano_kv_stage_bytes(ss, chunk), ss.layer_lo == 0};
+    return strata::nano::prompt::prompt_need_to({chunk, nano_ctx_of(ss), nano_kv_prefetch_on() ? 0 : (size_t) nano_kv_stage_bytes(ss, chunk), ss.layer_lo == 0, strata::nano::prompt_wy()},
+                                                g_nano_req_end.load(std::memory_order_relaxed));
 }
 
 /// prompt_buffers' list for this stage and chunk (the rows of the announced read: nano_rows_for).
@@ -10778,6 +10783,7 @@ bool Prefill::NanoPf::set_buffers(void* const* d, size_t scratch_bytes, int64_t 
     ent_cap = T * kNK;
     grp_cap = ent_cap + kNExp + 1;
     kv_stage_k = (uint16_t*) d[kNbKvStage];
+    kv_stage_cells = kv_stage_k == nullptr ? 0 : ss->nano.cells;
     kv_shared = false;
     if (prompt_lean()) {
         const prompt::PromptNeed need = nano_prompt_need(*ss, T);
@@ -10790,9 +10796,13 @@ bool Prefill::NanoPf::set_buffers(void* const* d, size_t scratch_bytes, int64_t 
         inter = (uint16_t*) (at + l.at[prompt::kIInter]);
         parts = (float*) (at + l.at[prompt::kIParts]);
         kv_shared = need.stage_bytes > 0;
-        if (kv_shared) kv_stage_k = (uint16_t*) (at + l.at[prompt::kIStage]);
+        if (kv_shared) {
+            kv_stage_k = (uint16_t*) (at + l.at[prompt::kIStage]);
+            kv_stage_cells = (int64_t) (need.stage_bytes / 2 / (kDsaState.k_bf16_per_token + kDsaState.v_bf16_per_token));
+        }
     } else if (!scratch_create_in(scratch, d[kNbScratch], scratch_bytes, (int) T, ss->nano.cells, err, blas)) return false;
-    kv_stage_v = kv_stage_k == nullptr ? nullptr : kv_stage_k + (size_t) ss->nano.cells * kDsaState.k_bf16_per_token;
+    kv_stage_v = kv_stage_k == nullptr ? nullptr : kv_stage_k + (size_t) kv_stage_cells * kDsaState.k_bf16_per_token;
+    inter_rows = (int64_t) (prompt_lean() ? prompt::prompt_inter_rows(prompt::prompt_grid(T)) : (size_t) ent_cap);
     if (blas != nullptr) scratch.owns_blas = true;   // the handle of the last layout: still this path's
     scratch_ok = true;
     return true;
@@ -10837,7 +10847,11 @@ void Prefill::set_nano_request_rows(int64_t tokens, int64_t rows) {
     g_nano_req_rows.store(std::max<int64_t>(rows, 0), std::memory_order_relaxed);
 }
 int64_t Prefill::nano_read_rows(int64_t tokens, int64_t chunk) { return nano_rows_of(tokens, chunk); }
-bool Prefill::nano_loan_rows_ok() const { return !nano_ || nano_->rows_cap >= nano_rows_for(nano_->chunk); }
+void Prefill::set_nano_request_end(int64_t end) { g_nano_req_end.store(std::max<int64_t>(end, 0), std::memory_order_relaxed); }
+bool Prefill::nano_loan_rows_ok() const {
+    return !nano_ || (nano_->rows_cap >= nano_rows_for(nano_->chunk) &&
+                      (nano_->kv_stage_k == nullptr || nano_->kv_stage_cells >= std::min(g_nano_req_end.load(std::memory_order_relaxed), nano_->ss->nano.cells)));
+}
 
 /// FIX B: nano_init's device part again, in its order, from a new loan (Prefill::relayout); the rest of the path stays.
 bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
@@ -11116,6 +11130,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
                 p.dev_allocs.push_back(kvs);
                 p.kv_stage_k = (uint16_t*) kvs;
                 p.kv_stage_v = (uint16_t*) ((uint8_t*) kvs + half);
+                p.kv_stage_cells = ss.nano.cells;
             }
         }
         if (ok && nano_kv_prefetch_on() &&
@@ -11586,11 +11601,14 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
     // experts, which finish launches before it waits; round 0's streamed experts; round r > 0 = its streamed experts.  A
     // round-r expert's slot pointer is the slot it gets in that round (eptr); slots reused by a later round keep their earlier round's group pointers valid
     // because the later round's copies wait for the earlier round's kernels (ev_round).
-    const strata::nano::PromptGroups tables{n.gptr_h, n.gstart_h, n.gcount_h, n.etok_h, n.edst_h};
+    const strata::nano::PromptGroups tables{n.gptr_h, n.gstart_h, n.etok_h, n.edst_h};
     const int64_t ei = strata::nano::group_prompt_experts(n.used, n.kind.data(), n.rnd.data(), n.off.data(), n.order.data(), n.eptr.data(),
                                                           n.n_rounds, !n.pre_fut.valid(), (int) kNK, tables, n.round_g0);
     const int64_t g = n.round_g0[(size_t) n.n_rounds];
-    if (g > n.grp_cap || ei + n.n_cpu_ent > n.ent_cap) { err = "prefill (nano): group tables overflow"; return false; }
+    strata::nano::batch_prompt_groups(n.gptr_h, n.gstart_h, n.round_g0, n.inter_rows, n.batch_g0, n.round_b0);
+    const size_t n_batches = n.batch_g0.size() - 1;
+    if (g > n.grp_cap || ei + n.n_cpu_ent > n.ent_cap || n_batches > (size_t) strata::nano::prompt::kPromptMaxBatches) { err = "prefill (nano): group tables overflow"; return false; }
+    for (size_t b = 0; b < n_batches; ++b) n.gcount_h[b] = n.batch_g0[b + 1] - n.batch_g0[b];
     if (n.n_cpu_ent > n.y_cap) { err = "prefill (nano): the CPU share took " + std::to_string(n.n_cpu_ent) + " rows, its buffer holds " + std::to_string(n.y_cap); return false; }
     // the CPU share's entries behind them, in the order of its packed rows (the job list below)
     n.cpu_at = ei;
@@ -11605,7 +11623,7 @@ bool Prefill::NanoPf::begin_cb(void* u, const strata::nano::ExpertCall& c, std::
         (cudaMemcpyAsync(n.gptr_d, n.gptr_h, (size_t) g * 8, cudaMemcpyHostToDevice, st) != cudaSuccess ||
          cudaMemcpyAsync(n.gstart_d, n.gstart_h, (size_t) (g + 1) * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
          cudaMemcpyAsync(n.etok_d, n.etok_h, (size_t) ei * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-         cudaMemcpyAsync(n.gcount_d, n.gcount_h, ((size_t) n.n_rounds + 1) * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)) {
+         cudaMemcpyAsync(n.gcount_d, n.gcount_h, n_batches * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)) {
         err = std::string("prefill (nano): group tables: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -11740,18 +11758,23 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
     bool ok = true;
     // the groups whose blobs are on the card run while the host waits for the others, on the path of all groups in front of round 1
     const int path0 = strata::kernels::nano_experts_path_for(n.round_g0[1], (int) kNIo, strata::nano::kExpertFF, (int) kNIo);
-    auto launch = [&](int path, int32_t g0, int32_t ng, const int32_t* count) {
-        return strata::kernels::nano_mxfp4_grouped_on(path, n.gptr_d + g0, nullptr, (size_t) strata::core::kNanoUpBytes, n.gstart_d + g0, count,
-                                               n.etok_d, n.edst_d, ng, c.latent_in, n.inter, n.parts, (int) kNIo, strata::nano::kExpertFF,
-                                               (int) kNIo, strata::nano::kClamp, st,
-                                               n.fmt.down_by_neuron ? strata::kernels::NanoDown::Neuron : strata::kernels::NanoDown::Rows);
+    auto launch = [&](int path, int32_t b0, int32_t b1) {   // batches [b0, b1): each one's entries lie from the start of `inter` on
+        for (int32_t b = b0; b < b1; ++b) {
+            const int32_t g0 = n.batch_g0[(size_t) b], ng = n.batch_g0[(size_t) b + 1] - g0;
+            uint16_t* const inter = reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(n.inter) - (uintptr_t) n.gstart_h[g0] * strata::nano::kExpertFF * 2);
+            if (!strata::kernels::nano_mxfp4_grouped_on(path, n.gptr_d + g0, nullptr, (size_t) strata::core::kNanoUpBytes, n.gstart_d + g0, n.gcount_d + b,
+                                                 n.etok_d, n.edst_d, ng, c.latent_in, inter, n.parts, (int) kNIo, strata::nano::kExpertFF,
+                                                 (int) kNIo, strata::nano::kClamp, st,
+                                                 n.fmt.down_by_neuron ? strata::kernels::NanoDown::Neuron : strata::kernels::NanoDown::Rows)) return false;
+        }
+        return true;
     };
     const char* const no_kernel = "prefill (nano): no kernel for expert blobs with the down weights by neuron";
     if (n.round_g0[0] > 0) {
         NanoWaitClock& wc = NanoWaitClock::of(n.device);
         std::array<cudaEvent_t, 3>* tm = wc.on ? wc.next() : nullptr;
         if (tm != nullptr) { (void) cudaEventRecord((*tm)[0], st); (void) cudaEventRecord((*tm)[1], st); }
-        if (!launch(path0, 0, n.round_g0[0], n.gcount_d + n.n_rounds)) { err = no_kernel; ok = false; }
+        if (!launch(path0, 0, n.round_b0[0])) { err = no_kernel; ok = false; }
         if (tm != nullptr) (void) cudaEventRecord((*tm)[2], st);
         // the AMD runtime on Windows keeps a launch until something asks for it: the event sends it now, before the host waits below
         if (cudaEventRecord(n.ev_early, st) != cudaSuccess) { err = "prefill (nano): the event behind the card's experts failed"; ok = false; }
@@ -11770,7 +11793,7 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
         if (n.pool_taken) { g_cpu_pool_busy.store(false, std::memory_order_release); n.pool_taken = false; }
         if (cpu_ms < 0) { err = "prefill (nano): the expert source could not produce a blob for the CPU"; ok = false; }
         // the CPU rows: only the computed ones cross the link, packed, by way of `inter` (scratch that the GPU rounds write later on
-        // this stream).  The GPU rounds write every other row of parts
+        // this stream; T * kNK packed rows fit into the 4 T entries it has at least).  The GPU rounds write every other row of parts
         if (ok && (cudaMemcpyAsync(n.inter, n.y_h, (size_t) n.n_cpu_ent * kNIo * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
                    !strata::nano::place_rows(n.inter, n.edst_d + n.cpu_at, n.parts, n.n_cpu_ent, (int) kNIo, st))) {
             err = std::string("prefill (nano): CPU expert rows: ") + cudaGetErrorString(cudaGetLastError());
@@ -11806,8 +11829,8 @@ bool Prefill::NanoPf::finish_cb(void* u, const strata::nano::ExpertCall& c, std:
         }
         if (tm != nullptr) (void) cudaEventRecord((*tm)[1], st);
         nst.stamp(NanoStamp::kFKern, st);
-        const int32_t g0 = n.round_g0[(size_t) r], ng = n.round_g0[(size_t) r + 1] - g0;
-        if (ng > 0 && !launch(r == 0 ? path0 : strata::kernels::nano_experts_path_for(ng, (int) kNIo, strata::nano::kExpertFF, (int) kNIo), g0, ng, n.gcount_d + r)) {
+        const int32_t ng = n.round_g0[(size_t) r + 1] - n.round_g0[(size_t) r];
+        if (ng > 0 && !launch(r == 0 ? path0 : strata::kernels::nano_experts_path_for(ng, (int) kNIo, strata::nano::kExpertFF, (int) kNIo), n.round_b0[(size_t) r], n.round_b0[(size_t) r + 1])) {
             err = no_kernel;
             return false;
         }
@@ -12049,13 +12072,15 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
     static const bool kv_fit_resolve = [] { const char* e = std::getenv("STRATA_NANO_KV_FIT_RESOLVE"); return e != nullptr && e[0] == '1'; }();
     bool kv_staged = ss.nano.kv_streamed() && n > kv_res_rows &&
                      (!kv_fit_resolve || pos0 + n > ss.nano.kv_slots || !strata::nano::nk::nano_dsa_wmma_on());
-    if (kv_staged && p.kv_stage_k == nullptr) {
+    if (kv_staged && (p.kv_stage_k == nullptr || pos0 + n > p.kv_stage_cells)) {   // no pool, or one laid out for a shorter request
         const size_t half = (size_t) ss.nano.cells * kDsaState.k_bf16_per_token * 2;
         void* kvs = nullptr;
         if (cudaMalloc(&kvs, 2 * half) == cudaSuccess) {
             p.dev_allocs.push_back(kvs);
             p.kv_stage_k = (uint16_t*) kvs;
             p.kv_stage_v = (uint16_t*) ((uint8_t*) kvs + half);
+            p.kv_stage_cells = ss.nano.cells;
+            p.kv_shared = false;
             std::fprintf(stderr, "strata prefill (nano): KV streaming on CUDA%d: a staging pool of its own for a %lld-row call\n", p.device,
                          (long long) n);
         } else {

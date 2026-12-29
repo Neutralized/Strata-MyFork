@@ -10,6 +10,7 @@
 #include "strata/nano/act16.hpp"
 #include "strata/nano/load_convert.hpp"
 #include "strata/nano/prompt_experts.hpp"
+#include "strata/nano/prompt_layout.hpp"
 #include "strata/platform/tick.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -395,11 +396,11 @@ void test_group_tables() {
         }
         o.first[(size_t) n_rounds] = (int32_t) g;
         o.s[(size_t) g] = (int32_t) ei;
-        const strata::nano::PromptGroups t{w.p.data(), w.s.data(), w.c.data(), w.t.data(), w.d.data()};
+        const strata::nano::PromptGroups t{w.p.data(), w.s.data(), w.t.data(), w.d.data()};
         const int32_t n = strata::nano::group_prompt_experts(used, kind.data(), rnd.data(), off.data(), order.data(), eptr.data(), n_rounds, landed, kK, t, w.first);
         check(n == ei && w.first.back() == g && w.s[(size_t) g] == ei, "group tables: as many groups and entries");
         const int32_t early = w.first[0];
-        check(w.c[(size_t) n_rounds] == early && w.c[0] + early == o.c[0], "group tables: the groups in front of round 0 and round 0's");
+        check(w.first[1] == o.c[0], "group tables: the groups in front of round 0 and round 0's");
         auto group = [&](const Tab& x, int64_t i) {
             std::vector<int64_t> v{(int64_t) x.p[(size_t) i]};
             for (int32_t q = x.s[(size_t) i]; q < x.s[(size_t) i + 1]; ++q) { v.push_back(x.t[(size_t) q]); v.push_back(x.d[(size_t) q]); }
@@ -418,7 +419,23 @@ void test_group_tables() {
         for (int64_t i = o.first[1]; i < g; ++i) a.push_back(group(o, i));
         for (int64_t i = 0; i < g; ++i) b.push_back(group(w, i));
         check(a == b, "group tables: the same groups");
-        for (int r = 1; r < n_rounds; ++r) check(w.first[(size_t) r] == o.first[(size_t) r] && w.c[(size_t) r] == o.c[(size_t) r], "group tables: the later rounds");
+        for (int r = 1; r < n_rounds; ++r) check(w.first[(size_t) r] == o.first[(size_t) r], "group tables: the later rounds");
+        // the batches: every group once and in order, no expert cut, none over the buffer, none that the next one's first expert still fitted
+        const int64_t T = ne / kK, planned = (int64_t) strata::nano::prompt::prompt_inter_rows(T);
+        const int64_t rows = std::max<int64_t>(*std::max_element(cnt.begin(), cnt.end()), it % 2 == 0 ? planned : pick(8, 1500));   // (a real token's experts differ: never more than T entries of one)
+        std::vector<int32_t> cut, of;
+        strata::nano::batch_prompt_groups(w.p.data(), w.s.data(), w.first, rows, cut, of);
+        check(cut.front() == 0 && cut.back() == g && of.size() == (size_t) n_rounds + 1 && of.back() == (int32_t) cut.size() - 1, "batches: all groups");
+        check(rows < 4 * T || cut.size() - 1 <= (size_t) strata::nano::prompt::kPromptMaxBatches, "batches: more than the table holds");
+        for (size_t r = 0; r < of.size(); ++r) check(cut[(size_t) of[r]] == w.first[r], "batches: a round begins a batch");
+        for (size_t b = 0; b + 1 < cut.size(); ++b) {
+            const int32_t c0 = cut[b], c1 = cut[b + 1];
+            check(c1 > c0 && w.s[(size_t) c1] - w.s[(size_t) c0] <= rows, "batches: over the buffer");
+            if (std::find(of.begin(), of.end(), (int32_t) b + 1) != of.end()) continue;   // (a round's last)
+            int32_t run = c1 + 1;
+            while (run < g && w.p[(size_t) run] == w.p[(size_t) c1]) ++run;
+            check(w.p[(size_t) c1] != w.p[(size_t) c1 - 1] && w.s[(size_t) run] - w.s[(size_t) c0] > rows, "batches: an expert cut, or room left");
+        }
     }
 }
 
