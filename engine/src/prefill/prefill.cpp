@@ -10629,7 +10629,7 @@ bool nano_lm_on(int stages) {
     return true;
 }
 int64_t nano_lm_target() { return lm_tokens_env() > 0 ? lm_tokens_env() : kNanoLmDefaultTokens; }
-/// The wide rows a stage keeps for one walk step: a layer-major super-chunk (STRATA_PREFILL_LM_TOKENS, default 32768),
+/// The wide rows a stage keeps for one walk step: a layer-major super-chunk (STRATA_PREFILL_LM_TOKENS, default kNanoLmDefaultTokens),
 /// whole sub-chunks, or one chunk with the walk off.  Priced in nano_bytes and carved from the prompt path's loan.
 int64_t nano_rows_planned(int64_t chunk, int stages) {
     chunk = std::max<int64_t>(chunk, 1);
@@ -11237,10 +11237,11 @@ bool Prefill::nano_rows(int64_t rows, std::string& err) {
             p.host_allocs.push_back(h);
         }
         p.hand_cap = rows;
+        const int64_t most = std::max(rows, nano_rows_planned(p.chunk, stage_count()));
         std::fprintf(stderr, "strata prefill (nano): CUDA%d hand-off: %d pinned buffer%s of %lld rows, %.0f MiB pinned now (grows with the largest "
                              "super-chunk read so far, at most %lld rows = %.0f MiB)\n", p.device, nb, nb == 1 ? "" : "s",
-                     (long long) rows, (double) nb * (double) rows * kNRow * 4 / 1048576.0, (long long) std::max(rows, p.rows_cap),
-                     (double) nb * (double) std::max(rows, p.rows_cap) * kNRow * 4 / 1048576.0);
+                     (long long) rows, (double) nb * (double) rows * kNRow * 4 / 1048576.0, (long long) most,
+                     (double) nb * (double) most * kNRow * 4 / 1048576.0);
     }
     return true;
 }
