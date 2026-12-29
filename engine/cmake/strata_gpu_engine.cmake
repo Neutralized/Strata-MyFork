@@ -595,6 +595,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # where a prompt's buffers lie and when they hold something (no GPU; tests/nano/nano_prompt_layout_test.cpp), built on request
     add_executable(nano_prompt_layout_test EXCLUDE_FROM_ALL tests/nano/nano_prompt_layout_test.cpp)
     target_include_directories(nano_prompt_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # the order and the cap of STRATA_SPLIT_PIN_LAST_GIB's page-locked experts (no GPU), built on request
+    add_executable(nano_split_pin_test EXCLUDE_FROM_ALL tests/nano/nano_split_pin_test.cpp)
+    target_include_directories(nano_split_pin_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     message(STATUS "strata: NemoChonk-Nano build (strata-nano), ${CMAKE_CURRENT_SOURCE_DIR}/src/nano")
   endif()
 
