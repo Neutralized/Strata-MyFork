@@ -7165,10 +7165,10 @@ void Verifier::absorb_stats(Verifier& o) {
 //   - every other MoE row: the pool (PoolMultiFn -> expert_pool_dispatch_multi) sees the latent widened to F32
 //     [T][768] and the ids [T][10], publishes the VRAM cache hits into this verifier's GpuPlanSink and computes the
 //     misses into F32 [T*10][768]; `finish` uploads the CPU rows, runs the hits on the GPU from the plan (bf16 latent:
-//     nano_mxfp4_grouped reads bf16 rows, never a q8 buffer) and combines all rows with the router weights into
-//     ExpertCall::latent_out (every element written).
-// WP10: the window is the Qwen window's machinery: `begin` rings the doorbell (doorbell_publish of the bf16 latent,
-// ids and weights into mapped memory, no host sync), the host serves the rings (nano_service: the pool computes the
+//     nano_mxfp4_grouped reads bf16 rows, never a q8 buffer) and combines all rows with the router weights: their
+//     sum's norm into ExpertCall::normed in the same launch, or the sum into latent_out (every element written).
+// WP10: the window is the Qwen window's machinery: `begin` rings the doorbell (doorbell_publish_value: the latent's
+// 16-bit rows and the ids into mapped memory, no host sync), the host serves the rings (nano_service: the pool computes the
 // CPU rows and publishes the VRAM hits and the PCIe share, flag A / flag B / flag), `finish` waits on the flags in
 // the stream (hits, PCIe share from staging, CPU rows), so the whole window is one captured graph per size with
 // device positions (BlockCtx::pos_d), the commit one graph per kept-row count.  Pipelined windows (capture_all /
@@ -7360,7 +7360,7 @@ struct Verifier::NanoWin {
                                n.inter, n.hits, (int) kNanoIo, strata::nano::kExpertFF, (int) kNanoIo, strata::nano::kClamp, st, form);
         }
         if (!known) { err = "verify (nano): no kernel for expert blobs with the down weights by neuron"; return false; }
-        // 3. the CPU's rows (the GPU's own rows dst[0, counts[1]) zeroed), then the GPU's rows added (0 + hit: exact)
+        // 3. the CPU's rows and the GPU's own, dst[0, counts[1]) (0 + hit: exact), then the weighted sum
         wstamp_tag(114, (cudaStream_t) st);
         const bool joined = fuse && c.normed != nullptr &&   // with the weighted sum and its norm in one launch; tag 115 then ends them all
             nano_expert_combine_norm({n.hits, n.y_m, n.dst_d, n.counts_d + 1, n.v->m_flag_, ring, n.werr_m + 2}, c.weights, c.norm_w, c.normed,

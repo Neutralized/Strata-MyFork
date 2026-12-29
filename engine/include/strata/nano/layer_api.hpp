@@ -115,7 +115,7 @@ struct ExpertCall {
     const uint16_t* latent_in = nullptr;   ///< bf16 [T][768]: latent_down(rms(pre-mixer read)) - the experts' input
     const int32_t* ids = nullptr;          ///< [T][10] expert ids, selection by sigmoid + exp_probs_b
     const float* weights = nullptr;        ///< [T][10] sigmoid scores (no bias), normalized, * 3.16
-    float* latent_out = nullptr;           ///< F32 [T][768]: sum_k weights * expert_k(latent_in), written by `finish`
+    float* latent_out = nullptr;           ///< F32 [T][768]: sum_k weights * expert_k(latent_in), written by `begin` or `finish` unless *normed_done
     void* stream = nullptr;
     /// Optional (normed null: not offered): what the block does with latent_out next, its RMS norm with the weights norm_w into normed
     /// [T][768].  A runner that does this itself, in begin or finish, sets *normed_done and may leave latent_out alone.
@@ -127,7 +127,7 @@ struct ExpertCall {
 
 /// The machinery's side of the MoE.  `begin` is enqueued right after the router (before the mixer): publish misses to
 /// the CPU ring, start GPU hits.  `finish` is enqueued after the shared expert: wait for the CPU rows and combine into
-/// latent_out.  Both enqueue work on call.stream (graph-capturable when the tier is); false with `err` on failure.
+/// latent_out, or into `normed` where that is offered.  Both enqueue work on call.stream (graph-capturable when the tier is); false with `err` on failure.
 struct ExpertRunner {
     void* user = nullptr;
     bool (*begin)(void* user, const ExpertCall& call, std::string& err) = nullptr;
