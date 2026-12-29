@@ -54,6 +54,14 @@ __device__ __forceinline__ float lane_fmax(float v) {
     if constexpr (O > 1) return lane_fmax<O / 2>(v);
     else return v;
 }
+/// the same with the larger of two unsigned integers
+template <int O = 16>
+__device__ __forceinline__ uint32_t lane_umax(uint32_t v) {
+    const uint32_t o = lane_xor<O>(v);
+    v = o > v ? o : v;
+    if constexpr (O > 1) return lane_umax<O / 2>(v);
+    else return v;
+}
 /// the largest value of the wave
 __device__ __forceinline__ uint64_t lane_max(uint64_t v) {
 #pragma unroll
@@ -115,6 +123,17 @@ __device__ __forceinline__ int lane_count(bool v, int lane, int& all) {
     const uint32_t x = lane_scan(v ? 1u : 0u, lane);
     all = (int) lane_read(x, 31);
     return (int) x - (v ? 1 : 0);
+#endif
+}
+
+/// the lowest lane that has v set, in every lane; 32 when none has
+__device__ __forceinline__ int lane_first(bool v, int lane) {
+#if STRATA_LANE_OPS_AMD
+    const uint32_t m = __builtin_amdgcn_ballot_w32(v);
+    (void) lane;
+    return m != 0u ? __builtin_ctz(m) : 32;
+#else
+    return 32 - (int) lane_umax(v ? (uint32_t) (32 - lane) : 0u);
 #endif
 }
 
