@@ -5016,17 +5016,15 @@ __device__ __forceinline__ bool better_pair(float v_a, int i_a, float v_b, int i
     return (v_a > v_b) || (v_a == v_b && i_a < i_b);
 }
 
-// better_pair's order of the keys as an integer, 0 = no candidate (a key's is at least 0x00800000).  Keys are never NaN
-// (nc_sanitize_router_key); a denormal compares as 0 in these kernels.
-__device__ __forceinline__ uint32_t router_order(float ky) {
+// better_pair's order as one integer: the key above, the lower id first, 0 = no candidate.  Keys are never NaN (nc_sanitize_router_key);
+// a denormal compares as 0 in these kernels.
+__device__ __forceinline__ uint64_t router_order(float ky, int32_t id) {
     if ((__float_as_uint(ky) & 0x7F800000u) == 0u) ky = 0.0f;
-    return lanes::order_key(ky);
+    return ((uint64_t) lanes::order_key(ky) << 32) | (uint32_t) ~id;
 }
 
 // 1 block of 256 threads per token, E <= 512, K <= 16: each warp lists the first K of its 64 experts (two neighbours a thread), warp 0
-// merges the eight lists.  Among equal keys the lower id wins without being compared: the candidates lie in ascending id over a lane's
-// values, then over the lanes, and in the merge equal keys do so over the lists' entries (four neighbours a lane), so it is the first
-// lane's first.  The weights are the experts' own scores, summed in rank order.  LIVE: E, K and the biases' use as constants.
+// merges the eight lists.  The weights are the experts' own scores, summed in rank order.  LIVE: E, K and the biases' use as constants.
 constexpr int kLiveE = 512, kLiveK = 10;
 template <bool LIVE>
 __global__ void __launch_bounds__(256) k_moe_router_topk_par(const float* __restrict__ logits,
@@ -5046,7 +5044,7 @@ __global__ void __launch_bounds__(256) k_moe_router_topk_par(const float* __rest
         lv = reinterpret_cast<const float2*>(l_row)[tid];
         bv = reinterpret_cast<const float2*>(biases)[tid];
     }
-    uint32_t ky[2];
+    uint64_t ky[2];
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int e = 2 * tid + j;
@@ -5055,36 +5053,30 @@ __global__ void __launch_bounds__(256) k_moe_router_topk_par(const float* __rest
             const float lg = LIVE ? (j ? lv.y : lv.x) : l_row[e], sc = nc_safe_sigmoid(lg);
             float b = LIVE ? (j ? bv.y : bv.x) : biases ? biases[e] : 0.0f;
             if (nc_f32_isnan_bits(b)) b = 0.0f;
-            ky[j] = router_order(nc_sanitize_router_key(bias_in_score_space ? (sc + b) : (lg + b)));
+            ky[j] = router_order(nc_sanitize_router_key(bias_in_score_space ? (sc + b) : (lg + b)), e);
             s_sc[e] = sc;
         }
     }
-    uint64_t mine = 0;   // the entry of rank `lane`: key << 32 | ~id
+    uint64_t mine = 0;   // the entry of rank `lane`
     for (int k = 0; k < K; ++k) {
-        const uint32_t win = lanes::lane_umax(ky[0] > ky[1] ? ky[0] : ky[1]);
-        const int j = ky[0] == win ? 0 : 1, at = lanes::lane_first(j == 0 || ky[1] == win, lane);
-        const int e = 64 * wid + 2 * at + lanes::lane_read(j, at);
-        if (lane == k) mine = win != 0u ? ((uint64_t) win << 32) | (uint32_t) ~e : 0;
-        if (lane == at) { if (j == 0) ky[0] = 0; else ky[1] = 0; }
+        const uint64_t win = lanes::lane_max(ky[0] > ky[1] ? ky[0] : ky[1]);
+        if (lane == k) mine = win;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) if (ky[j] == win) ky[j] = 0;
     }
     if (lane < K) s_top[wid * K + lane] = mine;
     lanes::lds_barrier();
     if (wid != 0) return;
 
-    uint32_t c[4], ci[4];
+    uint64_t c[4];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint64_t top = 4 * lane + j < 8 * K ? s_top[4 * lane + j] : 0;
-        c[j] = (uint32_t) (top >> 32); ci[j] = (uint32_t) top;
-    }
+    for (int j = 0; j < 4; ++j) c[j] = lane + 32 * j < 8 * K ? s_top[lane + 32 * j] : 0;
     for (int k = 0; k < K; ++k) {
-        const uint32_t a = c[0] > c[1] ? c[0] : c[1], b = c[2] > c[3] ? c[2] : c[3];
-        const uint32_t win = lanes::lane_umax(a > b ? a : b);
-        const int j = c[0] == win ? 0 : c[1] == win ? 1 : c[2] == win ? 2 : 3, at = lanes::lane_first(j < 3 || c[3] == win, lane);
-        const uint32_t nid = lanes::lane_read(j == 0 ? ci[0] : j == 1 ? ci[1] : j == 2 ? ci[2] : ci[3], at);
-        if (lane == k) mine = win != 0u ? ((uint64_t) win << 32) | nid : 0;
+        const uint64_t a = c[0] > c[1] ? c[0] : c[1], b = c[2] > c[3] ? c[2] : c[3];
+        const uint64_t win = lanes::lane_max(a > b ? a : b);
+        if (lane == k) mine = win;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) if (lane == at && j == i) c[i] = 0;
+        for (int j = 0; j < 4; ++j) if (c[j] == win) c[j] = 0;
     }
     const int32_t id = mine != 0 ? (int32_t) ~(uint32_t) mine : 0;
     const float w = lane < K && mine != 0 ? s_sc[id] : 0.0f;
