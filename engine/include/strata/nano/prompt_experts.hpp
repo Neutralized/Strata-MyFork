@@ -11,24 +11,51 @@ namespace strata::nano {
 /// Queues the copies of n_ring blobs that host threads prepare (in their order: the ring's buffers are reused in it) and of n_pinned
 /// blobs that can go at any time.  A prepared blob goes as soon as it is there; while the next one is not, a pinned one goes, but only
 /// with `room` (few copies in flight): a long queue of pinned copies would hold the ring's buffers, and with them the host threads.
-///   ready(j): blob j is prepared.  ring(j) queues it (waits for it if it must), pinned(i) the i-th pinned one; false ends everything.
-///   idle(): nothing to do now.
+///   ready(j): blob j is prepared.  ring(j) queues it, pinned(i) the i-th pinned one; false ends everything.
+///   idle(): nothing to do now; false ends everything.
 template <class Ready, class Room, class Ring, class Pinned, class Idle>
 bool copy_ready_first(int n_ring, int n_pinned, Ready&& ready, Room&& room, Ring&& ring, Pinned&& pinned, Idle&& idle) {
     int j = 0, i = 0;
     while (j < n_ring) {
-        if (i == n_pinned || ready(j)) {
+        if (ready(j)) {
             if (!ring(j++)) return false;
-        } else if (room()) {
+        } else if (i < n_pinned && room()) {
             if (!pinned(i++)) return false;
-        } else {
-            idle();
+        } else if (!idle()) {
+            return false;
         }
     }
     while (i < n_pinned)
         if (!pinned(i++)) return false;
     return true;
 }
+
+/// The copies' ends, one event for a group of copies: on AMD under Windows every event between copies costs time on the link (RX 9070 XT,
+/// 3.2 MiB blobs without a model: 17 GB/s with an event each, 33 with one for 8, 40 for 16).  A group ends when it is full, with the
+/// last blob of the ring, and when nothing can be queued while no earlier end is still to come.
+struct CopyGroups {
+    static constexpr int kEnds = 32;
+    int size = 8, most = 16;                     ///< copies a group; copies on their way with which a pinned one still goes
+    int64_t queued = 0, closed = 0, landed = 0;  ///< copies: queued, those in ended groups, those known to be done
+    int64_t head = 0, tail = 0, upto[kEnds] = {};
+    bool full() const { return queued - closed >= size; }
+    bool open() const { return queued > closed; }
+    /// Ends the group: the event to record.
+    int close() {
+        const int e = (int) (head % kEnds);
+        if (head - tail == kEnds) ++tail;        // (its event is used again; a later end stands for it)
+        upto[e] = closed = queued;
+        ++head;
+        return e;
+    }
+    /// An end is still to come.  done(e): event e is done.
+    template <class Done> bool pending(Done&& done) {
+        while (tail < head && done((int) (tail % kEnds))) landed = upto[tail++ % kEnds];
+        return tail < head;
+    }
+    /// (asks for the events only when the counts do not answer it)
+    template <class Done> bool room(Done&& done) { return queued - landed < most || (pending(done), queued - landed < most); }
+};
 
 /// A layer's group tables: groups of at most 8 entries of one expert each.  gptr as nano_mxfp4_grouped reads it; tok / dst per entry (its
 /// token, its row of the results).

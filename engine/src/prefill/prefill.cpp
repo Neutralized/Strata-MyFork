@@ -1175,6 +1175,7 @@ struct Stager {
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
     std::vector<cudaEvent_t> dma_done;
+    std::vector<cudaEvent_t> free_at;   ///< per buffer the end of the DMA that read it last: dma_done, or a group's (issued_upto)
     std::vector<Job> jobs;
     // A line per job: one thread sets `ready` while the launching thread polls its neighbour.  Layer-major prefill: a job the
     // routing turned out not to need (`skip`) is not read once nobody has claimed it
@@ -1209,6 +1210,7 @@ struct Stager {
             if (cudaEventCreateWithFlags(&dma_done[i], stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync)
                                                                       : cudaEventDisableTiming) != cudaSuccess) return false;
         }
+        free_at = dma_done;
         cudaGetDevice(&device);
         for (int t = 0; t < nthreads; ++t)
             threads.emplace_back([this] {
@@ -1268,7 +1270,7 @@ struct Stager {
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                     // was a ring entry the routing skipped (an event never recorded returns at once)
-                    cudaEventSynchronize(dma_done[i % kRing]);
+                    cudaEventSynchronize(free_at[(size_t) (i % kRing)]);
                 }
                 int32_t rl[kMaxBatch], re[kMaxBatch];
                 uint8_t* rd[kMaxBatch];
@@ -1343,7 +1345,12 @@ struct Stager {
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
         cudaEventRecord(dma_done[j % kRing], copy);
-        issued.store(j + 1, std::memory_order_release);
+        issued_upto(j, j + 1, dma_done[(size_t) (j % kRing)]);
+    }
+    /// The same for the jobs [from, to), at most kRing, with one event: `end`, recorded behind their DMAs (it lives as long as the ring).
+    void issued_upto(int from, int to, cudaEvent_t end) {
+        for (int j = from; j < to; ++j) free_at[(size_t) (j % kRing)] = end;
+        issued.store(to, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
         issued.notify_all();
 #endif
@@ -1893,8 +1900,15 @@ struct Prefill::NanoPf {
     std::unique_ptr<Stager> stager;
     cudaEvent_t ev_staged = nullptr, ev_round = nullptr;
     cudaEvent_t ev_early = nullptr;         ///< behind the experts that are on the card already: sends them (finish_cb)
-    static constexpr int kInFlight = 4;     ///< issue(): a pinned blob is queued ahead of the ring's only with fewer copies than this on their way
-    cudaEvent_t ev_copy[kInFlight] = {};    ///< the ends of those pinned ones, in turn
+    cudaEvent_t ev_copy[strata::nano::CopyGroups::kEnds] = {};    ///< the ends of the copies' groups, in turn
+    int64_t copy_ends = 0;                  ///< groups ended so far: the next one takes the event used longest ago
+    /// Ends the ring's jobs [from, to) (none: a group of pinned blobs) with event `e`; its record failed: they are done before it returns.
+    bool end_copies(cudaEvent_t e, int from, int to) {
+        const bool recorded = cudaEventRecord(e, copy) == cudaSuccess;
+        if (!recorded) (void) cudaStreamSynchronize(copy);
+        if (to > from) stager->issued_upto(from, to, e);
+        return recorded;
+    }
     // ---- one call's plan (begin -> finish)
     std::vector<int32_t> cnt, off, order;   ///< per expert: entries, first entry in `order`; entries sorted by expert
     std::vector<int8_t> kind;               ///< per expert: 0 none, 1 cache, 2 staged earlier, 3 streamed now, 4 CPU
@@ -10958,12 +10972,16 @@ bool Prefill::nano_refill(core::ExpertCache& cache, const std::vector<std::pair<
     if (ok && !js.empty()) {
         const size_t nj = js.size();
         p.stager->start(std::move(js));
+        size_t open = 0;   // the first blob without an end; one event for a quarter of the ring's buffers (a thread claims `batch` at once)
+        const size_t group = (size_t) std::max(1, std::min(p.stager->kRing / 4, p.stager->kRing - p.stager->batch));
         for (size_t k = 0; k < nj && ok; ++k) {
             const uint8_t* b = p.stager->wait((int) k);
             ok = b != nullptr && cudaMemcpyAsync(jdst[k], b, (size_t) kNBlob, cudaMemcpyHostToDevice, p.copy) == cudaSuccess &&
                  (jcap[k] == (size_t) kNBlob ||
                   cudaMemsetAsync(jdst[k] + kNBlob, 0, std::min<size_t>(512, jcap[k] - (size_t) kNBlob), p.copy) == cudaSuccess);
-            p.stager->issued_one((int) k, p.copy);
+            if (k + 1 - open < group && k + 1 < nj && ok) continue;
+            ok = p.end_copies(p.ev_copy[p.copy_ends++ % strata::nano::CopyGroups::kEnds], (int) open, (int) k + 1) && ok;
+            open = k + 1;
         }
         p.stager->finish();
     }
@@ -11071,7 +11089,9 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
         cudaEventCreateWithFlags(&p.ev_staged, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.ev_round, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.ev_early, cudaEventDisableTiming) != cudaSuccess ||
-        std::any_of(std::begin(p.ev_copy), std::end(p.ev_copy), [](cudaEvent_t& e) { return cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess; })) {
+        std::any_of(std::begin(p.ev_copy), std::end(p.ev_copy), [](cudaEvent_t& e) {
+            // (the Stager's threads wait for these as for its own)
+            return cudaEventCreateWithFlags(&e, stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync) : cudaEventDisableTiming) != cudaSuccess; })) {
         (void) cudaGetLastError();
         err = "prefill (nano): streams / events";
         nano_free();
@@ -11283,27 +11303,32 @@ bool Prefill::NanoPf::issue(int64_t layer, const std::vector<int32_t>& es, const
     const bool staged = !js.empty();
     if (staged) stager->start(std::move(js));
     int64_t dma = 0;
-    size_t copies = 0, ring_left = of_ring.size();
-    cudaEvent_t last[kInFlight] = {};   // the last copies' ends
+    size_t ring_left = of_ring.size();
+    strata::nano::CopyGroups groups;
+    groups.head = groups.tail = copy_ends;
+    int ring_n = 0, ring_open = 0;      // the ring's blobs queued, the first of them without an end
     const bool clean = cudaPeekAtLastError() == cudaSuccess;   // (a query's "not ready" must not hide an earlier error)
     bool asked = false;
     int64_t tw = strata::platform::tick_ns();   // the wait for the ring's next blob began
+    auto done = [&](int e) {
+        asked = true;
+        return cudaEventQuery(ev_copy[e]) != cudaErrorNotReady;   // (a failed query ends no wait: the copies' own calls report the error)
+    };
+    auto end_group = [&] {
+        const bool recorded = end_copies(ev_copy[groups.close()], ring_open, ring_n);
+        ring_open = ring_n;
+        copy_ends = groups.head;
+        return recorded;
+    };
     bool ok = strata::nano::copy_ready_first(
-        (int) of_ring.size(), (int) of_pin.size(), [&](int j) { return stager->ready(j); },
-        [&] {
-            const cudaEvent_t e = last[copies % kInFlight];
-            if (e == nullptr) return true;
-            if (!clean) return false;
-            asked = true;
-            return cudaEventQuery(e) == cudaSuccess;
-        },
+        (int) of_ring.size(), (int) of_pin.size(), [&](int j) { return stager->ready(j); }, [&] { return clean && groups.room(done); },
         [&](int j) {
             const uint8_t* b = stager->wait(j);
             const int64_t tc = strata::platform::tick_ns();
-            const bool queued = cudaMemcpyAsync(dsts[of_ring[(size_t) j]], b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
-            stager->issued_one(j, copy);
-            last[copies++ % kInFlight] = stager->dma_done[(size_t) (j % stager->kRing)];
-            --ring_left;
+            bool queued = cudaMemcpyAsync(dsts[of_ring[(size_t) j]], b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
+            ring_n = j + 1;
+            ++groups.queued;
+            if (--ring_left == 0 || groups.full()) queued = end_group() && queued;   // (the next layer's blobs go into these buffers)
             t_wait += strata::platform::tick_ms(tw, tc);
             tw = strata::platform::tick_ns();
             t_call += strata::platform::tick_ms(tc, tw);
@@ -11317,9 +11342,8 @@ bool Prefill::NanoPf::issue(int64_t layer, const std::vector<int32_t>& es, const
             t_wait += strata::platform::tick_ms(tw, tc);
             bool queued = b != nullptr && cudaMemcpyAsync(dsts[at], b, (size_t) kNBlob, cudaMemcpyHostToDevice, copy) == cudaSuccess;
             if (queued && ring_left > 0) {
-                cudaEvent_t& e = ev_copy[copies % kInFlight];
-                queued = cudaEventRecord(e, copy) == cudaSuccess;
-                last[copies++ % kInFlight] = e;
+                ++groups.queued;
+                if (groups.full()) queued = end_group();
             }
             tw = strata::platform::tick_ns();
             t_call += strata::platform::tick_ms(tc, tw);
@@ -11327,7 +11351,12 @@ bool Prefill::NanoPf::issue(int64_t layer, const std::vector<int32_t>& es, const
             ++dma;
             return queued;
         },
-        [] { std::this_thread::yield(); });
+        [&] {
+            if (groups.open() && (!clean || !groups.pending(done))) return end_group();
+            std::this_thread::yield();
+            return true;
+        });
+    if (ring_n > ring_open) (void) end_group();   // (only after a failure)
     if (ok && asked) (void) cudaGetLastError();
     if (staged) stager->finish();
     if (ok) ok = cudaEventRecord(ev_staged, copy) == cudaSuccess;

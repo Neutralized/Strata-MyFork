@@ -304,7 +304,7 @@ struct CopyModel {
     double now = 0, link = 0;                // the launching thread's clock; the link is busy until
     std::vector<double> landed, ready, threads = std::vector<double>(kThreads, 0.0), ends;
     CopyModel(double l, double h, double c) : link_ms(l), host_ms(h), call_ms(c) {}
-    double ready_at(int j) {                 // (blob j - 1 has been queued: every buffer this one can need has its end)
+    double ready_at(int j) {                 // (blob j - 1 has been queued; the model gives every copy its own end)
         while ((int) ready.size() <= j) {
             const size_t i = ready.size();
             auto th = std::min_element(threads.begin(), threads.end());
@@ -332,9 +332,9 @@ void test_copy_order() {
         const bool done = strata::nano::copy_ready_first(
             n_ring, n_pin, [&](int k) { return b.ready_at(k) <= b.now; }, [&] { return b.ends.size() < 4 || b.ends[b.ends.size() - 4] <= b.now; },
             [&](int k) { order = order && k == next_ring++; b.ring(k); return true; }, [&](int k) { order = order && k == next_pin++; b.queue(); return true; },
-            [&] { b.now += 0.001; ++waits; });
+            [&] { b.now += 0.001; ++waits; return true; });
         check(done && order && next_ring == n_ring && next_pin == n_pin, "copy order: every blob once, each kind in its order");
-        if (n_ring == 0 || n_pin == 0) check(a.link == b.link && waits == 0, "copy order: one kind only, as before");
+        if (n_ring == 0) check(a.link == b.link && waits == 0, "copy order: pinned ones only, as before");
         check(b.link <= a.link + 0.02, "copy order: the last copy lands later than in the ids' order");
         sum_old += a.link;
         sum_new += b.link;
@@ -343,9 +343,75 @@ void test_copy_order() {
         const int stop = (int) pick(1, n);
         int calls = 0;
         auto one = [&](int) { return ++calls < stop; };
-        check(!strata::nano::copy_ready_first(n_ring, n_pin, [&](int) { return rng() % 2 == 0; }, [&] { return rng() % 2 == 0; }, one, one, [] {}) && calls == stop, "copy order: a failure ends it");
+        check(!strata::nano::copy_ready_first(n_ring, n_pin, [&](int) { return rng() % 2 == 0; }, [&] { return rng() % 2 == 0; }, one, one, [] { return true; }) && calls == stop, "copy order: a failure ends it");
     }
     std::printf("  model of a layer's copies: %.1f -> %.1f ms on average, at worst %.2f ms later\n", sum_old / 1500, sum_new / 1500, worst);
+}
+
+// ---- the copies' ends (CopyGroups): every copy ends in one group, in order, no group above its size; `landed` never runs ahead of the
+// ends that are done, and with everything done nothing is pending
+void test_copy_groups() {
+    for (int it = 0; it < 1500; ++it) {
+        strata::nano::CopyGroups g;
+        g.head = g.tail = pick(0, 100);                                      // (the events go on from layer to layer)
+        g.size = (int) pick(1, 16);
+        g.most = (int) pick(1, 40);
+        std::vector<int64_t> upto_of(strata::nano::CopyGroups::kEnds, 0);   // event -> the copies it stands for
+        int64_t card = 0;                                                    // copies the card has done
+        auto done = [&](int e) { return upto_of[(size_t) e] <= card; };
+        auto close = [&] {
+            const int64_t before = g.closed;
+            const int e = g.close();
+            check(e >= 0 && e < strata::nano::CopyGroups::kEnds && g.closed == g.queued && g.closed - before <= g.size, "copy groups: a group's size");
+            upto_of[(size_t) e] = g.closed;
+        };
+        for (int k = 0, n = (int) pick(1, 600); k < n; ++k) {
+            if (rng() % 4 != 0) { ++g.queued; if (g.full()) close(); }
+            else if (g.open() && !g.pending(done)) close();
+            if (rng() % 3 == 0) card = std::max(card, (int64_t) pick(card, g.queued));
+            const bool room = g.room(done);
+            check(g.landed <= card && g.landed <= g.closed && g.queued - g.closed < g.size, "copy groups: what is known to be done");
+            check(!room || g.queued - card < g.most, "copy groups: room only with few copies on their way");
+        }
+        if (g.open()) close();
+        card = g.queued;
+        check(!g.pending(done) && !g.open() && g.landed == g.queued && g.room(done), "copy groups: all done");
+    }
+}
+
+// ---- the order, the groups and a ring of any size together, as issue() puts them together: no blob is prepared before the copy that read
+// its buffer has ended, nothing waits forever, every ring blob gets an end
+void test_copy_ring() {
+    for (int it = 0; it < 1500; ++it) {
+        const int ring = (int) pick(2, 24), n_ring = (int) pick(0, 200), n_pin = (int) pick(0, 200);
+        strata::nano::CopyGroups g;
+        std::vector<int64_t> upto_of(strata::nano::CopyGroups::kEnds, 0), end_of((size_t) n_ring, -1), at((size_t) n_ring, 0);
+        int64_t card = 0;                    // copies the card has done
+        int prepared = 0, ring_n = 0, ring_open = 0, turns = 0;
+        auto step = [&] {                    // the card and the host threads go on
+            if (rng() % 2 == 0 && card < g.queued) ++card;
+            while (prepared < n_ring && rng() % 3 != 0) {
+                if (prepared >= ring) {
+                    const int64_t end = end_of[(size_t) (prepared - ring)];
+                    if (end < 0 || end > card) break;
+                    check(at[(size_t) (prepared - ring)] <= card, "copy ring: a buffer is filled while its copy runs");
+                }
+                ++prepared;
+            }
+        };
+        auto done = [&](int e) { return upto_of[(size_t) e] <= card; };
+        auto close = [&] {
+            upto_of[(size_t) g.close()] = g.queued;
+            for (; ring_open < ring_n; ++ring_open) end_of[(size_t) ring_open] = g.closed;
+            return true;
+        };
+        const bool ok = strata::nano::copy_ready_first(
+            n_ring, n_pin, [&](int j) { step(); return j < prepared; }, [&] { return g.room(done); },
+            [&](int j) { at[(size_t) j] = ++g.queued; ring_n = j + 1; return ring_n == n_ring || g.full() ? close() : true; },
+            [&](int) { if (ring_n < n_ring) { ++g.queued; if (g.full()) (void) close(); } return true; },
+            [&] { if (g.open() && !g.pending(done)) return close(); return ++turns < 1000000; });
+        check(ok && ring_n == n_ring && ring_open == n_ring, "copy ring: every blob goes and gets its end");
+    }
 }
 
 // ---- a prompt's group tables: the groups of the old tables, those on the card first, the others in the old order
@@ -962,7 +1028,7 @@ int main(int argc, char** argv) {
     }
     const struct { const char* name; void (*fn)(); } parts[] = {
         {"scans", test_scans}, {"usage", test_usage}, {"candidates", test_candidates}, {"groups", test_groups}, {"widen", test_widen}, {"tick", test_tick},
-        {"q8row", test_q8_row}, {"product", test_token_product}, {"narrow", test_narrow}, {"prompt", test_prompt_groups}, {"copyorder", test_copy_order}, {"grouptables", test_group_tables},
+        {"q8row", test_q8_row}, {"product", test_token_product}, {"narrow", test_narrow}, {"prompt", test_prompt_groups}, {"copyorder", test_copy_order}, {"copygroups", test_copy_groups}, {"copyring", test_copy_ring}, {"grouptables", test_group_tables},
         {"load", test_load}, {"packed", test_packed}, {"parse", test_parse}, {"suffix", test_suffix}, {"cache", test_cache}, {"ranking", test_ranking}, {"draftids", test_draft_ids},
     };
     for (const auto& p : parts) {
