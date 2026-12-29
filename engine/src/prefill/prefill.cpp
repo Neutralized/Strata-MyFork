@@ -1836,6 +1836,8 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 #if defined(STRATA_NANO)
 // ================================ NEMOCHONK-NANO PROMPT (WP5) - the state ================================
 // See "NEMOCHONK-NANO PROMPT (WP5)" at the end of this file for what runs.
+constexpr int kNanoMaxRounds = 64;
+constexpr size_t kNanoCountBytes = ((size_t) kNanoMaxRounds + 1) * 4;   // NanoPf::gcount
 struct Prefill::NanoPf {
     Prefill* self = nullptr;
     const strata::nano::ModelWeights* w = nullptr;
@@ -1852,9 +1854,11 @@ struct Prefill::NanoPf {
     // ---- rows
     float* streams = nullptr;            ///< device F32 [rows_cap][9216]: the wide residual of a chunk / super-chunk
     int64_t rows_cap = 0;
-    uint16_t* emb_d = nullptr;           ///< device [chunk][3072] of 16 bits: token rows as Q8_0 (kTokenRowBytes each) or a picture's rows
+    uint16_t* emb_d = nullptr;           ///< first stage: device [chunk][3072] of 16 bits: token rows as Q8_0 (kTokenRowBytes each) or a picture's rows
     uint16_t* emb_h = nullptr;           ///< pinned; the first stage only
-    uint16_t* h_d = nullptr;             ///< last stage: device bf16 [rows_cap][3072], the final normed h (on_chunk's rows)
+    uint16_t* h_d = nullptr;             ///< device bf16 [rows_cap][3072], the final normed h (on_chunk's rows): the last stage; elsewhere null, or
+                                         ///< without prompt_lean() the two-half walk's shared rows
+    bool halves_ok = false;              ///< the two-half walk has its rows (sv_*, and h_d where it needs it)
     float* hand[2] = {};                 ///< pinned F32 [hand_cap][9216]: the hand-off to the next stage, used in turn
     int64_t hand_cap = 0;
     int hand_next = 0;
@@ -1870,8 +1874,7 @@ struct Prefill::NanoPf {
     unsigned long long *gptr_h = nullptr, *gptr_d = nullptr;   ///< [grp_cap]
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
     int32_t *etok_h = nullptr, *etok_d = nullptr, *edst_h = nullptr, *edst_d = nullptr;   ///< [ent_cap]
-    static constexpr int kMaxRounds = 64;
-    static constexpr size_t kCountBytes = ((size_t) kMaxRounds + 1) * 4;
+    static constexpr int kMaxRounds = kNanoMaxRounds;
     int32_t *gcount_h = nullptr, *gcount_d = nullptr;          ///< [kMaxRounds + 1] groups of each round, then those that run before round 0
     // ---- the staging slots: streamed expert blobs [up | down] in VRAM, mapped per layer (a layer-major walk reads
     // each layer's streamed experts once per super-chunk: the map survives the sub-chunks of a layer)
@@ -1919,6 +1922,7 @@ struct Prefill::NanoPf {
     double cpu_ms_e = 0, dma_ms_e = 0, share = 0.5;
     std::vector<void*> dev_allocs, host_allocs;
 
+    void set_buffers(void* const* d, const core::SessionState& s, int64_t T, int64_t rows);
     static bool begin_cb(void* u, const strata::nano::ExpertCall& c, std::string& err);
     static bool finish_cb(void* u, const strata::nano::ExpertCall& c, std::string& err);
     bool issue(int64_t layer, const std::vector<int32_t>& es, const std::vector<uint8_t*>& dst, std::string& err);
@@ -10711,21 +10715,58 @@ uint64_t nano_kv_stage_bytes(const core::SessionState& ss, int64_t chunk) {
     return (uint64_t) ss.nano.cells * (strata::nano::kDsaState.k_bf16_per_token + strata::nano::kDsaState.v_bf16_per_token) * 2;
 }
 
+/// The device buffers of a stage's prompt path in front of its staging slots, in the loan's order: take(which, bytes) for each.  The price
+/// (nano_bytes), the first carve (nano_init) and a new one (nano_recarve) all read this one list.
+enum NanoBuf { kNbScratch, kNbStreams, kNbEmb, kNbH, kNbParts, kNbInter, kNbGptr, kNbGstart, kNbEtok, kNbEdst, kNbGcount, kNbLat, kNbIds, kNbWts, kNbKvStage, kNbCount };
+template <typename F>
+void nano_buffers(const core::SessionState& ss, int64_t chunk, F&& take) {
+    using namespace strata::nano;
+    const size_t T = (size_t) std::max<int64_t>(chunk, 1), ent = T * kNK, grp = ent + kNExp + 1, R = (size_t) nano_rows_for((int64_t) T);
+    take(kNbScratch, prompt_scratch_bytes((int) T, nano_ctx_of(ss)));
+    take(kNbStreams, R * kNRow * 4);                                       // a layer-major super-chunk's rows (or a chunk's)
+    if (ss.layer_lo == 0) take(kNbEmb, T * kHidden * 2);                   // only the first stage embeds
+    if (ss.layer_hi >= kLayers || !prompt_lean()) take(kNbH, R * kHidden * 2);   // the final h: the last stage (a walk of bf16 updates parks rows there)
+    take(kNbParts, ent * kNIo * 4);
+    take(kNbInter, ent * kExpertFF * 2);
+    take(kNbGptr, grp * 8);
+    take(kNbGstart, (grp + 1) * 4);
+    take(kNbEtok, ent * 4);
+    take(kNbEdst, ent * 4);
+    take(kNbGcount, kNanoCountBytes);
+    take(kNbLat, R * kNIo * 2);                                            // the two-half walk: latents, routing
+    take(kNbIds, R * kNK * 4);
+    take(kNbWts, R * kNK * 4);
+    if (const uint64_t kv = nano_kv_stage_bytes(ss, (int64_t) T); kv > 0) take(kNbKvStage, (size_t) kv);   // KV streaming: one DSA layer's staging pool (take_stage)
+}
+
+/// The list's pointers (0 where a buffer is not there) into the members; `rows`: the rows the walk's buffers hold.
+void Prefill::NanoPf::set_buffers(void* const* d, const core::SessionState& s, int64_t T, int64_t rows) {
+    streams = (float*) d[kNbStreams];
+    emb_d = (uint16_t*) d[kNbEmb];
+    h_d = (uint16_t*) d[kNbH];
+    parts = (float*) d[kNbParts];
+    inter = (uint16_t*) d[kNbInter];
+    gptr_d = (unsigned long long*) d[kNbGptr];
+    gstart_d = (int32_t*) d[kNbGstart];
+    etok_d = (int32_t*) d[kNbEtok];
+    edst_d = (int32_t*) d[kNbEdst];
+    gcount_d = (int32_t*) d[kNbGcount];
+    sv_lat = (uint16_t*) d[kNbLat];
+    sv_ids = (int32_t*) d[kNbIds];
+    sv_wts = (float*) d[kNbWts];
+    sv_cap = rows;
+    ent_cap = T * kNK;
+    grp_cap = ent_cap + kNExp + 1;
+    kv_stage_k = (uint16_t*) d[kNbKvStage];
+    kv_stage_v = kv_stage_k == nullptr ? nullptr : kv_stage_k + (size_t) s.nano.cells * strata::nano::kDsaState.k_bf16_per_token;
+}
+
 uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool owned_pages) {
-    const uint64_t T = (uint64_t) std::max<int64_t>(chunk, 1), ent = T * kNK;
     const uint64_t gran = owned_pages ? (2ull << 20) : 256;
-    auto r = [gran](uint64_t b) { return (b + gran - 1) / gran * gran; };
-    uint64_t b = r(strata::nano::scratch_bytes((int) T, nano_ctx_of(ss)));
-    const uint64_t R = (uint64_t) nano_rows_for((int64_t) T);
-    b += r(R * (uint64_t) kNRow * 4);                    // streams: a layer-major super-chunk's rows (or a chunk's)
-    b += r(T * strata::nano::kHidden * 2) + r(R * strata::nano::kHidden * 2);   // embeddings (a chunk), final h (the rows)
-    b += r(ent * kNIo * 4) + r(ent * strata::nano::kExpertFF * 2);   // parts, inter
-    const uint64_t grp = ent + kNExp + 1;
-    b += r(grp * 8) + r((grp + 1) * 4) + 2 * r(ent * 4) + r(NanoPf::kCountBytes);
-    b += r(R * (uint64_t) kNIo * 2) + 2 * r(R * (uint64_t) kNK * 4);   // the two-half walk: latents, routing
-    b += r(nano_kv_stage_bytes(ss, (int64_t) T));                       // KV streaming: one DSA layer's staging pool (take_stage)
-    b += r((uint64_t) nano_slots_wanted(chunk) * nano_slot_stride());
-    return b;
+    uint64_t b = 0;
+    nano_buffers(ss, chunk, [&](NanoBuf, size_t bytes) { b += (bytes + gran - 1) / gran * gran; });
+    const uint64_t slots = (uint64_t) nano_slots_wanted(chunk) * nano_slot_stride();
+    return b + (slots + gran - 1) / gran * gran;
 }
 
 void Prefill::set_nano_request_rows(int64_t tokens) { g_nano_req_tokens.store(std::max<int64_t>(tokens, 0), std::memory_order_relaxed); }
@@ -10757,41 +10798,17 @@ bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, s
     const bool owns = p.scratch.owns_blas;
     if (p.scratch_ok) { p.scratch.owns_blas = false; scratch_destroy(p.scratch); p.scratch_ok = false; }   // (the region is the loan's)
     uint64_t loan_at = 0;
-    auto take = [&](size_t bytes) -> void* {
-        loan_at = (loan_at + 255) & ~uint64_t(255);
-        void* r = static_cast<uint8_t*>(borrow) + loan_at;
-        loan_at += bytes;
-        return r;
-    };
     const int64_t rows = nano_rows_for(chunk);
-    const size_t T = (size_t) chunk;
-    const size_t sb = strata::nano::scratch_bytes((int) chunk, nano_ctx_of(ss));
-    void* loan_scratch = take(sb);
-    p.streams = (float*) take((size_t) rows * kNRow * 4);
-    p.ent_cap = (int64_t) T * kNK;
-    p.grp_cap = p.ent_cap + kNExp + 1;
-    const size_t ent = (size_t) p.ent_cap, grp = (size_t) p.grp_cap;
-    p.emb_d = (decltype(p.emb_d)) take(T * kHidden * 2);
-    p.h_d = (decltype(p.h_d)) take((size_t) rows * kHidden * 2);
-    p.parts = (decltype(p.parts)) take(ent * kNIo * 4);
-    p.inter = (decltype(p.inter)) take(ent * kExpertFF * 2);
-    p.gptr_d = (decltype(p.gptr_d)) take(grp * 8);
-    p.gstart_d = (decltype(p.gstart_d)) take((grp + 1) * 4);
-    p.etok_d = (decltype(p.etok_d)) take(ent * 4);
-    p.edst_d = (decltype(p.edst_d)) take(ent * 4);
-    p.gcount_d = (decltype(p.gcount_d)) take(NanoPf::kCountBytes);
-    p.sv_lat = (decltype(p.sv_lat)) take((size_t) rows * kNIo * 2);
-    p.sv_ids = (decltype(p.sv_ids)) take((size_t) rows * kNK * 4);
-    p.sv_wts = (decltype(p.sv_wts)) take((size_t) rows * kNK * 4);
-    p.sv_cap = rows;
-    p.kv_stage_k = p.kv_stage_v = nullptr;
-    if (nano_kv_stage_wanted(ss, chunk)) {   // (p.carved: never STRATA_KV_STAGE_OWN)
-        const size_t half = (size_t) ss.nano.cells * kDsaState.k_bf16_per_token * 2;
-        void* kvs = take(2 * half);
-        p.kv_stage_k = (uint16_t*) kvs;
-        p.kv_stage_v = (uint16_t*) ((uint8_t*) kvs + half);
-    }
-    if (!scratch_create_in(p.scratch, loan_scratch, sb, (int) chunk, ss.nano.cells, err, blas)) {
+    void* d[kNbCount] = {};
+    size_t scratch_b = 0;
+    nano_buffers(ss, chunk, [&](NanoBuf b, size_t bytes) {
+        d[b] = static_cast<uint8_t*>(borrow) + loan_at;
+        if (b == kNbScratch) scratch_b = bytes;
+        loan_at = (loan_at + bytes + 255) & ~uint64_t(255);
+    });
+    if (borrow_bytes < loan_at + 16 * p.slot_stride) { err = "prefill (nano): relayout: the loan holds no staging slots"; return false; }
+    p.set_buffers(d, ss, chunk, rows);
+    if (!prompt_scratch_create(p.scratch, d[kNbScratch], scratch_b, (int) chunk, ss.nano.cells, err, blas)) {
         err = "prefill (nano): relayout: block scratch: " + err;
         return false;
     }
@@ -10799,15 +10816,13 @@ bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, s
     p.scratch_ok = true;
     p.rows_cap = rows;
     const int want = nano_slots_wanted(chunk);
-    const uint64_t loan_used = (loan_at + 255) & ~uint64_t(255);
-    if (borrow_bytes < loan_used + 16 * p.slot_stride) { err = "prefill (nano): relayout: the loan holds no staging slots"; return false; }
-    p.slots = (uint8_t*) borrow + loan_used;
-    p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_used) / p.slot_stride);
+    p.slots = (uint8_t*) borrow + loan_at;
+    p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_at) / p.slot_stride);
     p.slots_borrowed = true;
     p.slot_e.assign((size_t) p.n_slots, -1);
     p.slot_tick.assign((size_t) p.n_slots, 0);
     p.e_slot.assign((size_t) kNExp, -1);
-    p.order.resize(ent);   // (each layer writes its own)
+    p.order.resize((size_t) p.ent_cap);   // (each layer writes its own)
     p.map_layer = -1;
     p.pre_layer = -1;
     p.chunk = chunk;
@@ -10986,29 +11001,31 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
         nano_free();
         return false;
     }
-    // WP11: with a loan, the chunk's device buffers are carved from it in nano_bytes' order (the lend sizing priced
-    // exactly that region: scratch, streams, embeddings + final h, parts, inter, plan arrays, then the staging slots), so
+    // WP11: with a loan, the chunk's device buffers are carved from it in nano_buffers' order, as the lend sizing priced them, so
     // the VRAM the plan counted is the VRAM used.  Without one (or a loan too small for them) each is its own cudaMalloc.
     const bool carve_loan = borrow != nullptr && borrow_bytes >= nano_bytes(ss, chunk, false);
     uint64_t loan_at = 0;
-    auto loan_take = [&](size_t bytes) -> void* {
-        loan_at = (loan_at + 255) & ~uint64_t(255);
-        void* r = static_cast<uint8_t*>(borrow) + loan_at;
-        loan_at += bytes;
-        return r;
-    };
     auto dev_alloc = [&](size_t bytes, void** d) {
-        if (carve_loan) { *d = loan_take(bytes); return true; }
+        if (carve_loan) {
+            *d = static_cast<uint8_t*>(borrow) + loan_at;
+            loan_at = (loan_at + bytes + 255) & ~uint64_t(255);
+            return true;
+        }
         if (cudaMalloc(d, bytes) != cudaSuccess) { (void) cudaGetLastError(); *d = nullptr; return false; }
         p.dev_allocs.push_back(*d);
         return true;
     };
-    void* loan_scratch = nullptr;
     const int64_t rows_planned = nano_rows_for(chunk);
-    if (carve_loan) {   // the same order as nano_bytes: scratch, streams (the planned rows)
-        loan_scratch = loan_take(strata::nano::scratch_bytes((int) chunk, nano_ctx_of(ss)));
-        p.streams = (float*) loan_take((size_t) rows_planned * kNRow * 4);
-    }
+    void* dbuf[kNbCount] = {};
+    size_t scratch_b = 0;
+    bool ok = true;
+    nano_buffers(ss, chunk, [&](NanoBuf b, size_t bytes) {
+        if (b == kNbScratch) scratch_b = bytes;
+        if (!carve_loan && (b == kNbStreams || b == kNbH)) return;   // without a loan nano_rows allocates a call's rows
+        ok = ok && dev_alloc(bytes, &dbuf[b]);
+    });
+    p.set_buffers(dbuf, ss, chunk, rows_planned);
+    p.halves_ok = carve_loan || stage_le_ == kLayers;
     auto host_alloc = [&](size_t bytes, void** h) {
         if (cudaHostAlloc(h, bytes, cudaHostAllocPortable) != cudaSuccess) { (void) cudaGetLastError(); *h = nullptr; return false; }
         p.host_allocs.push_back(*h);
@@ -11016,33 +11033,24 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
         return true;
     };
     const size_t T = (size_t) chunk;
-    p.ent_cap = (int64_t) T * kNK;
-    p.grp_cap = p.ent_cap + kNExp + 1;
     p.y_cap = nano_share_rows(chunk);
     const size_t ent = (size_t) p.ent_cap, grp = (size_t) p.grp_cap;
-    bool ok = dev_alloc(T * kHidden * 2, (void**) &p.emb_d) && (!carve_loan || (p.h_d = (decltype(p.h_d)) loan_take((size_t) rows_planned * kHidden * 2)) != nullptr) && (stage_lb_ != 0 || host_alloc(T * kHidden * 2, (void**) &p.emb_h)) &&
-              dev_alloc(ent * kNIo * 4, (void**) &p.parts) && dev_alloc(ent * kExpertFF * 2, (void**) &p.inter) &&
-              host_alloc(ent * 4, (void**) &p.ids_h) && host_alloc(T * kNIo * 2, (void**) &p.lat_h) &&
-              host_alloc((size_t) p.y_cap * kNIo * 4, (void**) &p.y_h) &&
-              host_alloc(grp * 8, (void**) &p.gptr_h) && dev_alloc(grp * 8, (void**) &p.gptr_d) &&
-              host_alloc((grp + 1) * 4, (void**) &p.gstart_h) && dev_alloc((grp + 1) * 4, (void**) &p.gstart_d) &&
-              host_alloc(ent * 4, (void**) &p.etok_h) && dev_alloc(ent * 4, (void**) &p.etok_d) &&
-              host_alloc(ent * 4, (void**) &p.edst_h) && dev_alloc(ent * 4, (void**) &p.edst_d) &&
-              host_alloc(NanoPf::kCountBytes, (void**) &p.gcount_h) && dev_alloc(NanoPf::kCountBytes, (void**) &p.gcount_d) &&
-              dev_alloc((size_t) rows_planned * kNIo * 2, (void**) &p.sv_lat) && dev_alloc((size_t) rows_planned * kNK * 4, (void**) &p.sv_ids) &&
-              dev_alloc((size_t) rows_planned * kNK * 4, (void**) &p.sv_wts);
-    p.sv_cap = rows_planned;
-    // KV streaming: one DSA layer's staging pool, in the loan's order (nano_bytes) or, STRATA_KV_STAGE_OWN, its own
+    ok = ok && (stage_lb_ != 0 || host_alloc(T * kHidden * 2, (void**) &p.emb_h)) &&
+         host_alloc(ent * 4, (void**) &p.ids_h) && host_alloc(T * kNIo * 2, (void**) &p.lat_h) &&
+         host_alloc((size_t) p.y_cap * kNIo * 4, (void**) &p.y_h) &&
+         host_alloc(grp * 8, (void**) &p.gptr_h) && host_alloc((grp + 1) * 4, (void**) &p.gstart_h) &&
+         host_alloc(ent * 4, (void**) &p.etok_h) && host_alloc(ent * 4, (void**) &p.edst_h) &&
+         host_alloc(kNanoCountBytes, (void**) &p.gcount_h);
     if (ok && nano_kv_stage_wanted(ss, chunk)) {
-        const size_t half = (size_t) ss.nano.cells * kDsaState.k_bf16_per_token * 2;
-        void* kvs = nullptr;
-        if (stage_own()) {
+        if (stage_own()) {   // STRATA_KV_STAGE_OWN: the staging pool is not in the list
+            const size_t half = (size_t) ss.nano.cells * kDsaState.k_bf16_per_token * 2;
+            void* kvs = nullptr;
             if (cudaMalloc(&kvs, 2 * half) != cudaSuccess) { (void) cudaGetLastError(); kvs = nullptr; ok = false; }
-            else p.dev_allocs.push_back(kvs);
-        } else ok = dev_alloc(2 * half, &kvs);
-        if (ok) {
-            p.kv_stage_k = (uint16_t*) kvs;
-            p.kv_stage_v = (uint16_t*) ((uint8_t*) kvs + half);
+            else {
+                p.dev_allocs.push_back(kvs);
+                p.kv_stage_k = (uint16_t*) kvs;
+                p.kv_stage_v = (uint16_t*) ((uint8_t*) kvs + half);
+            }
         }
         static const bool kv_prefetch_on = [] { const char* e = std::getenv("STRATA_KV_PREFETCH"); return e ? std::atoi(e) != 0 : false; }();
         if (ok && kv_prefetch_on &&
@@ -11056,9 +11064,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
         }
     }
     if (!ok) { err = "prefill (nano): device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit"; nano_free(); return false; }
-    if (!(carve_loan ? scratch_create_in(p.scratch, loan_scratch, strata::nano::scratch_bytes((int) chunk, nano_ctx_of(ss)), (int) chunk,
-                                         ss.nano.cells, err)
-                     : scratch_create(p.scratch, (int) chunk, ss.nano.cells, err))) {
+    if (!prompt_scratch_create(p.scratch, dbuf[kNbScratch], scratch_b, (int) chunk, ss.nano.cells, err)) {
         err = "prefill (nano): device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit (block scratch: " + err + ")";
         nano_free();
         return false;
@@ -11072,10 +11078,9 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     p.slot_stride = nano_slot_stride();
     const int want = nano_slots_wanted(chunk);
     if (g_nano_req_tokens.load(std::memory_order_relaxed) <= 0) g_nano_start_slots.store(want, std::memory_order_relaxed);
-    const uint64_t loan_used = carve_loan ? ((loan_at + 255) & ~uint64_t(255)) : 0;
-    if (borrow != nullptr && borrow_bytes >= loan_used + 16 * p.slot_stride) {
-        p.slots = (uint8_t*) borrow + loan_used;
-        p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_used) / p.slot_stride);
+    if (borrow != nullptr && borrow_bytes >= loan_at + 16 * p.slot_stride) {
+        p.slots = (uint8_t*) borrow + loan_at;
+        p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_at) / p.slot_stride);
         p.slots_borrowed = true;
     } else {
         for (int k = want; k >= 16; k /= 2)
@@ -12023,8 +12028,8 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
             nst.stamp(NanoStamp::kKvDone, st);
         }
         // several sub-chunks and every expert on its way: the layer's mixers first, then its experts (block_mix / block_experts)
-        const bool halves = halves_on && n > sub && row.ffn == Ffn::MoE && p.pre_layer == l && p.h_d != nullptr && n <= p.sv_cap && n <= p.rows_cap;
-        // FIX D2: the two-half walk keeps the shared expert's rows in h_d; the last call's drafter pass may still read it
+        const bool halves = halves_on && n > sub && row.ffn == Ffn::MoE && p.pre_layer == l && p.halves_ok && (p.h_d != nullptr || prompt_lean()) && n <= p.sv_cap && n <= p.rows_cap;
+        // FIX D2: without prompt_lean() the two-half walk keeps the shared expert's rows in h_d; the last call's drafter pass may still read it
         if (halves && !draft_fence(st, false)) { err = "prefill (nano): ordering on the drafter's pass failed"; return false; }
         for (int half = halves ? 0 : 2; half != (halves ? 2 : 3); ++half)
         for (int64_t a = 0; a < n; a += sub) {
@@ -12046,7 +12051,7 @@ bool Prefill::nano_stage(const int64_t* tokens, const float* hand_in, int64_t n,
             core::progress_beat();   // the serve watchdog: a super-chunk is still moving, and a stall names its layer
             core::progress_at("reading the prompt (nano): layer", l, pos0 + a);
             const int64_t T = std::min(sub, n - a);
-            const MoeSave sv{p.sv_lat + (size_t) a * kNIo, p.sv_ids + (size_t) a * kNK, p.sv_wts + (size_t) a * kNK, p.h_d + (size_t) a * kHidden};
+            const MoeSave sv{p.sv_lat + (size_t) a * kNIo, p.sv_ids + (size_t) a * kNK, p.sv_wts + (size_t) a * kNK, p.h_d == nullptr ? nullptr : p.h_d + (size_t) a * kHidden};
             BlockCtx c;
             c.stream = st;
             c.w = &(*p.w)[(int) l];

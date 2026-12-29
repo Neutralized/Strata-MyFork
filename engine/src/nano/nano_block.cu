@@ -107,15 +107,13 @@ struct Run {
     bool mid() const {
         return f32_mid() && nano_linear_mode() != 0 && (T <= kNanoNarrowT ? s.w_mix != nullptr && nano_q8x_on() : nano_prompt_wmma());
     }
-    // where a call's F32 rows live.  A prompt has no buffers of its own for them: the three updates lie in the fused GDP product (18528
-    // bf16 a row, 9216 F32 needed), which a call that splits its products never writes and the DSA scores leave before the mixer's last
-    // product; the SSM's output takes the q rows once the convolution has read them; the gates the drafter's input, idle in the trunk.
-    float* u_mix() const { return T <= kNanoNarrowT ? s.w_mix : reinterpret_cast<float*>(s.gdp_fused); }
-    float* u_shared() const { return T <= kNanoNarrowT ? s.w_shared : reinterpret_cast<float*>(s.gdp_fused) + (size_t) T * H; }
-    float* u_routed() const { return T <= kNanoNarrowT ? s.w_routed : reinterpret_cast<float*>(s.gdp_fused) + (size_t) 2 * T * H; }
-    float* gdp_o32() const { return T <= kNanoNarrowT ? s.w_gdp_o : reinterpret_cast<float*>(s.gdp_q); }
-    float* gates() const { return T <= kNanoNarrowT ? s.w_decay : reinterpret_cast<float*>(s.mtp_concat); }
-    float* gates_b() const { return T <= kNanoNarrowT ? s.w_beta : reinterpret_cast<float*>(s.mtp_concat) + (size_t) T * kGdpVHeads; }
+    // where a call's F32 rows live (a prompt's: carve)
+    float* u_mix() const { return T <= kNanoNarrowT ? s.w_mix : s.p_mix; }
+    float* u_shared() const { return T <= kNanoNarrowT ? s.w_shared : s.p_shared; }
+    float* u_routed() const { return T <= kNanoNarrowT ? s.w_routed : s.p_routed; }
+    float* gdp_o32() const { return T <= kNanoNarrowT ? s.w_gdp_o : s.p_gdp_o; }
+    float* gates() const { return T <= kNanoNarrowT ? s.w_decay : s.p_decay; }
+    float* gates_b() const { return T <= kNanoNarrowT ? s.w_beta : s.p_beta; }
     /// a layer's last projection: into C32 as F32 when given, else into C as bf16
     void linear_out(const bf* A, const QMat& W, bf* C, float* C32) {
         if (C32) linear_f32(A, W, C32);
@@ -162,7 +160,8 @@ struct Run {
             return;
         }
         if (nano_act_f16() && lw.qtype != NcQuantType::F32_IN_BF16) { nano_linear_h16(A, lw, nullptr, C, T, st); return; }
-        nc_linear_f32(h, A, lw, C, T, B(s.deq), st, nullptr, s.act_q8, s.deq_elems);
+        // (0: no limit.  A matrix kept as bf16 is read where it lies, so the scratch's size says nothing about it)
+        nc_linear_f32(h, A, lw, C, T, B(s.deq), st, nullptr, s.act_q8, lw.qtype == NcQuantType::F32_IN_BF16 ? 0 : s.deq_elems);
     }
 };
 
@@ -238,7 +237,7 @@ void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_i
                            p_v, B(s.gdp_v_c), B(st.conv_v), B(w.conv_v), dv, T, r.st, nullptr, nullptr, nullptr, ro);
 
     const float lb = -1e30f;   // Nano: ssm.decay_lower_bound absent (UP cfg default)
-    const bool use_wy = !ro && (!mid || T > kNanoNarrowT) && T >= wy_min_t() && s.deq != nullptr;
+    const bool use_wy = !ro && (!mid || T > kNanoNarrowT) && T >= wy_min_t() && s.wy != nullptr;
     nc_stamp(63, r.st);
     bf* gdp_o = mid ? reinterpret_cast<bf*>(r.gdp_o32()) : B(s.gdp_o);
     if (ro && mid && T <= kNanoNarrowT &&   // a window: the recurrence and the gated norm in one launch
@@ -251,7 +250,7 @@ void gdp_mixer(Run& r, const GdpWeights& w, const GdpStateRef& st, const bf* x_i
         return;
     }
     if (!use_wy ||
-        !nc_gdp_wy_prefill(r.h, s.deq, s.deq_elems * sizeof(uint16_t), B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b,
+        !nc_gdp_wy_prefill(r.h, s.wy, s.wy_bytes, B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b,
                            w.ssm_a, w.dt_bias, st.ssm, gdp_o, T, kGdpVHeads, lb, r.st, true, true, mid ? 3u : 0u)) {
         nc_gdp_recurrence(B(s.gdp_q_c), B(s.gdp_k_c), B(s.gdp_v_c), p_d, p_b, w.ssm_a, w.dt_bias, st.ssm, gdp_o, T,
                           kGdpVHeads, kGdpKDim, kGdpVDim, kGdpHouseholder, lb, r.st, nullptr, true, true, ro, mid ? 3u : 0u);
@@ -457,14 +456,12 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         nc_layernorm_bf16(x_in, B(d.idx_q_norm_w), B(d.idx_q_norm_b), B(s.idx_qin), T, H, kDsaNormEps, r.st, nullptr, a16);
         idx_query();
         const int idx_q_stride = kIdxHeads * kIdxDim;
-        // prompt rows on matrix cores: as many rows a launch as the score buffer holds.  A DSA block leaves the scratch's GDP part
-        // idle (gdp_fused .. gdp_onorm, 114 KB a row), so the scores go there: no memory of their own, and a few long launches
-        // instead of one score / select pair per 32 rows
+        // prompt rows on matrix cores: as many rows a launch as the score area holds (memory that is idle here: carve), so a few long
+        // launches instead of one score / select pair per 32 rows
         const int stride = (pos_start + T + 63) & ~63;
-        const size_t score_floats = (size_t) (reinterpret_cast<uint8_t*>(s.dsa_fused) - reinterpret_cast<uint8_t*>(s.gdp_fused)) / 4;
-        const int rows = wmma ? (int) std::min<size_t>((size_t) T, score_floats / (size_t) stride / 16 * 16) : 0;
+        const int rows = wmma ? (int) std::min<size_t>((size_t) T, s.p_scores_floats / (size_t) stride / 16 * 16) : 0;
         if (rows >= std::min(T, 16)) {
-            float* scores = reinterpret_cast<float*>(s.gdp_fused);
+            float* scores = s.p_scores;
             for (int t0 = 0; t0 < T; t0 += rows) {
                 const int tc = std::min(rows, T - t0);
                 nano_dsa_scores_wmma(B(s.idx_q) + (size_t) t0 * idx_q_stride, p_iw + (size_t) t0 * idx_w_dim, B(c.idx_k), scores, stride,
@@ -472,6 +469,9 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
                 nano_dsa_topk_rows(scores, stride, s.idx_topk + (size_t) t0 * kIdxTopK, pos_start + t0, tc, kIdxTopK, r.st);
             }
             if (dsa_check_on() && !f16) dsa_check(r, c, p_iw, pos_start);
+        } else if (s.idx_scores == nullptr) {
+            std::fprintf(stderr, "[nano] FATAL: the prompt scratch holds no 16 rows of indexer scores (%d positions, %zu floats)\n", stride, s.p_scores_floats);
+            std::abort();
         } else for (int t0 = 0; t0 < T; t0 += kIdxTile) {
             const int tc = std::min(kIdxTile, T - t0);
             if (f16) {   // a small scratch: the score buffer of the 32-row kernels, the matrix-core kernels on it
@@ -1047,13 +1047,16 @@ struct Carve {
     }
 };
 
-void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
+// lean: prompt_lean()'s scratch, without what has no writer there
+void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, bool lean = false) {
     Carve c{base};
     const size_t T = (size_t) Tm;
     auto bf_ = [&](size_t n) { return c.take<uint16_t>(n); };
-    s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H); s.mixer_out = bf_(T * H);
-    s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
-    s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
+    s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H);
+    if (!lean) {
+        s.mixer_out = bf_(T * H); s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
+        s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
+    }
     // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace.  Windows of up to 8 rows
     // dequantize nothing, and a scratch for given blocks only needs their largest weight (scratch.hpp)
     const size_t max_q = !tight_buffers() ? (size_t) kGdpFusedRows * H
@@ -1062,6 +1065,8 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     const size_t f32_io = 2 * T * (size_t) (kDenseFF + H);
     s.deq_elems = std::max(max_q, f32_io);
     s.deq = bf_(s.deq_elems);
+    s.wy = s.deq;
+    s.wy_bytes = s.deq_elems * sizeof(uint16_t);
     // the F32 rows of a product before their 16-bit form.  gfx12 (fp16 rows): only an up projection's, whose ReLU^2 is taken from them,
     // and the 8 rows of a window's fallback; the other products are written in their final form
     s.lin_f32_elems = std::max(std::min<size_t>(T, 1024) * (size_t) (tight_buffers() && nano_act_f16() ? kDenseFF : kGdpFusedRows),
@@ -1071,21 +1076,34 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     s.lin_xq = c.take<uint8_t>(s.lin_xq_bytes);
     s.gdp_fused = bf_(T * kGdpFusedRows);
     s.gdp_q = bf_(T * kGdpQ); s.gdp_k = bf_(T * kGdpK); s.gdp_v = bf_(T * kGdpV); s.gdp_gate = bf_(T * kGdpO);
-    s.gdp_decay = bf_(T * kGdpVHeads); s.gdp_beta = bf_(T * kGdpBeta);
+    if (!lean) { s.gdp_decay = bf_(T * kGdpVHeads); s.gdp_beta = bf_(T * kGdpBeta); }
     s.gdp_q_c = bf_(T * kGdpQ); s.gdp_k_c = bf_(T * kGdpK); s.gdp_v_c = bf_(T * kGdpV);
-    s.gdp_o = bf_(T * kGdpO); s.gdp_onorm = bf_(T * kGdpO);
-    s.dsa_fused = bf_(T * kDsaFusedRows);
+    if (!lean) s.gdp_o = bf_(T * kGdpO);
+    s.gdp_onorm = bf_(T * kGdpO);
+    // a prompt's F32 rows and scores have no buffers of their own.  The three updates lie in the fused GDP product (18528 bf16 a row, 9216
+    // F32 needed), which a call that splits its products never writes; the SSM's output takes the q rows once the convolution has read
+    // them.  A DSA block leaves all of the GDP part idle until its last product: the scores
+    s.p_mix = reinterpret_cast<float*>(s.gdp_fused); s.p_shared = s.p_mix + T * H; s.p_routed = s.p_shared + T * H;
+    s.p_gdp_o = reinterpret_cast<float*>(s.gdp_q);
+    s.p_scores = s.p_mix;
+    s.p_scores_floats = (size_t) (reinterpret_cast<uint8_t*>(s.gdp_onorm + T * kGdpO) - reinterpret_cast<uint8_t*>(s.gdp_fused)) / 4;
+    if (!lean) s.dsa_fused = bf_(T * kDsaFusedRows);
     s.dsa_q = bf_(T * kDsaQ); s.dsa_k = bf_(T * kDsaHeadDim); s.dsa_v = bf_(T * kDsaHeadDim);
-    s.idx_k = bf_(T * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_kn = bf_(T * kIdxDim); s.idx_qin = bf_(T * H);
+    s.idx_k = bf_(T * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_qin = bf_(T * H);
+    if (!lean) s.idx_kn = bf_(T * kIdxDim);
     s.idx_q = bf_(T * kIdxHeads * kIdxDim); s.dsa_o = bf_(T * kDsaQ);
-    s.idx_scores = c.take<float>((size_t) std::min(Tm, kIdxTile) * (size_t) ctx);
-    s.idx_topk_scratch = c.take<uint32_t>(2052 + 2 * (size_t) ctx + 64);   // UP 2052 + ctx, + the ordered emission's block counts
+    if (!lean) {
+        s.idx_scores = c.take<float>((size_t) std::min(Tm, kIdxTile) * (size_t) ctx);
+        s.idx_topk_scratch = c.take<uint32_t>(2052 + 2 * (size_t) ctx + 64);   // UP 2052 + ctx, + the ordered emission's block counts
+    }
     s.idx_topk = c.take<int32_t>(T * kIdxTopK);
     // split-KV partials: rows * heads * splits slots (32 splits for windows of <= 8 rows, 4 up to 16 rows)
     const size_t split_slots = std::max<size_t>({(size_t) std::min(Tm, 8) * kDsaHeads * 32, (size_t) std::min(Tm, 16) * kDsaHeads * 4,
                                                  (size_t) 64 * kDsaHeads});
-    s.attn_split_o = c.take<float>(split_slots * kDsaHeadDim);
-    s.attn_split_ml = c.take<float>(split_slots * 2);
+    if (!lean) {
+        s.attn_split_o = c.take<float>(split_slots * kDsaHeadDim);
+        s.attn_split_ml = c.take<float>(split_slots * 2);
+    }
     s.dense_inter = bf_(T * kDenseFF); s.shared_inter = bf_(T * kSharedFF);
     s.router_logits = c.take<float>(T * kExperts);
     s.topk_ids = c.take<int32_t>(T * kTopK); s.topk_wts = c.take<float>(T * kTopK);
@@ -1098,7 +1116,12 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
         s.w_decay = c.take<float>(Tw * kGdpVHeads); s.w_beta = c.take<float>(Tw * kGdpBeta);
         s.gdp_arrived = c.take<uint32_t>(kGdpVHeads);
     }
-    s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_res = bf_(T * H);
+    if (lean) s.p_decay = c.take<float>(T * (kGdpVHeads + kGdpBeta));
+    else {
+        s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_res = bf_(T * H);
+        s.p_decay = reinterpret_cast<float*>(s.mtp_concat);   // the drafter's input, idle in the trunk
+    }
+    s.p_beta = s.p_decay + T * kGdpVHeads;
     s.bytes = c.off;
 }
 }  // namespace
@@ -1153,8 +1176,16 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
     return true;
 }
 
-bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas) {
-    const size_t need = scratch_bytes(max_T, max_ctx);
+bool prompt_lean() { return g_act_f16 && nano_kv_f16() && f32_mid() && nano_linear_mode() != 0 && nano_q8x_on() && nano_prompt_wmma(); }
+
+size_t prompt_scratch_bytes(int max_T, int64_t max_ctx) {
+    Scratch s{};
+    carve(s, nullptr, max_T, max_ctx, 0, prompt_lean());
+    return s.bytes;
+}
+
+bool prompt_scratch_create(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas) {
+    const size_t need = prompt_scratch_bytes(max_T, max_ctx);
     if (base == nullptr || bytes < need) { err = "nano scratch: the given region is too small"; return false; }
     s = Scratch{};
     s.max_T = max_T;
@@ -1164,7 +1195,7 @@ bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t 
         err = "nano scratch: zeroing the given region failed";
         return false;
     }
-    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0);
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0, prompt_lean());
     s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
     if (blas != nullptr) {
         s.blas = blas;

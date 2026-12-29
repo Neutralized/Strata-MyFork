@@ -55,6 +55,12 @@ struct Scratch {
     uint16_t* latent_in;                  ///< [T][768]
     float* latent_accum;                  ///< [T][768] the ExpertRunner's output (ExpertCall::latent_out)
     uint16_t* latent_normed;              ///< [T][768]
+    /// Calls of more than 8 rows with F32 updates (a prompt): the three updates [T][3072], the SSM's output [T][1536], decay [T][24], beta [T][72]
+    float *p_mix, *p_shared, *p_routed, *p_gdp_o, *p_decay, *p_beta;
+    float* p_scores;                      ///< the prompt indexer's scores, as many rows a launch as fit; idle memory while a DSA block selects
+    size_t p_scores_floats;
+    uint16_t* wy;                         ///< the GDP's WY workspace
+    size_t wy_bytes;
     // MTP
     uint16_t *mtp_normed_h, *mtp_concat, *mtp_res;   ///< [T][3072], [T][6144], [T][3072]
 };
@@ -75,9 +81,14 @@ size_t widest_q8_weight(const LayerWeights& w);
 bool tight_buffers();   ///< STRATA_NANO_TIGHT_BUFFERS (default on)
 /// Allocates the scratch on the current device (and a BLAS handle unless `blas` is given).  False with `err`.
 bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0);
-/// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
-/// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.
-bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
+/// Every row of a prompt call goes through the fp16 / F32 path (STRATA_NANO_ACT_F16, _KV_F16, _F32_MID on matrix cores).  Its bf16 updates,
+/// the fused products, the 32-row selection, the window attention's partials and the MTP block's rows then have no writer and no reader.
+bool prompt_lean();
+/// The prompt path's scratch in caller-owned device memory (the loan from the expert cache, or its own): `bytes` must hold
+/// prompt_scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.  With prompt_lean() only what a prompt touches is
+/// there, the other pointers are null.
+size_t prompt_scratch_bytes(int max_T, int64_t max_ctx);
+bool prompt_scratch_create(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
 void scratch_destroy(Scratch& s);
 
 }  // namespace strata::nano
