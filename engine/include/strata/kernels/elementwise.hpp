@@ -148,7 +148,7 @@ void doorbell_plain_payload(bool on);
 /// finalizer - a plain sum missed a reordering, [3,7] -> [7,3], of the expert ids) in a per-ring slot modulo 4:
 /// seq[1 + 2 (r % 4)] is the tag, seq[2 + 2 (r % 4)] the checksum (a split verify publishes two rings before the host
 /// reads the first). The sequence word therefore needs 9 words of mapped host memory.  The two publish shapes
-/// differ (doorbell_publish / doorbell_publish_value publish the routing weights, doorbell_publish_res does not),
+/// differ (doorbell_publish, and doorbell_publish_value given a weights_out, publish the routing weights; the others do not),
 /// so the wait accepts either.  CUDA/HIP: always true (their ordering holds), so callers may skip the wait there.
 bool doorbell_payload_ready(const uint32_t* h_seq, const float* h_x, int64_t n, const int32_t* h_ids,
                             const float* h_weights, int64_t k, uint32_t want);
