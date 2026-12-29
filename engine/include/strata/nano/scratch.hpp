@@ -17,6 +17,7 @@ struct LayerWeights;
 
 struct Scratch {
     int max_T = 0;
+    int kv_T = 0;                         ///< rows of an mtp_block call at a host position that keeps only K, V and the indexer's keys (h_out null): at least max_T
     int64_t max_ctx = 0;
     void* blas = nullptr;                 ///< hipblasHandle_t (created by scratch_create, or the caller's); null when no product uses it
     bool owns_blas = false;
@@ -68,13 +69,14 @@ struct Scratch {
 /// A weight that does not fit `deq` is still multiplied, in slices or 6 rows at a time: slower, and the 6-row way quantizes the
 /// activations to Q8_1 as a window of up to 6 rows does, so its low bits differ from the wide product.
 /// STRATA_NANO_TIGHT_BUFFERS=0: always the largest.
-size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0);
+/// kv_T > max_T: the MTP block's K/V-only calls hold that many rows, everything else max_T.
+size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0, int kv_T = 0);
 /// The elements of the largest Q8_0 weight the MTP block `w` multiplies, for scratch_bytes / scratch_create on the current
 /// device; 0 (the trunk's largest) on a GPU whose GEMM needs converted activations beside the weight.
 size_t widest_q8_weight(const LayerWeights& w);
 bool tight_buffers();   ///< STRATA_NANO_TIGHT_BUFFERS (default on)
 /// Allocates the scratch on the current device (and a BLAS handle where a product may use one, unless `blas` is given).  False with `err`.
-bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0);
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0, int kv_T = 0);
 /// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
 /// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.
 bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
