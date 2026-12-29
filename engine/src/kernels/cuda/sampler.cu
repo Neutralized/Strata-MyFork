@@ -506,8 +506,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
 #endif
     int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    const float mx = sel_logit[0];               // the list is in selection order: its first is its largest, divided by the temperature too
     if (p.top_p < 1.0f) {
         for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
@@ -538,8 +537,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     // temperature, then one Philox draw
-    float smx = sel_logit[0] * inv_t;
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    const float smx = sel_logit[0] * inv_t;
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
     __syncwarp();
     double sum = 0.0;
@@ -988,8 +986,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     const int lane = (int) (threadIdx.x & 31);
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    const float mx = sel_logit[0];               // the list is in selection order: its first is its largest, divided by the temperature too
     if (p.top_p < 1.0f) {
         for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
@@ -1018,8 +1015,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
-    float smx = sel_logit[0] * inv_t;
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    const float smx = sel_logit[0] * inv_t;
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
     __syncwarp();
     double sum = 0.0;
