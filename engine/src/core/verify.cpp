@@ -7479,8 +7479,8 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
         err = "verify (nano): the session does not hold this stage's blocks";
         return false;
     }
-    if ((nano_replay_slot_ + 1) * strata::kernels::kWindowMaxT > NanoSeqState::kReplayRows) {
-        err = "verify (nano): the session has no replay rows for slot " + std::to_string(nano_replay_slot_);
+    if (nano_replay_slot_ >= ss.nano.replay_windows || max_t > ss.nano.replay_rows) {
+        err = "verify (nano): the session has no replay rows for slot " + std::to_string(nano_replay_slot_) + " with windows of " + std::to_string(max_t);
         return false;
     }
     for (int64_t l = lb_; l < le_; ++l) {
@@ -7537,7 +7537,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
     n->w = w;
     n->max_t = max_t;
     n->cap = max_t * kNanoK;
-    n->replay_row0 = nano_replay_slot_ * strata::kernels::kWindowMaxT;
+    n->replay_row0 = nano_replay_slot_ * ss.nano.replay_rows;
     if (const char* v = std::getenv("STRATA_NANO_SLOT0"); v != nullptr && v[0] == '1') n->replay_row0 = 0;   // debug
     auto dev = [&](size_t bytes, void** p) {
         if (cudaMalloc(p, bytes) != cudaSuccess) { *p = nullptr; return false; }

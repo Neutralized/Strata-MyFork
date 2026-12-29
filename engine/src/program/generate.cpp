@@ -8,6 +8,7 @@
 #include "strata/nano/shape.hpp"
 #include "strata/nano/state.hpp"
 #include "strata/nano/weights.hpp"
+#include "strata/nano/window_rows.hpp"
 #include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -7454,16 +7455,16 @@ int main(int argc, char** argv) {
     // The first holds the batch windows too (batch_max_t, known later: at most this); the second only the --spec rows.
     // STRATA_NANO_TIGHT_BUFFERS=0: priced for the widest window the build allows, whatever --spec is.
     constexpr int64_t kNanoGraphMib = 64;
+    const int nano_rows = strata::nano::window_rows(strata::nano::tight_buffers(), o.spec, o.batch);
+#if defined(STRATA_NANO)
+    strata::core::nano_set_replay(nano_rows, o.pipeline_windows > 0 ? 2 : 1);   // before the sessions are sized
+#endif
     auto nano_verifiers_mib = [&](bool head) -> int64_t {
         const int64_t cells = std::max<int64_t>(o.max_context, 1);
-        const bool tight = strata::nano::tight_buffers();
-        const int most = strata::kernels::kWindowMaxT, spec = std::clamp(o.spec, 1, most);
-        const int rows_a = !tight ? most
-                           : o.batch != 0 ? std::clamp(std::max(spec, std::max((int) strata::kernels::kVerifyNarrowT, o.batch)), 1, most) : spec;
         auto mib = [&](int rows) {
             return (int64_t) ((strata::core::Verifier::nano_device_bytes(rows, cells, head) + (1u << 20) - 1) >> 20) + kNanoGraphMib;
         };
-        return mib(rows_a) + (o.pipeline_windows > 0 ? mib(tight ? spec : most) : 0);
+        return mib(nano_rows) + (o.pipeline_windows > 0 ? mib(strata::nano::window_rows(strata::nano::tight_buffers(), o.spec, 0)) : 0);
     };
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
