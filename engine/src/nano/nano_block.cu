@@ -72,7 +72,9 @@ NanoLinBufs lin_bufs(Scratch& s) {
 /// NANO: the Q8_0 linears run on the Qwen4 kernels (nano_q8_linear); the F32 ones (router, the MTP indexer.proj) and
 /// anything those do not take stay on UP's nc_linear.  `q_src`: the input whose q8_1 blocks lin_xq holds (T <= 8), so
 /// several projections of one input quantize it once.  Valid because within one block call no buffer is rewritten
-/// after a linear has read it (each stage writes its input, then only reads it); a new Run starts empty.
+/// after a linear has read it (each stage writes its input, then only reads it); a new Run starts empty.  In a prompt's region
+/// (prompt_layout.hpp) a later input may lie where an earlier one was; only the last one is remembered, and inputs of one width that follow
+/// each other hold data together, so their places differ (the layout's test checks those pairs).
 struct Run {
     cudaStream_t st;
     Scratch& s;

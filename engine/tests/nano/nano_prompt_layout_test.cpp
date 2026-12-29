@@ -1,18 +1,19 @@
-// tests/nano/nano_prompt_layout_test.cpp - prompt_layout.hpp, CPU only: plays whole prompt walks on the layout and checks that every read
-// finds what the last write of that buffer left there.
+// tests/nano/nano_prompt_layout_test.cpp - prompt_layout.hpp, CPU only.
 //
-// The walks: a stage's blocks 0..13, 14..39 and 0..39 (one card), as one piece with and without the carried write, in two halves over
-// several sub-chunks, and several sub-chunks block by block (the staged K/V comes back for each).  The reads and writes below are taken from
-// nano_block.cu (block, block_mix, block_experts and the mixers) and prefill.cpp (nano_stage, finish_cb, kv_leave), not from the table
-// under test.  The drafter's prompt pass has a scratch and rows of its own; it reads nothing here.
+// The launches of a prompt walk, with what each reads, writes anew and adds to, are listed here from nano_block.cu, prefill.cpp and the
+// kernels, not from the table under test.  From them follow, whatever the placement:
+//   - the steps in which each buffer holds something: exactly the table's (so any step taken out of the table is noticed, or added to it);
+//   - the pairs of buffers that hold data together: each has a step in common in the table.
+// Then, over many chunks and contexts: no two buffers with a step in common overlap.  The rest: the scores' room, a walk's super-chunks,
+// the staging slots, and that no request lends more than the start.  The drafter's prompt pass has a scratch and rows of its own.
 #include "strata/nano/prompt_layout.hpp"
+#include "strata/program/split_ring.hpp"
 
 #include <cstdio>
-#include <initializer_list>
 #include <vector>
 
 namespace n = strata::nano;
-namespace p = strata::nano::prompt;
+using namespace strata::nano::prompt;
 
 static int g_fail = 0;
 #define CHECK(cond, ...)                                       \
@@ -25,207 +26,264 @@ static int g_fail = 0;
         }                                                      \
     } while (0)
 
-/// Who wrote each byte last (byte ranges cut at every buffer's ends).
-struct Memory {
-    const p::PromptLayout& l;
-    std::vector<size_t> cut;
-    std::vector<int> owner;
-    int bad = 0;
-    explicit Memory(const p::PromptLayout& lay) : l(lay) {
-        for (int i = 0; i < p::kPromptItems; ++i) { cut.push_back(l.at[(size_t) i]); cut.push_back(l.at[(size_t) i] + l.bytes[(size_t) i]); }
-        std::sort(cut.begin(), cut.end());
-        cut.erase(std::unique(cut.begin(), cut.end()), cut.end());
-        owner.assign(cut.size(), -1);
-    }
-    template <typename F> void each(int i, F&& f) {
-        for (size_t c = 0; c < cut.size(); ++c)
-            if (cut[c] >= l.at[(size_t) i] && cut[c] < l.at[(size_t) i] + l.bytes[(size_t) i]) f(owner[c]);
-    }
-    /// One launch: it reads `r` while it writes `w`, so a written buffer must not lie on a read one either.
-    void run(std::initializer_list<int> r, std::initializer_list<int> w) {
-        for (int i : r) check(i);
-        for (int i : w) { CHECK(l.bytes[(size_t) i] > 0, "buffer %d is written but not there", i); each(i, [&](int& o) { o = i; }); }
-        for (int i : r) check(i);
-        for (int i : w) check(i);   // two outputs of one launch
-    }
-    void check(int i) { each(i, [&](int& o) { if (o != i) ++bad; }); }
-};
+using Items = std::vector<int>;
+struct Launch { PromptStep step; Items reads, writes, adds; };   // writes: new contents; adds: the old ones stay
+struct Block { bool dsa; n::Ffn ffn; };
 
-enum class Left { Nothing, Mixer, Dense, Moe };   // the write a block leaves for the next one's first launch
-
+/// The launches of one stage call.
 struct Walk {
-    Memory& m;
-    bool staged, carry;
-    Left left = Left::Nothing;
+    bool staged = false, carry = false;   // carry: a block's last write of the streams is done by the next block's first launch
+    bool one_matrix = false;              // a DSA block's inputs come from one product, the indexer's head weights with them
+    std::vector<Launch> run;
+    Items left;
+    bool left_mixer = false;              // what is left is a mixer's update (the block had no FFN)
 
-    void read(std::initializer_list<int> w) {
-        if (left == Left::Mixer) m.run({p::kIMix}, w);
-        else if (left == Left::Dense) m.run({p::kIShared}, w);
-        else if (left == Left::Moe) m.run({p::kIRouted, p::kIShared}, w);
-        else m.run({}, w);
-        left = Left::Nothing;
+    void add(PromptStep s, Items r, Items w, Items a = {}) { run.push_back({s, std::move(r), std::move(w), std::move(a)}); }
+    void write(PromptStep s, Items what, bool mixer) {
+        if (carry) { left = std::move(what); left_mixer = mixer; }
+        else add(s, std::move(what), {});
     }
-    void write(Left what) {   // last_write: now, or left
-        left = what;
-        if (!carry) read({});
+    void stage_in() { if (staged) add(!left.empty() && left_mixer ? kSStageAfter0 : kSStage, {}, {kIStage}); }
+    void first(bool dsa, Items w) {
+        const bool after0 = !left.empty() && left_mixer;
+        add(dsa ? (after0 ? kSReadAfter0 : kSRead) : (after0 ? kGReadAfter0 : kGRead), left, std::move(w));
+        left.clear();
     }
-    void gdp(bool moe) {
-        if (moe) {
-            read({p::kGShortcut, p::kGNormed});
-            m.run({p::kGShortcut}, {p::kGRouterLogits});
-            m.run({p::kGRouterLogits}, {});
-            m.run({p::kGShortcut}, {p::kGDeq});
-            m.run({p::kGShortcut, p::kGDeq}, {p::kGF32});
-        } else read({p::kGNormed});
-        m.run({}, {p::kGDeq});
-        m.run({p::kGNormed, p::kGDeq}, {p::kGQ, p::kGK, p::kGV, p::kGGate, p::kGGates, p::kGF32});
-        m.run({p::kGQ, p::kGK, p::kGV}, {p::kGQc, p::kGKc, p::kGVc});
-        m.run({p::kGQc, p::kGKc, p::kGVc, p::kGGates}, {p::kGWy});
-        m.run({p::kGWy}, {p::kGO32});
-        m.run({p::kGO32, p::kGGate}, {p::kGONorm});
-        m.run({}, {p::kGDeq});
-        m.run({p::kGONorm, p::kGDeq}, {p::kIMix});
-    }
-    void dsa() {
-        read({p::kSShortcut, p::kSNormed});
-        m.run({p::kSShortcut}, {p::kSRouterLogits});
-        m.run({p::kSRouterLogits}, {});
-        m.run({p::kSShortcut}, {p::kSDeq});
-        m.run({p::kSShortcut, p::kSDeq}, {p::kSF32});
-        m.run({}, {p::kSDeq});
-        m.run({p::kSNormed, p::kSDeq}, {p::kSQ, p::kSK, p::kSV, p::kSIdxK, p::kSIdxW, p::kSF32});
-        m.run({p::kSK, p::kSV, p::kSIdxK}, {});
-        if (staged) m.check(p::kIStage);   // (the append adds rows to the staged ones)
-        m.run({}, {p::kSDeq});             // the head weights' own projection where the inputs are not one matrix
-        m.run({p::kSNormed, p::kSDeq}, {p::kSIdxW, p::kSF32});
-        m.run({p::kSNormed}, {p::kSQinRows});
-        m.run({}, {p::kSDeq});
-        m.run({p::kSQinRows, p::kSDeq}, {p::kSIdxQ, p::kSF32});
-        m.run({p::kSIdxQ, p::kSIdxW}, {p::kSScores});
-        m.run({p::kSScores, p::kSIdxQ, p::kSIdxW}, {p::kSTopk});   // the next rows' scores still read the queries
-        if (staged) m.check(p::kIStage);
-        m.run({p::kSQ, p::kSTopk}, {p::kSO});
-        if (staged) m.check(p::kIStage);
-        m.run({}, {p::kSDeq});
-        m.run({p::kSO, p::kSDeq}, {p::kIMix});
-    }
-    void ffn(int in, int deq, int f32, int inner) {   // up, down, for both kinds
-        m.run({p::kIMix}, {in});
-        m.run({}, {deq});
-        m.run({in, deq}, {f32});
-        m.run({f32}, {inner});
-        m.run({}, {deq});
-        m.run({inner, f32, deq}, {p::kIShared});   // (a tail's inner rows are in f32)
-    }
-    void back() { if (staged) m.check(p::kIStage); }
-    void experts(int deq) {
-        m.run({}, {p::kIInter});                   // the CPU share's rows
-        m.run({p::kIInter}, {p::kIParts});
-        m.run({p::kIParts}, {p::kIInter});         // a round's groups: other rows of parts stay
-        m.run({p::kIInter, p::kIParts}, {});
-        m.run({p::kIParts}, {p::kIAccum});
-        m.run({p::kIAccum}, {p::kILatentNorm});
-        m.run({}, {deq});
-        m.run({p::kILatentNorm, deq}, {p::kIRouted});
-    }
-    void stage_in() { if (staged) m.run({}, {p::kIStage}); }
-
-    void block(int l) {   // nano_stage's one-piece case, and one sub-chunk of a walk block by block
-        const bool d = n::is_dsa(l);
-        const n::Ffn f = n::ffn_of(l);
-        if (d) stage_in();
-        mixer(l);
-        if (f == n::Ffn::None) { m.check(p::kIMix); write(Left::Mixer); return; }
-        shared(d);
-        if (f == n::Ffn::Dense) { write(Left::Dense); return; }
-        if (d) back();
-        experts(d ? p::kSDeq : p::kGDeq);
-        write(Left::Moe);
-    }
-    void mixer(int l) { if (n::is_dsa(l)) dsa(); else gdp(n::has_moe(l)); }
-    void shared(bool d) {
-        if (d) ffn(p::kSFfnIn, p::kSDeq, p::kSF32, p::kSInner);
-        else ffn(p::kGFfnIn, p::kGDeq, p::kGF32, p::kGInner);
-    }
-    void halves(int l, int subs) {
-        const bool d = n::is_dsa(l);
-        if (d) stage_in();
-        for (int a = 0; a < subs; ++a) {
-            mixer(l);
-            shared(d);
-            write(Left::Dense);   // the shared expert's update alone, at once
+    void mixer(const Block& b) {
+        if (b.dsa) {
+            first(true, {kSNormed, kSShortcut});
+            add(kSRouter, {kSShortcut}, {kSRouterLogits});
+            add(kSRouter, {kSRouterLogits}, {});
+            add(kSLatent, {}, {kSDeq});
+            add(kSLatent, {kSShortcut, kSDeq}, {kSF32});
+            add(kSLatent, {kSF32}, {});
+            add(kSIn, {}, {kSDeq});
+            add(kSIn, {kSNormed, kSDeq}, {kSQ, kSK, kSV, kSIdxK, kSIdxW, kSF32});
+            add(kSIn, {kSF32}, {}, {kSQ, kSK, kSV, kSIdxK, kSIdxW});
+            add(kSPre, {kSK, kSV, kSIdxK}, {}, staged ? Items{kIStage} : Items{});
+            if (!one_matrix) {
+                add(kSQin, {}, {kSDeq});
+                add(kSQin, {kSNormed, kSDeq}, {kSIdxW, kSF32});
+                add(kSQin, {kSF32}, {}, {kSIdxW});
+            }
+            add(kSQin, {kSNormed}, {kSQinRows});
+            add(kSQuery, {}, {kSDeq});
+            add(kSQuery, {kSQinRows, kSDeq}, {kSIdxQ, kSF32});
+            add(kSQuery, {kSF32}, {}, {kSIdxQ});
+            add(kSScore, {}, {kSTopk});
+            for (int k = 0; k < 3; ++k) {
+                add(kSScore, {kSIdxQ, kSIdxW}, {kSScores});
+                add(kSScore, {kSScores}, {}, {kSTopk});
+            }
+            add(kSAttn, staged ? Items{kSQ, kSTopk, kIStage} : Items{kSQ, kSTopk}, {kSO});
+            add(kSOut, {}, {kSDeq});
+            add(kSOut, {kSO, kSDeq}, {kIMix});
+            return;
         }
-        if (d) back();
-        for (int a = 0; a < subs; ++a) {
-            experts(d ? p::kSDeq : p::kGDeq);
-            m.check(p::kIRouted);
+        if (b.ffn == n::Ffn::MoE) {
+            first(false, {kGNormed, kGShortcut});
+            add(kGRouter, {kGShortcut}, {kGRouterLogits});
+            add(kGRouter, {kGRouterLogits}, {});
+            add(kGLatent, {}, {kGDeq});
+            add(kGLatent, {kGShortcut, kGDeq}, {kGF32});
+            add(kGLatent, {kGF32}, {});
+        } else first(false, {kGNormed});
+        add(kGIn, {}, {kGDeq});
+        add(kGIn, {kGNormed, kGDeq}, {kGQ, kGK, kGV, kGGate, kGGates, kGF32});
+        add(kGIn, {kGF32}, {}, {kGQ, kGK, kGV, kGGate, kGGates});
+        add(kGConv, {kGQ}, {kGQc});
+        add(kGConv, {kGK}, {kGKc});
+        add(kGConv, {kGV}, {kGVc});
+        add(kGRec, {}, {kGO32});
+        for (int k = 0; k < 3; ++k) {
+            add(kGRec, {kGQc, kGKc, kGVc, kGGates}, {kGWy});
+            add(kGRec, {kGWy, kGVc, kGGates}, {}, {kGO32});
         }
+        add(kGNorm, {kGO32, kGGate}, {kGONorm});
+        add(kGOut, {}, {kGDeq});
+        add(kGOut, {kGONorm, kGDeq}, {kIMix});
+    }
+    void ffn(bool d) {
+        const int in = d ? kSFfnIn : kGFfnIn, deq = d ? kSDeq : kGDeq, f32 = d ? kSF32 : kGF32, inner = d ? kSInner : kGInner;
+        const PromptStep up = d ? kSUp : kGUp, down = d ? kSDown : kGDown;
+        add(d ? kSWrite : kGWrite, {kIMix}, {in});
+        add(up, {}, {deq, inner});
+        for (int k = 0; k < 3; ++k) {
+            add(up, {in, deq}, {f32});
+            add(up, {f32}, {}, {inner});
+        }
+        add(down, {f32}, {deq});                                        // (a tail's inner rows stay in f32)
+        add(down, {inner, f32, deq}, {kIShared});
+    }
+    void back() { if (staged) add(kSBack, {kIStage}, {}); }
+    void experts(bool d) {
+        add(kRunExperts, {}, {kIInter, kIParts});                       // the CPU share's rows
+        add(kRunExperts, {kIInter}, {}, {kIParts});
+        for (int k = 0; k < 3; ++k) {
+            add(kRunExperts, {}, {kIInter});
+            add(kRunExperts, {kIInter}, {}, {kIParts});
+        }
+        add(kCombine, {kIParts}, {kIAccum});
+        add(kRoutedNorm, {kIAccum}, {kILatentNorm});
+        add(d ? kSRoutedUp : kGRoutedUp, {}, {d ? kSDeq : kGDeq});
+        add(d ? kSRoutedUp : kGRoutedUp, {kILatentNorm, d ? kSDeq : kGDeq}, {kIRouted});
+    }
+    /// `halves`: every sub-chunk's mixer and shared expert, then every sub-chunk's experts; else block by block
+    void stage(const std::vector<Block>& blocks, int subs, bool halves, bool embeds) {
+        for (int a = 0; embeds && a < subs; ++a) {
+            add(kEmbed, {}, {kIEmb});
+            add(kEmbed, {kIEmb}, {});
+        }
+        for (const Block& b : blocks) {
+            const PromptStep adds = b.dsa ? kSAdd : kGAdd;
+            if (halves && b.ffn == n::Ffn::MoE) {
+                if (b.dsa) stage_in();
+                for (int a = 0; a < subs; ++a) {
+                    mixer(b);
+                    ffn(b.dsa);
+                    write(adds, {kIShared}, false);
+                }
+                if (b.dsa) back();
+                for (int a = 0; a < subs; ++a) {
+                    experts(b.dsa);
+                    write(kRoutedWrite, {kIRouted}, false);
+                }
+                continue;
+            }
+            for (int a = 0; a < subs; ++a) {
+                if (b.dsa) stage_in();
+                mixer(b);
+                if (b.ffn == n::Ffn::None) { write(b.dsa ? kSWrite : kGWrite, {kIMix}, true); continue; }
+                ffn(b.dsa);
+                if (b.ffn == n::Ffn::Dense) { write(adds, {kIShared}, false); continue; }
+                if (b.dsa) back();
+                experts(b.dsa);
+                write(kRoutedWrite, {kIRouted, kIShared}, false);
+            }
+        }
+        if (!left.empty()) add(left_mixer ? kGWrite : kRoutedWrite, left, {});   // the stage's last block writes its own
+        left.clear();
     }
 };
 
-static int play(const p::PromptLayout& l, const p::PromptNeed& need, int lo, int hi, int kind) {   // the reads that found something else
-    Memory m(l);
-    m.run({}, {p::kIAlways});
-    for (int calls = 0; calls < 2; ++calls) {   // a call after the last one of the same prompt
-        if (need.first) { m.run({}, {p::kIEmb}); m.check(p::kIEmb); }
-        Walk w{m, need.stage_bytes > 0, kind == 0};
-        for (int b = lo; b < hi; ++b) {
-            if (kind == 2 && n::has_moe(b)) w.halves(b, 3);
-            else for (int a = 0; a < (kind >= 2 ? 3 : 1); ++a) w.block(b);
+/// What the launches ask of the table: the steps of each buffer, and which buffers hold data together.
+struct Needs {
+    std::vector<uint64_t> live = std::vector<uint64_t>((size_t) kPromptItems, 0);
+    std::vector<std::vector<bool>> with = std::vector<std::vector<bool>>((size_t) kPromptItems, std::vector<bool>((size_t) kPromptItems, false));
+    void take(const std::vector<Launch>& run) {
+        struct Span { int item; size_t from, to; };
+        std::vector<Span> spans;
+        std::vector<int> cur((size_t) kPromptItems, -1);
+        for (size_t t = 0; t < run.size(); ++t) {
+            const auto use = [&](int i) {
+                CHECK(cur[(size_t) i] >= 0, "launch %zu reads buffer %d, which nothing wrote", t, i);
+                if (cur[(size_t) i] >= 0) spans[(size_t) cur[(size_t) i]].to = t;
+            };
+            for (int i : run[t].reads) use(i);
+            for (int i : run[t].adds) use(i);
+            for (int i : run[t].writes) { cur[(size_t) i] = (int) spans.size(); spans.push_back({i, t, t}); }
         }
-        w.read({});
+        std::vector<std::vector<int>> at(run.size());
+        for (const Span& s : spans)
+            for (size_t t = s.from; t <= s.to; ++t) { live[(size_t) s.item] |= step(run[t].step); at[t].push_back(s.item); }
+        for (const auto& together : at)
+            for (int a : together)
+                for (int b : together) if (a != b) with[(size_t) a][(size_t) b] = true;
     }
-    m.check(p::kIAlways);
-    return m.bad;
+};
+
+static bool separate(const PromptLayout& l, int a, int b) {
+    return l.at[(size_t) a] + l.bytes[(size_t) a] <= l.at[(size_t) b] || l.at[(size_t) b] + l.bytes[(size_t) b] <= l.at[(size_t) a];
 }
 
 int main() {
-    const int64_t chunks[] = {256, 512, 768, 1024, 1536, 2048, 2304, 2560, 3072, 3840, 4096, 5120, 6144, 8192};
-    const int64_t contexts[] = {8192, 32768, 131072, 200000, 262144, 327680, 1048576};
-    const int stages[][2] = {{0, 14}, {14, 40}, {0, 40}};
+    // ---- the table against the launches: the model's stages and every order of block kinds
+    std::vector<std::vector<Block>> stages;
+    for (const auto& s : {std::array<int, 2>{0, 14}, std::array<int, 2>{14, 40}, std::array<int, 2>{0, 40}, std::array<int, 2>{0, 1}}) {
+        stages.emplace_back();
+        for (int l = s[0]; l < s[1]; ++l) stages.back().push_back({n::is_dsa(l), n::ffn_of(l)});
+    }
+    const Block kinds[] = {{false, n::Ffn::None}, {false, n::Ffn::Dense}, {false, n::Ffn::MoE}, {true, n::Ffn::MoE}};
+    stages.emplace_back();
+    for (const Block& a : kinds)
+        for (const Block& b : kinds) { stages.back().push_back(a); stages.back().push_back(b); }
+    Needs needs;
+    for (const bool staged : {false, true})
+        for (const auto& blocks : stages)
+            for (int kind = 0; kind < 8; ++kind) {
+                Walk w;
+                w.one_matrix = kind >= 4;
+                w.staged = staged;
+                w.carry = kind % 4 == 0;
+                for (int call = 0; call < 2; ++call) w.stage(blocks, kind % 4 < 2 ? 1 : 3, kind % 4 == 2, true);
+                needs.take(w.run);
+            }
+    const auto table = prompt_items({4096, 327680, (size_t) 327680 * 1024, true});
+    int steps_seen = 0, pairs = 0;
+    for (int i = 0; i < kPromptItems; ++i) {
+        if (i == kIAlways) continue;
+        for (int k = 0; k < kPromptSteps; ++k) {
+            const bool holds = needs.live[(size_t) i] >> k & 1, listed = table[(size_t) i].live >> k & 1;
+            steps_seen += holds;
+            CHECK(!holds || listed, "buffer %d holds data in step %d, the table does not say so", i, k);
+            CHECK(holds || !listed, "buffer %d holds nothing in step %d, the table says so", i, k);
+        }
+        for (int j = i + 1; j < kPromptItems; ++j) {
+            if (!needs.with[(size_t) i][(size_t) j]) continue;
+            ++pairs;
+            CHECK((table[(size_t) i].live & table[(size_t) j].live) != 0, "buffers %d and %d hold data together, no step in common", i, j);
+        }
+    }
+    // Run::q_src (nano_block.cu) knows an input of up to 8 rows again by its address: inputs of one width in a row must differ in it
+    for (const auto& p : {std::array<int, 2>{kGShortcut, kGNormed}, std::array<int, 2>{kSShortcut, kSNormed}, std::array<int, 2>{kSNormed, kSQinRows}})
+        CHECK(needs.with[(size_t) p[0]][(size_t) p[1]], "inputs %d and %d may lie at one address", p[0], p[1]);
+    std::printf("%d live steps, %d pairs of buffers that hold data together\n", steps_seen, pairs);
+
+    // ---- the layouts
+    const int64_t chunks[] = {1, 8, 9, 100, 256, 300, 512, 768, 1000, 1024, 1536, 2048, 2304, 2560, 3072, 3328, 3840, 4096, 5120, 6144, 8192};
+    const int64_t contexts[] = {4096, 8192, 32768, 65536, 131072, 200000, 262144, 327680, 1048576};
     for (int64_t cells : contexts)
         for (int64_t T : chunks) {
             if (T > cells) continue;
-            for (int staged = 0; staged < 2; ++staged)
-                for (const auto& s : stages) {
-                    const p::PromptNeed need{T, cells, staged ? (size_t) cells * 1024 : 0, s[0] == 0};
-                    const p::PromptLayout l = p::prompt_layout(need);
-                    size_t sum = 0, most = 0;
-                    const auto items = p::prompt_items(need);
-                    for (int i = 0; i < p::kPromptItems; ++i) {
+            for (const bool staged : {false, true})
+                for (const bool first : {false, true}) {
+                    const PromptNeed need{T, cells, staged ? (size_t) cells * 1024 : 0, first};
+                    const PromptLayout l = prompt_layout(need);
+                    const auto items = prompt_items(need);
+                    size_t beside = 0;
+                    CHECK(l.total == prompt_region_bytes(need), "T %lld cells %lld: priced %zu, laid out %zu", (long long) T, (long long) cells,
+                          prompt_region_bytes(need), l.total);
+                    for (int i = 0; i < kPromptItems; ++i) {
                         CHECK(l.at[(size_t) i] % 256 == 0, "T %lld buffer %d is not 256-aligned", (long long) T, i);
                         CHECK(l.bytes[(size_t) i] >= items[(size_t) i].bytes, "T %lld buffer %d is too small", (long long) T, i);
                         CHECK(l.at[(size_t) i] + l.bytes[(size_t) i] <= l.total, "T %lld buffer %d leaves the region", (long long) T, i);
-                        sum += l.bytes[(size_t) i];
+                        if (i != kSScores && (items[(size_t) i].live & items[kSScores].live) != 0) beside += l.bytes[(size_t) i];
+                        for (int j = 0; j < i; ++j)
+                            CHECK(l.bytes[(size_t) i] == 0 || l.bytes[(size_t) j] == 0 || (items[(size_t) i].live & items[(size_t) j].live) == 0 || separate(l, i, j),
+                                  "T %lld cells %lld: buffers %d and %d lie on each other", (long long) T, (long long) cells, i, j);
                     }
-                    for (int k = 0; k < p::kPromptSteps; ++k) {
-                        size_t at = 0;
-                        for (const auto& it : items) if (it.live >> k & 1) at += it.bytes;
-                        most = std::max(most, at);
-                    }
-                    CHECK(l.total >= most && l.total < sum, "T %lld cells %lld: %zu bytes, the fullest step %zu", (long long) T, (long long) cells, l.total, most);
-                    CHECK(l.bytes[p::kSScores] / p::prompt_score_row(cells) >= 16, "T %lld cells %lld: fewer than 16 rows of scores", (long long) T, (long long) cells);
-                    for (int kind = 0; kind < 4; ++kind)
-                        CHECK(play(l, need, s[0], s[1], kind) == 0, "T %lld cells %lld staged %d blocks %d..%d walk %d: a read finds another buffer's rows",
-                              (long long) T, (long long) cells, staged, s[0], s[1] - 1, kind);
-                    if (cells == 327680 && s[0] == 0 && s[1] == 14 && staged == (T > 2048))
-                        std::printf("chunk %5lld: region %7.1f MiB (fullest step %7.1f, the buffers side by side %7.1f), scores %6.1f MiB\n", (long long) T,
-                                    l.total / 1048576.0, most / 1048576.0, sum / 1048576.0, l.bytes[p::kSScores] / 1048576.0);
+                    const size_t row = prompt_score_row(cells), whole = (size_t) T * row, scores = l.bytes[kSScores];
+                    CHECK(scores / row >= 16 && scores >= std::min(whole, kPromptScoreBytes), "T %lld cells %lld: %zu bytes of scores", (long long) T, (long long) cells, scores);
+                    CHECK(scores + beside <= l.total, "T %lld cells %lld: the scores and what lives beside them outgrow the region", (long long) T, (long long) cells);
+                    if (cells == 327680 && first && staged == (T > 2048) && T >= 256 && T % 256 == 0)
+                        std::printf("chunk %5lld: region %6.1f MiB, scores %6.1f, free beside the others then %6.1f\n", (long long) T, l.total / 1048576.0,
+                                    scores / 1048576.0, (l.total - beside) / 1048576.0);
                 }
         }
-    // a walk's super-chunks: they fit, there is no small tail, and room for just those rows (or for more) cuts the read the same way
+
+    // ---- a walk's super-chunks: they fit, there is no small tail, and room for just those rows (or for more) cuts the read the same way
     for (const int64_t target : {4096, 12288, 32768})
         for (int64_t t = 256; t <= 70000; t += t < 20000 ? 1 : 37) {
-            const int64_t cap = target + target / 4, S = p::prompt_super_chunk(t, cap, target, true);
+            const int64_t cap = target + target / 4, S = prompt_super_chunk(t, cap, target, true);
             CHECK(S > 0 && S <= cap && S <= t && (S == t || S % 256 == 0), "read of %lld: super-chunks of %lld", (long long) t, (long long) S);
             const int64_t steps = (t + S - 1) / S, tail = t - (steps - 1) * S;
             CHECK(steps == 1 || S - tail <= 256 * steps, "read of %lld: a last super-chunk of %lld behind ones of %lld", (long long) t, (long long) tail, (long long) S);
             const int64_t room = std::min(cap, (S + 255) / 256 * 256);
             for (const int64_t r : {room, (room + cap) / 2, cap})
-                CHECK(p::prompt_super_chunk(t, r, target, true) == S, "read of %lld: %lld rows of room change its super-chunks", (long long) t, (long long) r);
+                CHECK(prompt_super_chunk(t, r, target, true) == S, "read of %lld: %lld rows of room change its super-chunks", (long long) t, (long long) r);
         }
-    CHECK(p::prompt_super_chunk(16640, 15360, 12288, true) < p::prompt_super_chunk(12000, 15360, 12288, true), "a longer read may need fewer rows");
-    // the staging slots: enough for every layer once the loan is out, and one fewer is not (or the cap)
+    CHECK(prompt_super_chunk(16640, 15360, 12288, true) < prompt_super_chunk(12000, 15360, 12288, true), "a longer read may need fewer rows");
+    // ---- the staging slots: enough for every layer once the loan is out, and one fewer is not (or the cap)
     for (const int per_layer : {0, 1, 60, 250, 400, 511, 512})
         for (const int64_t front : {0, 40, 340, 900}) {
             const int64_t lo = 14, hi = 40, slots = per_layer * (hi - lo);
@@ -243,21 +301,49 @@ int main() {
                 return most;
             };
             for (const int cap : {16, 128, 512}) {
-                const int s = p::prompt_staging_slots(res.data(), lo, hi, cap, first);
+                const int s = prompt_staging_slots(res.data(), lo, hi, cap, first);
                 CHECK(s >= 16 && s <= cap, "%d staging slots", s);
                 CHECK(s == cap || missing(s) <= s, "%d staging slots, a layer misses %d", s, missing(s));
                 CHECK(s == 16 || missing(s - 1) > s - 1, "%d staging slots, %d would do", s, s - 1);
             }
         }
-    // the check itself: buffers of steps that follow each other, laid on one place, must be found
-    const p::PromptNeed need{4096, 327680, (size_t) 327680 * 1024, true};
-    const int wrong[][2] = {{p::kIShared, p::kIInter}, {p::kIStage, p::kSTopk}, {p::kIRouted, p::kSNormed}, {p::kIRouted, p::kIStage}, {p::kGGate, p::kGWy}, {p::kIMix, p::kSShortcut}};
-    for (const auto& w : wrong) {
-        p::PromptLayout l = p::prompt_layout(need);
-        l.at[(size_t) w[1]] = l.at[(size_t) w[0]];
-        int bad = 0;
-        for (int kind = 0; kind < 4; ++kind) bad += play(l, need, 0, 40, kind);
-        CHECK(bad > 0, "buffer %d on buffer %d's place goes unnoticed", w[1], w[0]);
+    // ---- no request lends more than the start: one card and both cards of a split, every chunk (also off the grid) and super-chunk
+    constexpr uint64_t kSlot = 3342336;
+    for (const auto& c : {std::array<int64_t, 4>{0, 40, 13800, 4096}, std::array<int64_t, 4>{0, 14, 3766, 4096}, std::array<int64_t, 4>{14, 40, 2129, 4096},
+                          std::array<int64_t, 4>{0, 40, 13800, 8192}, std::array<int64_t, 4>{0, 40, 9000, 3840}, std::array<int64_t, 4>{0, 40, 9000, 1000}}) {
+        const int64_t lo = c[0], hi = c[1], slots = c[2], chunk = c[3], planned = std::max<int64_t>(15360, chunk);
+        std::vector<int32_t> res((size_t) (n::kLayers * n::kExperts), -1);
+        for (int64_t s = 0; s < slots; ++s) res[(size_t) ((lo + s % (hi - lo)) * n::kExperts + s / (hi - lo))] = (int32_t) s;   // (fewer than 512 a layer)
+        for (const int64_t cells : {65536, 131072, 327680}) {
+            const auto front = [&](int64_t T, int64_t rows) {
+                const int64_t g = prompt_grid(T);
+                PromptLoan p;
+                p.need = {g, cells, g > 2048 ? (size_t) cells * 1024 : 0, lo == 0};
+                p.T = T;
+                p.rows = rows;
+                p.last = hi == n::kLayers;
+                uint64_t b = 0;
+                prompt_buffers(p, [&](PromptBuf, size_t bytes) { b += (bytes + 255) / 256 * 256; });
+                return b;
+            };
+            const auto lent = [&](uint64_t f, int cap) {
+                const auto k = [&](int s) { return strata::program::split_lend_slots(slots, slots * (int64_t) kSlot, nullptr, kSlot, f + (uint64_t) s * kSlot); };
+                return k(prompt_staging_slots(res.data(), lo, hi, cap, [&](int s) { return slots - k(s); }));
+            };
+            const int cap = chunk < 4096 ? 128 : 512;
+            const int64_t start = lent(prompt_start_front(chunk, [&](int64_t T) { return front(T, planned); }), cap), plain = lent(front(chunk, planned), cap);
+            int64_t most = 0, over = 0;
+            for (int64_t T = 1; T <= chunk; T += T % 256 == 0 || T == chunk ? 1 : std::min<int64_t>(chunk - T, 255 - T % 256 + (T % 256 == 255)))
+                for (const int64_t rows : {T, std::max(T, planned / 2), planned}) {
+                    const int64_t k = lent(front(T, rows), cap);
+                    most = std::max(most, k);
+                    over += k > plain;
+                    CHECK(k <= start, "%lld slots, chunk %lld, %lld rows: a request lends %lld slots, the start %lld", (long long) slots, (long long) T, (long long) rows, (long long) k, (long long) start);
+                }
+            if (cells == 327680)
+                std::printf("blocks %lld..%lld, %lld slots, --prefill %lld: the start lends %lld, the largest request %lld (its own chunk alone %lld; %lld cases above that)\n",
+                            (long long) lo, (long long) hi - 1, (long long) slots, (long long) chunk, (long long) start, (long long) most, (long long) plain, (long long) over);
+        }
     }
     std::printf(g_fail ? "%d checks failed\n" : "prompt layout: all checks pass\n", g_fail);
     return g_fail ? 1 : 0;

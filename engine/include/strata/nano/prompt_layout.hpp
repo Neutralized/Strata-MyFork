@@ -15,6 +15,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/nano/layer_table.hpp"
 #include "strata/nano/shape.hpp"
+#include "strata/nano/state.hpp"
 #include "strata/nano/weights.hpp"
 
 #include <algorithm>
@@ -65,9 +66,9 @@ constexpr size_t prompt_f32_floats(int64_t T) { return std::max((size_t) std::mi
 inline constexpr size_t kPromptGdpWeight = (size_t) kGdpFusedRows * kHidden;
 inline constexpr size_t kPromptDsaWeight = (size_t) std::max<int>(kDsaFusedRows, kSharedFF) * kHidden;
 constexpr size_t prompt_wy_bytes(int64_t T) { return std::max(kPromptGdpWeight * 2, (size_t) T * 4 * (kDenseFF + kHidden)); }
-/// The indexer's scores of 16 rows must fit (one launch's least); more rows a launch are faster up to about this size, and the layout
-/// gives them whatever else is idle then
-inline constexpr size_t kPromptScoreBytes = (size_t) 64 << 20;
+/// The least room of the indexer's scores where a call has so many (and always 16 rows, one launch's least): the region grows for it.
+/// Above it they get what is free in the region while they are alive (prompt_layout): more rows a launch are fewer launches
+inline constexpr size_t kPromptScoreBytes = (size_t) 128 << 20;
 constexpr size_t prompt_score_row(int64_t cells) { return (size_t) ((cells + 63) / 64 * 64) * 4; }
 
 constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& n) {
@@ -131,8 +132,7 @@ struct PromptLayout {
 };
 
 /// The biggest first, each at the lowest place that is free during all of its steps.  Then the scores take the whole gap they lie in.
-constexpr PromptLayout prompt_layout(const PromptNeed& n) {
-    const std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
+constexpr PromptLayout prompt_place(const std::array<PromptBuffer, kPromptItems>& item) {
     PromptLayout l;
     std::array<int, kPromptItems> order{};
     for (int i = 0; i < kPromptItems; ++i) {
@@ -141,7 +141,6 @@ constexpr PromptLayout prompt_layout(const PromptNeed& n) {
         for (; k > 0 && l.bytes[(size_t) order[(size_t) k - 1]] < l.bytes[(size_t) i]; --k) order[(size_t) k] = order[(size_t) k - 1];
         order[(size_t) k] = i;
     }
-    // the first gap of `need` bytes from `at` on beside the first `placed` buffers of `order` that live in one of `live`'s steps
     const auto shares = [&](int a, int b) { return a != b && l.bytes[(size_t) a] != 0 && (item[(size_t) a].live & item[(size_t) b].live) != 0; };
     for (int o = 0; o < kPromptItems; ++o) {
         const int i = order[(size_t) o];
@@ -168,6 +167,73 @@ constexpr PromptLayout prompt_layout(const PromptNeed& n) {
     l.at[kSScores] = lo;
     l.bytes[kSScores] = hi - lo;
     return l;
+}
+
+/// The region's bytes: with the scores' least.
+constexpr size_t prompt_region_bytes(const PromptNeed& n) { return prompt_place(prompt_items(n)).total; }
+
+/// The layout: a region of prompt_region_bytes, in which the scores are as large as the buffers alive beside them allow (the total less those,
+/// at most the whole call's scores, in 1 MiB steps: the biggest that still finds a place).
+constexpr PromptLayout prompt_layout(const PromptNeed& n) {
+    std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
+    const PromptLayout least = prompt_place(item);
+    size_t beside = 0;
+    for (int i = 0; i < kPromptItems; ++i)
+        if (i != kSScores && (item[(size_t) i].live & item[kSScores].live) != 0) beside += least.bytes[(size_t) i];
+    for (size_t want = std::min(least.total - beside, (size_t) n.T * prompt_score_row(n.cells)); want > least.bytes[kSScores];
+         want -= std::min(want, (size_t) 1 << 20)) {
+        item[kSScores].bytes = want;
+        PromptLayout l = prompt_place(item);
+        if (l.total > least.total) continue;
+        l.total = least.total;
+        return l;
+    }
+    return least;
+}
+
+/// The device buffers of a stage's prompt path in front of its staging slots, in the loan's order: take(which, bytes) for each.  The loan's
+/// price, its first carve and a new one all read this one list.
+/// (With `lean` the embedding rows, the experts' rows and the staged K/V take turns with the blocks' working memory in kNbScratch.)
+enum PromptBuf { kNbScratch, kNbStreams, kNbEmb, kNbH, kNbParts, kNbInter, kNbGptr, kNbGstart, kNbEtok, kNbEdst, kNbGcount, kNbLat, kNbIds, kNbWts, kNbKvStage, kNbCount };
+inline constexpr int kPromptMaxRounds = 64;                                      ///< the rounds a layer's streamed experts may take
+inline constexpr size_t kPromptCountBytes = ((size_t) kPromptMaxRounds + 1) * 4;
+struct PromptLoan {
+    PromptNeed need;               ///< the region's (its T may be above the chunk's)
+    int64_t T = 0, rows = 0;       ///< the chunk; the rows of a super-chunk
+    bool last = false;             ///< the stage reads the head
+    bool lean = true;              ///< prompt_lean(); else scratch_bytes is the old scratch's
+    size_t scratch_bytes = 0;
+    size_t stage_bytes = 0;        ///< a staging pool of its own beside the region
+};
+template <typename F>
+constexpr void prompt_buffers(const PromptLoan& p, F&& take) {
+    const size_t T = (size_t) p.T, ent = T * kTopK, grp = ent + kExperts + 1, R = (size_t) p.rows;
+    take(kNbScratch, p.lean ? prompt_region_bytes(p.need) : p.scratch_bytes);
+    take(kNbStreams, R * kHandoffFloatsPerToken * 4);                      // a layer-major super-chunk's rows (or a chunk's)
+    if (p.need.first && !p.lean) take(kNbEmb, T * kHidden * 2);
+    if (p.last || !p.lean) take(kNbH, R * kHidden * 2);                    // the final h: the last stage (a walk of bf16 updates parks rows there)
+    if (!p.lean) { take(kNbParts, ent * kLatent * 4); take(kNbInter, ent * kExpertFF * 2); }
+    take(kNbGptr, grp * 8);
+    take(kNbGstart, (grp + 1) * 4);
+    take(kNbEtok, ent * 4);
+    take(kNbEdst, ent * 4);
+    take(kNbGcount, kPromptCountBytes);
+    take(kNbLat, R * kLatent * 2);                                         // the two-half walk: latents, routing
+    take(kNbIds, R * kTopK * 4);
+    take(kNbWts, R * kTopK * 4);
+    if (p.stage_bytes > 0) take(kNbKvStage, p.stage_bytes);                // KV streaming: one DSA layer's staging pool (take_stage)
+}
+
+/// Chunks are laid out on this grid, a chunk between two steps like the next one.
+constexpr int64_t prompt_grid(int64_t chunk) { return (std::max<int64_t>(chunk, 1) + 255) / 256 * 256; }
+/// What the start's loan holds in front of its staging slots: the most `front(chunk)` of any chunk a request may be read in, up to the
+/// start's own.  The region does not grow evenly (3,840 rows need more than 4,096), so a request could else lend a few slots more than the
+/// start, and those slots' experts have no copy in RAM.
+template <typename Front>
+constexpr uint64_t prompt_start_front(int64_t chunk, Front&& front) {
+    uint64_t most = front(chunk);
+    for (int64_t c = 256; c < prompt_grid(chunk); c += 256) most = std::max(most, front(c));
+    return most;
 }
 
 /// The staging slots a stage's prompt path needs, at most `cap` and at least 16: the most experts any of its layers [lo, hi) misses once the

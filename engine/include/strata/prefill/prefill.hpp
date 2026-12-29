@@ -99,7 +99,8 @@ public:
     /// least so many wide rows, for the request's other reads in the same loan (nano_read_rows of each).
     static void set_nano_request_rows(int64_t tokens, int64_t rows = 0);
     /// NANO: stage `ss` borrows from `cache`; `host_res` is the live table of the cache slot of every (layer, expert).  From then on
-    /// bytes_needed prices the staging slots by the experts its layers really miss.  At the start, before anything sizes a loan.
+    /// bytes_needed prices the staging slots by the experts its layers really miss.  At the start, before a loan or the RAM copies of the
+    /// lent experts are sized; calls before it (the caches' own sizing) count the most staging slots there can be.
     static void set_nano_lender(const core::SessionState& ss, const core::ExpertCache& cache, const int32_t* host_res);
     /// NANO: the wide rows a read of `tokens` tokens in chunks of `chunk` needs.
     static int64_t nano_read_rows(int64_t tokens, int64_t chunk);
