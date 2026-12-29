@@ -95,4 +95,21 @@ void nano_expert_plan(const int32_t* ids, int T, int k, int n_expert, const uint
 /// rounded products into a zeroed row, in arbitrary order).
 void nano_expert_combine(const float* parts, const float* weights, float* out, int T, int k, int n_out, void* stream);
 
+/// Where T tokens' unweighted rows [T * k][n_out] are.  flag == nullptr: all in `rows`.  Else, as wait_handoff_rows: the rows listed in
+/// hit_rows[0, *count) in `rows` (the card's), the others in cpu_rows (mapped) once *flag >= value; a wait that gives up sets *err = 1.
+struct NanoExpertRows {
+    const float* rows = nullptr;
+    const float* cpu_rows = nullptr;
+    const int32_t* hit_rows = nullptr;
+    const int32_t* count = nullptr;
+    const uint32_t* flag = nullptr;
+    uint32_t value = 0;
+    uint32_t* err = nullptr;
+};
+/// The wait, nano_expert_combine and the sum's RMS norm (nc_rmsnorm_f32_to_bf16 with the weights norm_w, bf16 [n_out]) in one launch, the
+/// same bits: normed [T][n_out] in the activations' 16-bit format, and the sum itself into `sum` [T][n_out] unless that is null.
+/// false: nothing was launched (only the model's k and n_out are compiled, and the rows must lie on 16 bytes).
+bool nano_expert_combine_norm(const NanoExpertRows& from, const float* weights, const uint16_t* norm_w, uint16_t* normed, float* sum, int T,
+                              int k, int n_out, float eps, void* stream);
+
 }  // namespace strata::kernels

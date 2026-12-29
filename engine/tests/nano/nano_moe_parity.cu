@@ -3,6 +3,8 @@
 //   inner:    the shared expert's and the dense layer's inner rows as F32 and as fp16, both against F64
 // and its part "decsig": what a window's MoE block and the host tell each other
 //   doorbell: the ring's number stored against counted up in host memory, in a captured graph that rings and waits as a window does
+//   sum:      the wait for the pool's rows, the weighted sum and its norm in one launch against the three; no, some and all rows from the
+//             card, a flag that comes late and one that never comes (each of these waits ends after 1.2 s on Windows)
 #include "nano_kernels.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/nano_experts.hpp"
@@ -251,6 +253,83 @@ void doorbell() {
         release();
     }
 }
+
+// ---- the experts' rows -> their weighted sum -> its norm
+void sum_norm() {
+    using bf = __nv_bfloat16;
+    const bool act0 = g_act_f16;
+    size_t diff = 0, cases = 0, late = 0, lates = 0;
+    std::string times;
+    for (int act = 0; act < 2; ++act) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 16}) for (int hits = 0; hits < 5; ++hits) {
+        // hits 0: none, 1: about half, 2: all, 3: the first token's only, 4: as 1, the list in another order and with rows of other tokens
+        g_act_f16 = act != 0;
+        const int ne = T * K;
+        const auto cpu = gen((size_t) ne * IO, 1.0f, kind);
+        auto y = mapped<float>((size_t) ne * IO); std::memcpy(y.h, cpu.data(), cpu.size() * 4);
+        std::vector<int32_t> list;
+        for (int i = 0; i < ne; ++i) if (hits == 2 || (hits == 3 && i < K) || (hits % 3 == 1 && rng() % 2)) list.push_back(i);
+        if (hits == 4) std::shuffle(list.begin(), list.end(), rng);
+        const int32_t n = (int32_t) list.size(); list.resize((size_t) ne, 0);
+        const int32_t *dst = up(list), *cnt = up(std::vector<int32_t>{n});
+        const float *hr = up(gen((size_t) ne * IO, 1.0f, kind)), *w = up(gen((size_t) ne, 0.4f, kind == 3 ? 2 : kind));
+        const uint16_t* nw = up(to16(gen(IO, 1.0f), false));
+        float *parts = (float*) alloc((size_t) ne * IO * 4), *sum = (float*) alloc((size_t) T * IO * 4);
+        uint16_t* o = (uint16_t*) alloc((size_t) T * IO * 2);
+        auto flag = mapped<uint32_t>(16), err = mapped<uint32_t>(16);
+        flag.h[0] = 7; fence();
+        const Go old = [&] {
+            sk::wait_handoff_rows(flag.d, 7, err.d, parts, y.d, hr, ne, IO, dst, cnt, st);
+            sk::nano_expert_combine(parts, w, sum, T, K, IO, st);
+            nc_rmsnorm_f32_to_bf16(sum, (const bf*) nw, (bf*) o, T, IO, kRmsEps, st, nullptr);
+        };
+        const auto joined = [&](float* s) { return [&, s] { bad += !sk::nano_expert_combine_norm({hr, y.d, dst, cnt, flag.d, 7, err.d}, w, nw, o, s, T, K, IO, kRmsEps, st); }; };
+        const Out on{o, (size_t) T * IO * 2, act ? HALF : BF16}, os{sum, (size_t) T * IO * 4, F32};
+        const auto a = run({on, os}, old), an = std::vector<uint8_t>(a.begin(), a.begin() + (long) on.bytes);
+        diff += differ(a, run({on, os}, joined(sum))) + differ(an, run({on}, joined(nullptr))); cases += 2;
+        // the pool's rows and the flag only once the kernel waits: what it reads must be what was written before the flag
+        if (kind == 0) for (int i = 0; i < (T <= 3 ? 40 : 8); ++i) {
+            std::fill(y.h, y.h + (size_t) ne * IO, 1e9f + (float) i); *(volatile uint32_t*) flag.h = 6; fence();
+            CK(cudaMemsetAsync(o, 0xAB, on.bytes, st));
+            joined(nullptr)(); (void) cudaStreamQuery(st);
+            const double t = clock_s(); while (clock_s() - t < 1e-4 * (1 + i % 4)) strata_cpu_pause();
+            std::memcpy(y.h, cpu.data(), cpu.size() * 4); fence(); *(volatile uint32_t*) flag.h = 7;
+            late += differ(an, result({on})) != 0; ++lates;
+        }
+        if (err.h[0] != 0) { std::printf("decsig sum: a wait gave up although its flag was there\n"); ++bad; }
+        if (kind == 0 && act && T <= 3 && hits < 3) { char b[96]; const double t0 = us(old), t1 = us(joined(nullptr)); std::snprintf(b, sizeof b, "  T%d %s %.1f -> %.1f", T, hits == 0 ? "no hits" : hits == 1 ? "some" : "all", t0, t1); times += b; }
+        // the flag never comes: both take the rows as they are and say so
+        if (kind == 0 && act && T == 2) {
+            *(volatile uint32_t*) flag.h = 6; fence();
+            const auto b0 = run({on, os}, old); const uint32_t e0 = err.h[0]; err.h[0] = 0; fence();
+            const auto b1 = run({on, os}, joined(sum)); const uint32_t e1 = err.h[0];
+            const size_t d = differ(b0, b1); const uint32_t want = hits == 2 ? 0u : 1u;
+            std::printf("decsig sum, no flag, hits %d: gave up %u and %u (want %u), %zu differing bytes\n", hits, e0, e1, want, d);
+            bad += d != 0 || e0 != want || e1 != want;
+        }
+        release();
+    }
+    for (int act = 0; act < 2; ++act) for (int kind = 0; kind < 4; ++kind) for (int T : {1, 2, 3, 8, 300}) {   // the drafter's: every row on the card
+        g_act_f16 = act != 0;
+        const float *hr = up(gen((size_t) T * K * IO, 1.0f, kind)), *w = up(gen((size_t) T * K, 0.4f, kind == 3 ? 2 : kind));
+        const uint16_t* nw = up(to16(gen(IO, 1.0f), false));
+        float* sum = (float*) alloc((size_t) T * IO * 4); uint16_t* o = (uint16_t*) alloc((size_t) T * IO * 2);
+        const Go old = [&] { sk::nano_expert_combine(hr, w, sum, T, K, IO, st); nc_rmsnorm_f32_to_bf16(sum, (const bf*) nw, (bf*) o, T, IO, kRmsEps, st, nullptr); };
+        const Go now = [&] { bad += !sk::nano_expert_combine_norm({hr}, w, nw, o, nullptr, T, K, IO, kRmsEps, st); };
+        const Out on{o, (size_t) T * IO * 2, act ? HALF : BF16};
+        diff += differ(run({on}, old), run({on}, now)); ++cases;
+        if (kind == 0 && act && T <= 3) { char b[96]; const double t0 = us(old), t1 = us(now); std::snprintf(b, sizeof b, "  drafter T%d %.1f -> %.1f", T, t0, t1); times += b; }
+        release();
+    }
+    {   // refused, nothing launched: another k, another width, rows off 16 bytes
+        const float* x = (const float*) alloc(4096); uint16_t* o = (uint16_t*) alloc(2 * IO);
+        bad += sk::nano_expert_combine_norm({x}, x, o, o, nullptr, 1, K - 1, IO, kRmsEps, st) || sk::nano_expert_combine_norm({x}, x, o, o, nullptr, 1, K, IO - 256, kRmsEps, st) ||
+               sk::nano_expert_combine_norm({x + 1}, x, o, o, nullptr, 1, K, IO, kRmsEps, st);
+        release();
+    }
+    g_act_f16 = act0;
+    bad += diff != 0 || late != 0;
+    std::printf("decsig sum and norm: %zu cases, %zu differing bytes; flag raised late: %zu of %zu wrong; us%s\n", cases, diff, late, lates, times.c_str());
+}
 }  // namespace
 
 /// 0: every check passed.  The current device.
@@ -264,6 +343,7 @@ int nano_moe_parity() {
 int nano_decsig_parity() {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     doorbell();
+    sum_norm();
     CK(cudaStreamDestroy(st));
     return bad;
 }

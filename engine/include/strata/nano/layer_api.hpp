@@ -117,6 +117,12 @@ struct ExpertCall {
     const float* weights = nullptr;        ///< [T][10] sigmoid scores (no bias), normalized, * 3.16
     float* latent_out = nullptr;           ///< F32 [T][768]: sum_k weights * expert_k(latent_in), written by `finish`
     void* stream = nullptr;
+    /// Optional (normed null: not offered): what the block does with latent_out next, its RMS norm with the weights norm_w into normed
+    /// [T][768].  A runner that does this itself, in begin or finish, sets *normed_done and may leave latent_out alone.
+    const uint16_t* norm_w = nullptr;
+    uint16_t* normed = nullptr;
+    float norm_eps = 0.0f;
+    bool* normed_done = nullptr;
 };
 
 /// The machinery's side of the MoE.  `begin` is enqueued right after the router (before the mixer): publish misses to

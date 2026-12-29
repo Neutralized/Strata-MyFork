@@ -7362,7 +7362,13 @@ struct Verifier::NanoWin {
         if (!known) { err = "verify (nano): no kernel for expert blobs with the down weights by neuron"; return false; }
         // 3. the CPU's rows (the GPU's own rows dst[0, counts[1]) zeroed), then the GPU's rows added (0 + hit: exact)
         wstamp_tag(114, (cudaStream_t) st);
-        if (fuse) {   // one launch; tag 115 then ends the wait and the rows together
+        const bool joined = fuse && c.normed != nullptr &&   // with the weighted sum and its norm in one launch; tag 115 then ends them all
+            nano_expert_combine_norm({n.hits, n.y_m, n.dst_d, n.counts_d + 1, n.v->m_flag_, ring, n.werr_m + 2}, c.weights, c.norm_w, c.normed,
+                                     nano_trace_on() ? c.latent_out : nullptr, c.T, kNanoK, (int) kNanoIo, c.norm_eps, st);
+        if (joined) {
+            *c.normed_done = true;
+            wstamp_tag(115, (cudaStream_t) st);
+        } else if (fuse) {   // one launch; tag 115 then ends the wait and the rows together
             wait_handoff_rows(n.v->m_flag_, ring, n.werr_m + 2, n.parts, n.y_m, n.hits, ne, kNanoIo, n.dst_d, n.counts_d + 1, st);
             wstamp_tag(115, (cudaStream_t) st);
         } else {
@@ -7371,7 +7377,7 @@ struct Verifier::NanoWin {
             copy_rows_from_mapped(n.parts, n.y_m, ne, kNanoIo, n.dst_d, n.counts_d + 1, st);
             moe_hit_add(n.parts, n.hits, n.dst_d, n.counts_d + 1, ne, kNanoIo, st);
         }
-        nano_expert_combine(n.parts, c.weights, c.latent_out, c.T, kNanoK, (int) kNanoIo, st);
+        if (!joined) nano_expert_combine(n.parts, c.weights, c.latent_out, c.T, kNanoK, (int) kNanoIo, st);
         wstamp_tag(116, (cudaStream_t) st);
         if (nano_trace_on()) count_nonfinite_rows((const float*) c.latent_out, c.T, kNanoIo, n.nf_m + (64 + c.layer) * 16, st);
         const cudaError_t le = cudaGetLastError();

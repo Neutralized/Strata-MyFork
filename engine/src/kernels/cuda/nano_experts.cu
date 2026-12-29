@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "strata/kernels/dp4a.hpp"
 #include "strata/nano/f32_mid.hpp"
 #include "lane_ops.cuh"
 
@@ -946,6 +947,108 @@ __global__ void __launch_bounds__(256) nano_combine4_kernel(const float4* __rest
     out[(int64_t) t * n4 + c] = s;
 }
 
+// ---- the wait for the pool's rows, the weighted sum and its RMS norm in one launch
+struct NxSumNorm {
+    NanoExpertRows from;
+    const float* weights;
+    const uint16_t* norm_w;
+    uint16_t* normed;
+    float* sum;
+    int n_out;
+    float eps;
+};
+__device__ __forceinline__ void nx_wait(const volatile uint32_t* flag, uint32_t value, volatile uint32_t* err) {   // verify_kernels.cu bounded_wait
+#if defined(__HIPCC__) && defined(_WIN32)
+    constexpr unsigned long long kCapTicks = 120'000'000ull;   // 1.2 s, a tick is 10 ns
+    const unsigned long long t0 = wall_clock64();
+#endif
+    while (*lanes::global_mem(flag) < value) {
+        strata_spin_pause();
+#if defined(__HIPCC__) && defined(_WIN32)
+        if (wall_clock64() - t0 > kCapTicks) {
+            *lanes::global_mem(err) = 1u;
+            break;
+        }
+#endif
+    }
+    __threadfence_system();
+}
+// s + v * w, the product and the sum each rounded: nano_combine4_kernel's step
+__device__ __forceinline__ void nx_add_scaled(float4& s, const float4& v, float w) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+    s.x = s.x + v.x * w; s.y = s.y + v.y * w; s.z = s.z + v.z * w; s.w = s.w + v.w * w;
+#else
+    s.x += __fmul_rn(v.x, w); s.y += __fmul_rn(v.y, w); s.z += __fmul_rn(v.z, w); s.w += __fmul_rn(v.w, w);
+#endif
+}
+__device__ __forceinline__ float nx_mean(float total, int n) {   // a division, as k_rmsnorm_tmpl's
+#if defined(__HIPCC__)
+#pragma clang fp reciprocal(off)
+#endif
+    return total / (float) n;
+}
+// block = token, KT rows of N values.  The first N / 4 threads add up four values each, nano_combine4_kernel's sums (they start at +0, so a
+// row's -0 needs no 0 + v first), and leave them in local memory; then every thread takes the values thread + 256 j, as k_rmsnorm_tmpl adds
+// their squares up.
+template <int KT, int N, bool WAIT, bool H16>
+__global__ void __launch_bounds__(256) nano_sum_norm_kernel(const NxSumNorm a) {
+    constexpr int NV = N / 256, N4 = N / 4;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ float4 s_x[N4];
+    __shared__ float s_warp[8];
+    __shared__ uint32_t s_hit;
+    float wt[KT], nw[NV];
+#pragma unroll
+    for (int r = 0; r < KT; ++r) wt[r] = a.weights[t * KT + r];
+#pragma unroll
+    for (int j = 0; j < NV; ++j) nw[j] = nx_bf16_to_f32(a.norm_w[tid + 256 * j]);
+    uint32_t hit = (1u << KT) - 1u;   // bit r: row r is on the card
+    if constexpr (WAIT) {
+        if (tid == 0) s_hit = 0u;
+        lanes::lds_barrier();
+        const int c = *a.from.count;
+        for (int i = tid; i < c; i += 256) {
+            const int r = a.from.hit_rows[i] - t * KT;
+            if (r >= 0 && r < KT) atomicOr(&s_hit, 1u << r);
+        }
+        lanes::lds_barrier();
+        const uint32_t all = hit;
+        hit = lanes::lane_read(s_hit, 0);
+        if (tid == 0 && hit != all) nx_wait(a.from.flag, a.from.value, a.from.err);   // rows of the card's own need nothing from the pool
+        __syncthreads();
+    }
+    if (tid < N4) {
+        float4 v[KT], s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int r = 0; r < KT; ++r) {   // all on their way before the first is used
+            const float* rows = (hit >> r) & 1u ? a.from.rows : a.from.cpu_rows;
+            v[r] = ((const float4*) lanes::global_mem(rows))[((int64_t) t * KT + r) * N4 + tid];
+        }
+#pragma unroll
+        for (int r = 0; r < KT; ++r) nx_add_scaled(s, v[r], wt[r]);
+        if (a.sum != nullptr) ((float4*) a.sum)[(int64_t) t * N4 + tid] = s;
+        s_x[tid] = s;
+    }
+    lanes::lds_barrier();
+    float x[NV], sumsq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NV; ++j) {
+        x[j] = ((const float*) s_x)[tid + 256 * j];
+        sumsq = fmaf(x[j], x[j], sumsq);
+    }
+    sumsq = lanes::lane_sum(sumsq);
+    if (lane == 0) s_warp[wid] = sumsq;
+    lanes::lds_barrier();
+    float tot = tid < 8 ? s_warp[tid] : 0.0f;
+    if (wid == 0) tot = lanes::lane_sum(tot);
+    if (tid == 0) s_warp[0] = rsqrtf(nx_mean(tot, a.n_out) + a.eps);
+    lanes::lds_barrier();
+    const float inv = s_warp[0];
+#pragma unroll
+    for (int j = 0; j < NV; ++j) a.normed[(int64_t) t * N + tid + 256 * j] = nx_16(x[j] * inv * nw[j], H16);
+}
+
 bool fail(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return false;
@@ -1203,6 +1306,19 @@ void nano_expert_combine(const float* parts, const float* weights, float* out, i
     fail("combine");
 }
 
+bool nano_expert_combine_norm(const NanoExpertRows& from, const float* weights, const uint16_t* norm_w, uint16_t* normed, float* sum, int T,
+                              int k, int n_out, float eps, void* stream) {
+    constexpr int KT = strata::nano::kTopK, N = strata::nano::kLatent;
+    static_assert(N % 256 == 0 && N <= 1024 && KT < 32, "nano_sum_norm_kernel's rows");
+    if (k != KT || n_out != N || T < 1) return false;
+    if (((reinterpret_cast<uintptr_t>(from.rows) | reinterpret_cast<uintptr_t>(from.cpu_rows) | reinterpret_cast<uintptr_t>(sum)) & 15u) != 0) return false;
+    const bool wait = from.flag != nullptr, h16 = strata::nano::g_act_f16;
+    const auto kernel = wait ? (h16 ? nano_sum_norm_kernel<KT, N, true, true> : nano_sum_norm_kernel<KT, N, true, false>)
+                             : (h16 ? nano_sum_norm_kernel<KT, N, false, true> : nano_sum_norm_kernel<KT, N, false, false>);
+    kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(NxSumNorm{from, weights, norm_w, normed, sum, n_out, eps});
+    return !fail("sum and norm");
+}
+
 }  // namespace strata::kernels
 
 // ---- the GPU-resident ExpertRunner --------------------------------------------------------------------------------
@@ -1249,7 +1365,11 @@ bool runner_begin(void* user, const ExpertCall& call, std::string& err) {
     else (void) sk::nano_mxfp4_grouped(r->grp_up, r->grp_down, 0, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap, call.latent_in,
                            r->inter, r->parts, kExpertShape.n_in, kExpertShape.n_ff, kExpertShape.n_out,
                            kExpertShape.act_clamp, call.stream, sk::NanoDown::Rows);
-    sk::nano_expert_combine(r->parts, call.weights, call.latent_out, call.T, kTopK, kExpertShape.n_out, call.stream);
+    sk::NanoExpertRows rows;
+    rows.rows = r->parts;
+    if (call.normed != nullptr && sk::nano_expert_combine_norm(rows, call.weights, call.norm_w, call.normed, nullptr, call.T, kTopK, kExpertShape.n_out,
+                                                              call.norm_eps, call.stream)) *call.normed_done = true;
+    else sk::nano_expert_combine(r->parts, call.weights, call.latent_out, call.T, kTopK, kExpertShape.n_out, call.stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { err = std::string("nano gpu experts: ") + cudaGetErrorString(e); return false; }
     return true;
