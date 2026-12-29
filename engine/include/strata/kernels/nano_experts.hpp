@@ -21,6 +21,8 @@ namespace strata::kernels {
 inline constexpr int kGgufMxfp4 = 39;
 inline constexpr size_t kMxfp4BlockBytes = 17;   ///< per 32 values
 inline constexpr size_t mxfp4_row_bytes(int64_t n) { return (size_t) (n / 32) * kMxfp4BlockBytes; }
+inline constexpr int kGgufQ2_0 = 42;
+inline constexpr size_t q2_row_bytes(int64_t n) { return (size_t) (n / 64) * 18; }
 
 /// Grouped experts: group g (g < *n_groups, at most cap_groups) uses the up rows at grp_up[g] and the down rows at
 /// grp_down[g] (grp_down == nullptr: grp_up[g] + down_off, the native blob [up rows | down rows]); its entries
@@ -35,6 +37,13 @@ bool nano_mxfp4_grouped(const unsigned long long* grp_up, const unsigned long lo
                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const int32_t* ent_dst,
                         int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff, int n_out,
                         float clamp, void* stream, NanoDown down);
+
+/// nano_mxfp4_grouped with Q2_0 weights (GGUF type 42, 18 bytes per 64 values, rows, expert-major; n_in and n_ff multiples of 64): the same
+/// groups, entries and outputs, on the matrix cores where nano_experts_path_for says kNanoPathWmma, else on the window's kernel.  A block's
+/// products are summed without its d; a denormal fp16 d (below 6.1e-5) counts as 0.  grp_down is needed.
+bool nano_q2_grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in,
+                     int n_ff, int n_out, float clamp, void* stream);
 
 /// The down half of nano_mxfp4_grouped alone, on the prompt's kernel (wmma below, gfx12 only) or the window's (scalar), with the weights at
 /// grp_down[g] as GGUF rows or by neuron (mxfp4_by_neuron.hpp; finite weights): the same bits from both forms.  By neuron needs n_out % 128

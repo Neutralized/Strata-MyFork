@@ -18,6 +18,7 @@
 #include "lane_ops.cuh"
 
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -110,6 +111,13 @@ __device__ __forceinline__ void nx_decode8(const uint32_t (&w4)[4], int u, float
 }
 #endif
 
+// Q2_0 (GGUF 42): 64 values in 18 bytes, the fp16 d and 16 code bytes, value j = ((codes >> 2 j) & 3) - 1 times d
+constexpr size_t kQ2BlockBytes = 18;
+// 4 codes (8 bits) -> one a byte
+__device__ __forceinline__ uint32_t nx_q2_spread(uint32_t c) {
+    c = (c | (c << 12)) & 0x000F000Fu;
+    return (c | (c << 6)) & 0x03030303u;
+}
 // the activations' 16 bits: bf16, or fp16 (h16, f32_mid.hpp g_act_f16)
 __device__ __forceinline__ float nx_half(uint32_t b) {
     const uint16_t r = (uint16_t) b;
@@ -137,6 +145,90 @@ __device__ __forceinline__ uint16_t nx_16(float x, bool h16) {
         acc = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,                                 \
               fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, acc))))))));                    \
     }
+
+// 8 activations (4 words) times 8 Q2_0 codes without their d, added to t.  fp16 activations on gfx12: pairs, each product exact.
+#if STRATA_LANE_OPS_AMD && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define NX_Q2_DOT2 1
+typedef _Float16 nx_h2 __attribute__((ext_vector_type(2)));
+#endif
+struct nx_q2w { uint32_t p[4]; };   // 8 weights -1, 0, 1, 2 as fp16 pairs (NX_Q2_DOT2 with fp16 activations), else p[0] = the 16 code bits
+template <bool H16>
+__device__ __forceinline__ nx_q2w nx_q2_weights(uint32_t c16) {
+    nx_q2w w;
+#if defined(NX_Q2_DOT2)
+    if constexpr (H16) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t hb = __builtin_amdgcn_perm(0u, 0x403C00BCu, nx_q2_spread((c16 >> (8 * h)) & 0xFFu));   // the upper bytes; the lower ones are 0
+            w.p[2 * h] = __builtin_amdgcn_perm(hb, 0u, 0x05010400u);
+            w.p[2 * h + 1] = __builtin_amdgcn_perm(hb, 0u, 0x07030602u);
+        }
+        return w;
+    }
+#endif
+    w.p[0] = c16;
+    return w;
+}
+template <bool H16>
+__device__ __forceinline__ float nx_q2_dot8(const nx_q2w& w, uint4 xv, float t) {
+    const uint32_t x[4] = {xv.x, xv.y, xv.z, xv.w};
+#if defined(NX_Q2_DOT2)
+    if constexpr (H16) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) t = __builtin_amdgcn_fdot2(__builtin_bit_cast(nx_h2, w.p[j]), __builtin_bit_cast(nx_h2, x[j]), t, false);
+        return t;
+    }
+#endif
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 v = nx_162(x[j], H16);
+        t = fmaf((float) ((int) ((w.p[0] >> (4 * j)) & 3u) - 1), v.x, t);
+        t = fmaf((float) ((int) ((w.p[0] >> (4 * j + 2)) & 3u) - 1), v.y, t);
+    }
+    return t;
+}
+
+// nx_row_dot for a Q2_0 row: n_blocks counts halves of 32 values here too, so a lane has the values it has in an MXFP4 row.  A half is
+// summed without its d, which is applied once.
+template <bool H16, int R, int LANES>
+__device__ __forceinline__ void nx_row_dot_q2(nx_bytes wrow, const uint4* const* xr, int lane, int n_blocks, float* acc) {
+    constexpr int A = R <= 2 ? 4 : 1;   // the words requested together, as in nx_row_dot
+    for (int blk = lane; blk < n_blocks; blk += LANES) {
+        uint4 xs[R][A];
+        if constexpr (A == 4) {
+#pragma unroll
+            for (int m = 0; m < R; ++m) {
+                const uint4* x = xr[m] + (unsigned) (blk << 2);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) xs[m][u] = x[u];
+            }
+        }
+        const STRATA_GLOBAL_MEM uint16_t* b = (const STRATA_GLOBAL_MEM uint16_t*) (wrow + (size_t) (blk >> 1) * kQ2BlockBytes);
+        const uint32_t db = b[0];
+        uint32_t c[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) c[u] = b[1 + 4 * (blk & 1) + u];
+        float t[R];
+#pragma unroll
+        for (int m = 0; m < R; ++m) t[m] = 0.0f;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if constexpr (A == 1) {
+#if STRATA_LANE_OPS_AMD
+                asm volatile("" ::: "memory");   // see nx_row_dot
+#endif
+#pragma unroll
+                for (int m = 0; m < R; ++m) xs[m][0] = xr[m][(blk << 2) + u];
+            }
+            const nx_q2w w = nx_q2_weights<H16>(c[u]);
+#pragma unroll
+            for (int m = 0; m < R; ++m) t[m] = nx_q2_dot8<H16>(w, xs[m][A == 4 ? u : 0], t[m]);
+        }
+        const float d = nx_half(db);
+#pragma unroll
+        for (int m = 0; m < R; ++m) acc[m] = fmaf(d, t[m], acc[m]);
+    }
+}
 
 // Lane `lane`'s part of one weight row times R activation rows (acc[m] += w . xr[m]): the row's blocks lane, lane + LANES, ..
 // The number format and R are template arguments: neither is tested in the inner loop.  A block's activations are requested before the
@@ -174,23 +266,27 @@ __device__ __forceinline__ void nx_row_dot(nx_bytes wrow, const uint4* const* xr
 }
 // One weight row times a chunk of cnt <= 8 activation rows (row(m)), 2 O lanes a row: store(m, sum) in one lane for each m.  Every size is
 // its own code: no test of cnt in the loop, and no registers for rows that are not there.
-template <bool H16, int R, int O, typename Row, typename Store>
+template <bool H16, int R, int O, bool Q2 = false, typename Row, typename Store>
 __device__ __forceinline__ void nx_chunk(nx_bytes wrow, int cnt, int lane, int n_blocks, Row&& row, Store&& store) {
     if constexpr (R < 8) {
-        if (cnt != R) { nx_chunk<H16, R + 1, O>(wrow, cnt, lane, n_blocks, row, store); return; }
+        if (cnt != R) { nx_chunk<H16, R + 1, O, Q2>(wrow, cnt, lane, n_blocks, row, store); return; }
     }
     constexpr int P = lanes::pow2_ceil(R), SH = lanes::tshift<P, 2 * O>();
     const uint4* xr[R];
 #pragma unroll
     for (int m = 0; m < R; ++m) xr[m] = reinterpret_cast<const uint4*>(row(m));
     float acc[P] = {};
-    nx_row_dot<H16, R, 2 * O>(wrow, xr, lane, n_blocks, acc);
+    if constexpr (Q2) nx_row_dot_q2<H16, R, 2 * O>(wrow, xr, lane, n_blocks, acc);
+    else nx_row_dot<H16, R, 2 * O>(wrow, xr, lane, n_blocks, acc);
     const float s = lanes::tsum<P, O>(acc, lane);   // P sums at once
     if ((lane & ((1 << SH) - 1)) == 0 && (lane >> SH) < R) store(lane >> SH, s);
 }
 
-// up: 16 rows a 128-thread block, 8 lanes a row (UP k_mxfp4_w1_act_grouped); a group's entries in chunks of 8
-template <bool H16>
+template <bool Q2>
+__device__ __forceinline__ size_t nx_row_bytes(int n_blocks) { return Q2 ? (size_t) (n_blocks >> 1) * kQ2BlockBytes : (size_t) n_blocks * kMxfp4BlockBytes; }
+
+// up: 16 rows a 128-thread block, 8 lanes a row (UP k_mxfp4_w1_act_grouped); a group's entries in chunks of 8.  Q2: Q2_0 rows
+template <bool H16, bool Q2 = false>
 __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* __restrict__ grp_up,
                                                       const int32_t* __restrict__ grp_start,
                                                       const int32_t* __restrict__ n_groups,
@@ -204,17 +300,17 @@ __global__ void __launch_bounds__(128) nano_up_kernel(const unsigned long long* 
     const int row = blockIdx.x * 16 + sub_wid;
     if (row >= n_ff) return;   // whole groups of 8 lanes: no block barrier below
     const int n_blocks = n_in >> 5;
-    const nx_bytes wrow = (nx_bytes) grp_up[g] + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
+    const nx_bytes wrow = (nx_bytes) grp_up[g] + (size_t) row * nx_row_bytes<Q2>(n_blocks);
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
-        nx_chunk<H16, 1, 4>(wrow, cnt, sub_lane, n_blocks, [&](int m) { return x + (int64_t) ent_tok[m0 + m] * n_in; }, [&](int m, float s) {
+        nx_chunk<H16, 1, 4, Q2>(wrow, cnt, sub_lane, n_blocks, [&](int m) { return x + (int64_t) ent_tok[m0 + m] * n_in; }, [&](int m, float s) {
             inter[(int64_t) (m0 + m) * n_ff + row] = nx_16(nx_clamped_relu2(s, clamp, inv_clamp), H16);
         });
     }
 }
 
 // down: 4 rows a 128-thread block, 32 lanes a row (UP k_mxfp4_w2_accum_grouped), unweighted rows out
-template <bool H16>
+template <bool H16, bool Q2 = false>
 __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long* __restrict__ grp_up,
                                                         const unsigned long long* __restrict__ grp_down, size_t down_off,
                                                         const int32_t* __restrict__ grp_start,
@@ -230,10 +326,10 @@ __global__ void __launch_bounds__(128) nano_down_kernel(const unsigned long long
     if (row >= n_out) return;   // whole warps: no block barrier below
     const int n_blocks = n_ff >> 5;
     const nx_bytes base = grp_down ? (nx_bytes) grp_down[g] : (nx_bytes) grp_up[g] + down_off;
-    const nx_bytes wrow = base + (size_t) row * (size_t) n_blocks * kMxfp4BlockBytes;
+    const nx_bytes wrow = base + (size_t) row * nx_row_bytes<Q2>(n_blocks);
     for (int m0 = e0; m0 < e1; m0 += 8) {
         const int cnt = min(8, e1 - m0);
-        nx_chunk<H16, 1, 16>(wrow, cnt, lane, n_blocks, [&](int m) { return inter + (int64_t) (m0 + m) * n_ff; },
+        nx_chunk<H16, 1, 16, Q2>(wrow, cnt, lane, n_blocks, [&](int m) { return inter + (int64_t) (m0 + m) * n_ff; },
                           [&](int m, float s) { out[(int64_t) ent_dst[m0 + m] * n_out + row] = s; });
     }
 }
@@ -450,7 +546,9 @@ __device__ __forceinline__ uint32_t nx_nib4_i8(uint32_t x) {
 // inter[e] (K = n_ff), out = out[ent_idx[e]] (f32, unweighted).  MR = entries a pass (WMMA: 16 MF; dp4a: 8).
 // BYN: the weights by neuron (mxfp4_by_neuron.hpp).  Only the staging differs: a wave loads one block's 32 columns, 128 rows each (64 bytes),
 // and turns them into the row blocks' 16 code bytes, so the tiles, the scales and the order of the sums are the same.
-template <int MODE, bool UP, int NW, int MF, int GT, int NTN, int RC, bool H16, bool BYN = false>
+// Q2: Q2_0 rows.  Again only the staging differs: a half block's 32 codes become the 16 code bytes of an MXFP4 block (-1, 0, 1 and 2 are among its
+// values), and the scale is the block's d.
+template <int MODE, bool UP, int NW, int MF, int GT, int NTN, int RC, bool H16, bool BYN = false, bool Q2 = false>
 __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long long* __restrict__ grp_up,
                                                              const unsigned long long* __restrict__ grp_down, size_t down_off,
                                                              const int32_t* __restrict__ grp_start,
@@ -468,7 +566,9 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
     static_assert(MODE == 0 || (MR * (kKs / 8)) % NT == 0, "dp4a staging: whole 4-thread blocks a pass");
     static_assert(!BYN || (!UP && NR == 128 && NT == 32 * kBs), "by neuron: a wave a block of the slice, 128 rows");
     __shared__ __align__(16) uint4 s_w[kBs][NR + (BYN ? 5 : 1)];     // + 1: the staging threads' 8 blocks of a row in different banks too
-    __shared__ __align__(BYN ? 4 : 1) uint8_t s_we[kBs][NR];
+    static_assert(!Q2 || (MODE == 0 && !BYN), "Q2_0: rows on the matrix cores");
+    using nx_we = std::conditional_t<Q2, uint16_t, uint8_t>;   // Q2_0: d as it is, fp16
+    __shared__ __align__(BYN ? 4 : sizeof(nx_we)) nx_we s_we[kBs][NR];
     // WMMA: bf16 rows [MR][kXs]; dp4a: hi plane [MR][kKs], lo plane [MR][kKs] (int8), scales [MR][8]
     constexpr int kXBytes = MODE == 0 ? MR * kXs * 2 : 2 * MR * kKs;
     __shared__ __align__(16) uint8_t s_x[kXBytes];
@@ -501,7 +601,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
     }
     const int e0 = grp_start[g], e1 = grp_start[last + 1];
     const nx_bytes wbase = (nx_bytes) wp;
-    const size_t row_bytes = (size_t) (K >> 5) * 17;
+    const size_t row_bytes = nx_row_bytes<Q2>(K >> 5);
 
     nx_u4a1 wreg[WPT];
     uint32_t we[WPT];
@@ -522,6 +622,15 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
 #pragma unroll
         for (int u = 0; u < (BYN ? 0 : WPT); ++u) {
             const int i = threadIdx.x + u * NT, r = i >> 3, c = i & 7;
+            if constexpr (Q2) {
+                const STRATA_GLOBAL_MEM uint16_t* b = (const STRATA_GLOBAL_MEM uint16_t*) (wbase + (size_t) (row0 + r) * row_bytes + (size_t) ((ks >> 6) + (c >> 1)) * kQ2BlockBytes);
+                we[u] = b[0];
+                typedef uint32_t u2a2 __attribute__((ext_vector_type(2), aligned(2)));
+                const u2a2 v = *(const STRATA_GLOBAL_MEM u2a2*) (b + 1 + 4 * (c & 1));
+                wreg[u].x = v.x;
+                wreg[u].y = v.y;
+                continue;
+            }
             const nx_bytes src = wbase + (size_t) (row0 + r) * row_bytes + (size_t) ((ks >> 5) + c) * kMxfp4BlockBytes;
             we[u] = src[0];
             wreg[u] = *(const STRATA_GLOBAL_MEM nx_u4a1*) (src + 1);
@@ -557,6 +666,16 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
 #pragma unroll
         for (int u = 0; u < (BYN ? 0 : WPT); ++u) {
             const int i = threadIdx.x + u * NT, r = i >> 3, c = i & 7;
+            if constexpr (Q2) {
+                uint32_t q[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k)   // code byte 4 k + b: value 4 k + b in its low nibble, 16 further in the high one
+                    q[k] = __builtin_amdgcn_perm(0u, 0x0402000Au, nx_q2_spread((wreg[u].x >> (8 * k)) & 0xFFu)) |
+                           (__builtin_amdgcn_perm(0u, 0x0402000Au, nx_q2_spread((wreg[u].y >> (8 * k)) & 0xFFu)) << 4);
+                s_w[c][r] = make_uint4(q[0], q[1], q[2], q[3]);
+                s_we[c][r] = (nx_we) we[u];
+                continue;
+            }
             s_w[c][r] = make_uint4(wreg[u].x, wreg[u].y, wreg[u].z, wreg[u].w);
             s_we[c][r] = (uint8_t) nx_half_e8(we[u]);
         }
@@ -642,7 +761,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
 #pragma unroll
                 for (int j = 0; j < NTN; ++j) {
                     const int wrow = (w * NTN + j) * 16 + n;
-                    const float sc = __uint_as_float((uint32_t) s_we[kb][wrow] << 23);
+                    const float sc = Q2 ? 0.5f * nx_half(s_we[kb][wrow]) : __uint_as_float((uint32_t) s_we[kb][wrow] << 23);
                     const uint2 q01 = reinterpret_cast<const uint2*>(&s_w[kb][wrow])[h + (BYN ? skew(wrow >> 5) / 2 : 0)];
                     const uint32_t q0 = q01.x, q1 = q01.y;
                     if (MODE == 0) {
@@ -1018,6 +1137,43 @@ bool nano_mxfp4_grouped_on(int path, const unsigned long long* grp_up, const uns
     return true;
 }
 
+namespace {
+template <bool H16>
+void q2_launch(bool wmma, const unsigned long long* grp_up, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+               const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in, int n_ff,
+               int n_out, float clamp, cudaStream_t s) {
+#if defined(NX_FAST_PATHS)
+    if (wmma) {   // kNanoPathWmma's tiles
+        const dim3 gu((unsigned) (n_ff / 512), (unsigned) cap_groups), gd((unsigned) (n_out / 128), (unsigned) cap_groups);
+        nano_fast_kernel<0, true, 8, 2, 4, 1, 4, H16, false, true><<<gu, 256, 0, s>>>(grp_up, grp_down, 0, grp_start, n_groups, ent_tok, x, inter, out,
+                                                                                     n_in, n_ff, clamp, nx_inv_clamp(clamp));
+        if (fail("Q2_0 fast up")) return;
+        nano_fast_kernel<0, false, 8, 2, 4, 1, 1, H16, false, true><<<gd, 256, 0, s>>>(grp_up, grp_down, 0, grp_start, n_groups, ent_dst, inter, inter,
+                                                                                      out, n_ff, n_out, clamp, nx_inv_clamp(clamp));
+        fail("Q2_0 fast down");
+        return;
+    }
+#endif
+    (void) wmma;
+    const dim3 g1((unsigned) ((n_ff + 15) / 16), (unsigned) cap_groups), g2((unsigned) ((n_out + 3) / 4), (unsigned) cap_groups);
+    nano_up_kernel<H16, true><<<g1, 128, 0, s>>>(grp_up, grp_start, n_groups, ent_tok, x, inter, n_in, n_ff, clamp, nx_inv_clamp(clamp));
+    if (fail("Q2_0 up")) return;
+    nano_down_kernel<H16, true><<<g2, 128, 0, s>>>(grp_up, grp_down, 0, grp_start, n_groups, ent_dst, inter, out, n_ff, n_out);
+    fail("Q2_0 down");
+}
+}  // namespace
+
+bool nano_q2_grouped(const unsigned long long* grp_up, const unsigned long long* grp_down, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_tok, const int32_t* ent_dst, int64_t cap_groups, const uint16_t* x, uint16_t* inter, float* out, int n_in,
+                     int n_ff, int n_out, float clamp, void* stream) {
+    if (grp_down == nullptr || n_in % 64 != 0 || n_ff % 64 != 0) return false;
+    if (cap_groups <= 0) return true;
+    const bool wmma = nano_experts_path_for(cap_groups, n_in, n_ff, n_out) == kNanoPathWmma;
+    if (strata::nano::g_act_f16) q2_launch<true>(wmma, grp_up, grp_down, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, (cudaStream_t) stream);
+    else q2_launch<false>(wmma, grp_up, grp_down, grp_start, n_groups, ent_tok, ent_dst, cap_groups, x, inter, out, n_in, n_ff, n_out, clamp, (cudaStream_t) stream);
+    return true;
+}
+
 int64_t nano_plan_cap_groups(int64_t n_entries, int n_expert) {
     return std::min<int64_t>(n_entries, n_entries / 8 + 1 + std::min<int64_t>(n_entries, n_expert));
 }
@@ -1078,15 +1234,19 @@ bool runner_begin(void* user, const ExpertCall& call, std::string& err) {
         err = "nano gpu experts: no resident experts for moe_ord " + std::to_string(call.moe_ord);
         return false;
     }
-    const size_t up_stride = (size_t) kExpertShape.n_ff * sk::mxfp4_row_bytes(kExpertShape.n_in);
-    const size_t down_stride = (size_t) kExpertShape.n_out * sk::mxfp4_row_bytes(kExpertShape.n_ff);
+    const bool q2 = r->table.q2[call.moe_ord];
+    const auto row_bytes = q2 ? &sk::q2_row_bytes : &sk::mxfp4_row_bytes;
+    const size_t up_stride = (size_t) kExpertShape.n_ff * row_bytes(kExpertShape.n_in);
+    const size_t down_stride = (size_t) kExpertShape.n_out * row_bytes(kExpertShape.n_ff);
     const int64_t n_ent = (int64_t) call.T * kTopK;
     const int64_t cap = sk::nano_plan_cap_groups(n_ent, kExperts);
     sk::nano_expert_plan(call.ids, call.T, kTopK, kExperts, r->table.up[call.moe_ord], up_stride, r->table.down[call.moe_ord],
                          down_stride, r->grp_up, r->grp_down, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap,
                          call.stream);
     // (the resident tables are the model file's tensors as they are: rows)
-    (void) sk::nano_mxfp4_grouped(r->grp_up, r->grp_down, 0, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap, call.latent_in,
+    if (q2) (void) sk::nano_q2_grouped(r->grp_up, r->grp_down, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap, call.latent_in, r->inter, r->parts,
+                                      kExpertShape.n_in, kExpertShape.n_ff, kExpertShape.n_out, kExpertShape.act_clamp, call.stream);
+    else (void) sk::nano_mxfp4_grouped(r->grp_up, r->grp_down, 0, r->grp_start, r->n_groups, r->ent_tok, r->ent_dst, cap, call.latent_in,
                            r->inter, r->parts, kExpertShape.n_in, kExpertShape.n_ff, kExpertShape.n_out,
                            kExpertShape.act_clamp, call.stream, sk::NanoDown::Rows);
     sk::nano_expert_combine(r->parts, call.weights, call.latent_out, call.T, kTopK, kExpertShape.n_out, call.stream);

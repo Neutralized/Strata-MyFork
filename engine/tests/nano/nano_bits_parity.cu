@@ -14,6 +14,7 @@
 //   pass2:  kernels that compute the same with less work, against the ones before, and the time of both (nano_pass2_*.cu)
 //   shorthead: the drafter's head over some rows only, against the whole one: bits, pick, probability, time (nano_short_head_parity.cu)
 //   byneuron: the experts' down product with the weights by neuron against the GGUF rows: layout, bits, time (nano_byneuron_parity.cu)
+//   q2: the drafter's experts in Q2_0 against the same weights as MXFP4 and against the host, and their time (nano_q2_parity.cu)
 //   moe:    the steps of a window's MoE block against the launches they replace (nano_moe_parity.cu)
 //   drafter: the drafter's block and its kernels against the ones before (nano_drafter_parity.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
@@ -59,6 +60,7 @@ int nano_moe_parity();   // nano_moe_parity.cu
 int nano_drafter_parity();   // nano_drafter_parity.cu
 int nano_short_head_parity();   // nano_short_head_parity.cu
 int nano_byneuron_parity();   // nano_byneuron_parity.cu
+int nano_q2_parity();   // nano_q2_parity.cu
 int nano_step3b_kernels(), nano_step3b_probe();   // nano_step3b_kernels.cu
 using namespace strata::nano::nk;
 using bf = __nv_bfloat16;
@@ -295,8 +297,8 @@ int main(int argc, char** argv) {
     auto part = [&](const char* p) { return std::find(names.begin(), names.end(), p) != names.end(); };
     int group = -1;
     for (const auto& n : names) {
-        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : 11;
-        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron in one call"); return 1; }
+        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : 11;
+        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2 in one call"); return 1; }
         group = g;
     }
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
@@ -314,7 +316,8 @@ int main(int argc, char** argv) {
         if (part("moe")) bad += nano_moe_parity();
         if (part("shorthead")) bad += nano_short_head_parity();
         if (part("byneuron")) bad += nano_byneuron_parity();
-        std::printf(bad ? "FAIL (%d)\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0;
+        if (part("q2")) bad += nano_q2_parity();
+        std::printf(bad ? "FAIL (%d)\n" : part("q2") ? "ALL PASSED\n" : "ALL SAME BITS\n", bad); return bad ? 1 : 0;
     }
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     std::printf("part step3 not run (the kernels before the rewrite against now): --only step3\n");

@@ -212,7 +212,7 @@ struct TensorWant {
     std::vector<int64_t> shape;
 };
 
-inline constexpr uint32_t kNanoF32 = 0, kNanoF16 = 1, kNanoQ8_0 = 8, kNanoMxfp4 = 39;
+inline constexpr uint32_t kNanoF32 = 0, kNanoF16 = 1, kNanoQ8_0 = 8, kNanoMxfp4 = 39, kNanoQ2_0 = 42;
 
 /// Every tensor of block `layer` (0..39 the trunk; 40 the MTP file's block).  `g` is unused (the Nano shape is
 /// compiled); it stays in the signature the callers know.
@@ -334,7 +334,9 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
             err = name + " is " + text(got) + ", the NemoChonk-Nano layout wants " + text(dims(shape));
             return false;
         }
-        if (t->type != type) {
+        // the drafter's experts may be Q2_0
+        const bool q2_draft = g.n_mtp_layers > 0 && type == kNanoMxfp4 && t->type == kNanoQ2_0;
+        if (t->type != type && !q2_draft) {
             err = name + " is " + t->type_name() + " (type " + std::to_string(t->type) + "), the NemoChonk-Nano layout wants type " +
                   std::to_string(type);
             return false;

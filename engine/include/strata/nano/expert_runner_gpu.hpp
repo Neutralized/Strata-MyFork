@@ -23,6 +23,7 @@ inline constexpr int kExpertTableRows = kMoeLayers + 1;
 struct GpuExpertTable {
     const uint8_t* up[kExpertTableRows] = {};
     const uint8_t* down[kExpertTableRows] = {};
+    bool q2[kExpertTableRows] = {};   ///< the row's tensors are Q2_0 (GGUF type 42) instead
 };
 
 struct GpuExpertRunner;

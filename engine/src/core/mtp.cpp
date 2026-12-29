@@ -32,6 +32,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/nano/act16.hpp"
 #include "strata/nano/embed_head.hpp"
+#include "strata/kernels/nano_experts.hpp"
 #include "strata/nano/expert_runner_gpu.hpp"
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/program_hooks.hpp"
@@ -128,7 +129,7 @@ struct MtpDrafter::NanoMtp {
     strata::nano::Scratch scratch{};
     bool scratch_ok = false;
     int max_rows = 0;                                 ///< scratch / runner rows: max(max_t, kNanoPfT)
-    // routed experts: row 40's ffn_up_exps | ffn_down_exps (GGUF MXFP4 bytes, expert-major) in one device block
+    // routed experts: row 40's ffn_up_exps | ffn_down_exps (the GGUF's bytes, MXFP4 or Q2_0, expert-major) in one device block
     uint8_t* experts = nullptr;
     uint64_t up_bytes = 0, down_bytes = 0;
     bool own_experts = true;
@@ -227,7 +228,7 @@ MtpDrafter::~MtpDrafter() {
 bool MtpDrafter::nano_shares_head() { return strata::nano::head_planes_wanted() && nano_draft_head_type() == 2; }
 
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
-    // row 40's experts (2 x 512 x 4096 x 768 MXFP4 = 1632 MiB), the DSA cache (1280 B a cell: 320 MiB at 262144),
+    // row 40's experts (2 x 512 x 4096 x 768: MXFP4 1632 MiB, Q2_0 864 MiB), the DSA cache (1280 B a cell: 320 MiB at 262144),
     // the scratch, the runner and the head's logits
     (void) rt_dir;
     // + the drafts' head copy (STRATA_NANO_DRAFT_HEAD, default Q4_0: 432 MiB), so the split walk prices it; none when they read the trunk's rows
@@ -235,7 +236,8 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     const int ht = (w != nullptr ? w->head.output.type == strata::nano::kHeadPlanes : nano_shares_head()) ? 0 : nano_draft_head_type();
     const int64_t hq_mib = ht == 2 ? ((int64_t) strata::nano::kVocab * (strata::nano::kHidden / 32) * 18 + (1 << 20) - 1) >> 20
                          : ht == 6 ? ((int64_t) strata::nano::kVocab * (strata::nano::kHidden / 32) * 22 + (1 << 20) - 1) >> 20 : 0;
-    return std::max<int64_t>(base_mib, 2300 + hq_mib);
+    const strata::TensorInfo* up = w != nullptr && w->mtp_file ? w->mtp_file->find("blk." + std::to_string(strata::nano::kLayers) + ".ffn_up_exps.weight") : nullptr;
+    return std::max<int64_t>(base_mib, (up != nullptr && up->type == strata::kernels::kGgufQ2_0 ? 2300 - (1632 - 864) : 2300) + hq_mib);
 }
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
@@ -327,14 +329,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         size_t su = 0, sd = 0;
         const strata::TensorInfo* tu = mf->find(bp + ".ffn_up_exps.weight", &su);
         const strata::TensorInfo* td = mf->find(bp + ".ffn_down_exps.weight", &sd);
-        if (tu == nullptr || td == nullptr || tu->type != kGgufMxfp4 || td->type != kGgufMxfp4)
-            return fail("mtp (nano): " + bp + ".ffn_up_exps / ffn_down_exps (MXFP4) missing in the MTP GGUF");
+        if (tu == nullptr || td == nullptr || tu->type != td->type || (tu->type != kGgufMxfp4 && tu->type != strata::kernels::kGgufQ2_0))
+            return fail("mtp (nano): " + bp + ".ffn_up_exps / ffn_down_exps (both MXFP4 or both Q2_0) missing in the MTP GGUF");
+        const bool q2 = tu->type == strata::kernels::kGgufQ2_0;
+        const auto row_bytes = q2 ? &strata::kernels::q2_row_bytes : &strata::kernels::mxfp4_row_bytes;
         n->up_bytes = strata::tensor_payload_bytes(*tu);
         n->down_bytes = strata::tensor_payload_bytes(*td);
-        const uint64_t want_up = (uint64_t) kExperts * kExpertFF * (kLatent / 32) * 17;
-        const uint64_t want_down = (uint64_t) kExperts * kLatent * (kExpertFF / 32) * 17;
+        const uint64_t want_up = (uint64_t) kExperts * kExpertFF * row_bytes(kLatent);
+        const uint64_t want_down = (uint64_t) kExperts * kLatent * row_bytes(kExpertFF);
         if (n->up_bytes != want_up || n->down_bytes != want_down)
-            return fail("mtp (nano): the MTP experts' sizes are not 512 x [4096 x 768] / [768 x 4096] MXFP4");
+            return fail("mtp (nano): the MTP experts' sizes are not 512 x [4096 x 768] / [768 x 4096]");
         if (cudaMalloc((void**) &n->experts, n->up_bytes + n->down_bytes) != cudaSuccess) {
             n->experts = nullptr;
             (void) cudaGetLastError();
@@ -345,6 +349,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (cudaMemcpy(n->experts, mf->shard(su).tensor_data(*tu), n->up_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(n->experts + n->up_bytes, mf->shard(sd).tensor_data(*td), n->down_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
             return fail("mtp (nano): uploading the MTP experts failed");
+        n->table.q2[kMoeLayers] = q2;
         n->table.up[kMoeLayers] = n->experts;
         n->table.down[kMoeLayers] = n->experts + n->up_bytes;
     }
@@ -526,10 +531,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         else std::fprintf(stderr, "strata mtp (nano): no memory for the list of the conversation's ids: every draft reads the whole head\n");
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return fail("mtp (nano): load failed on the device");
-    std::fprintf(stderr, "strata mtp (nano): draft block loaded on CUDA%d, %.0f MiB of VRAM (experts %.0f%s, DSA cache %lld cells), "
+    std::fprintf(stderr, "strata mtp (nano): draft block loaded on CUDA%d, %.0f MiB of VRAM (experts %.0f%s%s, DSA cache %lld cells), "
                          "token_embd %s, %d-row windows, %s, %.2f s\n",
                  device_, (double) vram_ / 1048576.0, (double) (n->up_bytes + n->down_bytes) / 1048576.0,
-                 n->own_experts ? "" : " shared", (long long) cells,
+                 n->table.q2[strata::nano::kMoeLayers] ? " Q2_0" : "", n->own_experts ? "" : " shared", (long long) cells,
                  n->embd_host ? "pinned host copy" : n->embd_dev ? "VRAM copy" : n->own_embd ? "trunk's device copy" : "shared",
                  max_t_, nano_graphs_env() ? "graphs" : "eager (STRATA_NANO_MTP_GRAPHS=0)", nms_since(t0) / 1000.0);
     return true;
