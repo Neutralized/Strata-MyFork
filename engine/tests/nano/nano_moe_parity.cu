@@ -5,6 +5,7 @@
 //   doorbell: the ring's number stored against counted up in host memory, in a captured graph that rings and waits as a window does
 //   sum:      the wait for the pool's rows, the weighted sum and its norm in one launch against the three; no, some and all rows from the
 //             card, a flag that comes late and one that never comes (each of these waits ends after 1.2 s on Windows)
+//   plan:     the wait for a window's plan and its copy with 16 bytes a read against 4 (nano_decsig_before.cu); the same two flags
 #include "nano_kernels.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/nano_experts.hpp"
@@ -31,6 +32,9 @@
 using namespace strata::nano;
 using namespace strata::nano::nk;
 namespace sk = strata::kernels;
+namespace decsig_before {
+void wait_handoff_copy_i32(const uint32_t* flag, uint32_t value, uint32_t* err, int32_t* dst, const int32_t* src, int64_t n, void* stream);
+}
 
 namespace {
 cudaStream_t st;
@@ -330,6 +334,50 @@ void sum_norm() {
     bad += diff != 0 || late != 0;
     std::printf("decsig sum and norm: %zu cases, %zu differing bytes; flag raised late: %zu of %zu wrong; us%s\n", cases, diff, late, lates, times.c_str());
 }
+
+// ---- a window's plan: the wait for flag A and the copy to the card
+void plan() {
+    size_t diff = 0, cases = 0, late = 0, lates = 0;
+    std::string times;
+    const auto words = [](int T) { const int cap = T * K, p = (4 + (cap + 1) + 2 * cap + 1) & ~1; return (p + 4 * cap + cap + 1 + 3) & ~3; };   // verify.cpp NanoWinSizes
+    std::vector<int> sizes = {1, 3, 4, 5, 127, 128, 511, 512, 513, 514, 515, 516, 2049};
+    for (int T : {1, 2, 3, 4, 6, 8, 16}) sizes.push_back(words(T));
+    for (int n : sizes) for (int off : {0, 1}) {   // off: neither side on 16 bytes
+        std::vector<int32_t> v((size_t) n + 8), odd((size_t) n + 8, -1);
+        for (auto& x : v) x = (int32_t) rng();
+        auto src = mapped<int32_t>(v.size()); std::memcpy(src.h, v.data(), v.size() * 4);
+        int32_t* dst = (int32_t*) alloc(v.size() * 4);
+        auto flag = mapped<uint32_t>(16), err = mapped<uint32_t>(16);
+        flag.h[0] = 7; fence();
+        const Go old = [&] { decsig_before::wait_handoff_copy_i32(flag.d, 7, err.d, dst + off, src.d + off, n, st); };
+        const Go now = [&] { sk::wait_handoff_copy_i32(flag.d, 7, err.d, dst + off, src.d + off, n, st); };
+        const std::vector<Out> all = {{dst, v.size() * 4, RAW}};   // the words behind the copy too
+        const auto a = run(all, old);
+        diff += differ(a, run(all, now)); ++cases;
+        diff += std::memcmp(a.data() + 4 * off, v.data() + off, (size_t) n * 4) != 0;
+        for (int i = 0; i < 40; ++i) {   // the words and the flag only once the kernel waits
+            std::memcpy(src.h, odd.data(), odd.size() * 4); *(volatile uint32_t*) flag.h = 6; fence();
+            CK(cudaMemsetAsync(dst, 0xAB, v.size() * 4, st));
+            now(); (void) cudaStreamQuery(st);
+            const double t = clock_s(); while (clock_s() - t < 1e-4 * (1 + i % 4)) strata_cpu_pause();
+            std::memcpy(src.h, v.data(), v.size() * 4); fence(); *(volatile uint32_t*) flag.h = 7;
+            late += differ(a, result(all)) != 0; ++lates;
+        }
+        if (err.h[0] != 0) { std::printf("decsig plan: a wait gave up although its flag was there\n"); ++bad; }
+        for (int T : {1, 2, 3, 4, 8, 16}) if (off == 0 && n == words(T)) { char b[96]; const double t0 = us(old), t1 = us(now); std::snprintf(b, sizeof b, "  %d rows' plan (%d words) %.1f -> %.1f", T, n, t0, t1); times += b; }
+        if (n == words(4) && off == 0) {   // the flag never comes
+            *(volatile uint32_t*) flag.h = 6; fence();
+            const auto b0 = run(all, old); const uint32_t e0 = err.h[0]; err.h[0] = 0; fence();
+            const auto b1 = run(all, now); const uint32_t e1 = err.h[0];
+            const size_t d = differ(b0, b1);
+            std::printf("decsig plan, no flag: gave up %u and %u (want 1), %zu differing bytes\n", e0, e1, d);
+            bad += d != 0 || e0 != 1 || e1 != 1;
+        }
+        release();
+    }
+    bad += diff != 0 || late != 0;
+    std::printf("decsig plan: %zu cases, %zu differing bytes; flag raised late: %zu of %zu wrong; us%s\n", cases, diff, late, lates, times.c_str());
+}
 }  // namespace
 
 /// 0: every check passed.  The current device.
@@ -344,6 +392,7 @@ int nano_decsig_parity() {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     doorbell();
     sum_norm();
+    plan();
     CK(cudaStreamDestroy(st));
     return bad;
 }
