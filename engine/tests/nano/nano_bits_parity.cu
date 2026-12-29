@@ -1,5 +1,5 @@
 // tests/nano/nano_bits_parity.cu - NemoChonk-Nano kernels that replace another one with the same bits: both run on the same random
-// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 or pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
+// input, the outputs (and states) are compared byte for byte, and both are timed.  Arguments: --dev N, --only with a list of head,window,end,rest or of step3kernels,step3probe, or step3 or pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig alone (each group a process of its own: a first use fixes some modes); any other name or mix fails (none: only the --head part).  Exit code 1 on a difference.
 //   conv:   the prompt chunk's GDP convolution in slices of T against row after row, with and without the state update
 //   router: the F32 router matrix stored as bf16 against F32, 1..4096 rows
 //   window: a decode window's exact expert kernels against the ones before (nano_experts_before.cu), the draft's probability split
@@ -16,6 +16,7 @@
 //   byneuron: the experts' down product with the weights by neuron against the GGUF rows: layout, bits, time (nano_byneuron_parity.cu)
 //   q2: the drafter's experts in Q2_0 against the same weights as MXFP4 and against the host, and their time (nano_q2_parity.cu)
 //   moe:    the steps of a window's MoE block against the launches they replace (nano_moe_parity.cu)
+//   decsig: a window's doorbell, plan and expert rows against the launches they replace (nano_moe_parity.cu)
 //   drafter: the drafter's block and its kernels against the ones before (nano_drafter_parity.cu)
 //   deckern: a window's, a commit's and a draft's kernels with the live sizes as constants against the ones before (nano_deckern_parity.cu)
 //   step3:  the kernels whose exchanges, barriers and selections were rewritten against the ones before (nano_step3_parity.cu)
@@ -57,7 +58,7 @@ int nano_step3_parity();   // nano_step3_parity.cu
 int nano_upload_parity();   // nano_upload_parity.cu
 int nano_step3b_launches();   // nano_step3b_launches.cu
 int nano_borders_parity();   // nano_borders_parity.cu
-int nano_moe_parity();   // nano_moe_parity.cu
+int nano_moe_parity(), nano_decsig_parity();   // nano_moe_parity.cu
 int nano_drafter_parity();   // nano_drafter_parity.cu
 int nano_deckern_parity();   // nano_deckern_parity.cu
 int nano_short_head_parity();   // nano_short_head_parity.cu
@@ -299,8 +300,8 @@ int main(int argc, char** argv) {
     auto part = [&](const char* p) { return std::find(names.begin(), names.end(), p) != names.end(); };
     int group = -1;
     for (const auto& n : names) {
-        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : n == "deckern" ? 13 : 11;
-        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern in one call"); return 1; }
+        const int g = n == "head" || n == "window" || n == "end" || n == "rest" || (n == "none" && hg != nullptr && hh != nullptr) ? 0 : n == "step3kernels" || n == "step3probe" ? 1 : n == "step3" ? 2 : n == "step3upload" ? 3 : n == "step3launches" ? 4 : n == "pass2" ? 5 : n == "borders" ? 6 : n == "drafter" ? 7 : n == "moe" ? 8 : n == "shorthead" ? 9 : n == "byneuron" ? 10 : n == "q2" ? 12 : n == "deckern" ? 13 : n == "decsig" ? 14 : 11;
+        if (g == 11 || (group >= 0 && g != group)) { std::printf("--only %s: %s\nFAILED\n", only.c_str(), g == 11 ? ("no part \"" + n + "\"").c_str() : "head,window,end,rest or step3kernels,step3probe or one of step3, step3upload, step3launches, pass2, borders, drafter, moe, shorthead, byneuron, q2, deckern, decsig in one call"); return 1; }
         group = g;
     }
     CK(cudaSetDevice(dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); std::printf("device %d %s %s\n", dev, pr.name, pr.gcnArchName);
@@ -316,6 +317,7 @@ int main(int argc, char** argv) {
         if (part("borders")) bad += nano_borders_parity();
         if (part("drafter")) bad += nano_drafter_parity();
         if (part("moe")) bad += nano_moe_parity();
+        if (part("decsig")) bad += nano_decsig_parity();
         if (part("shorthead")) bad += nano_short_head_parity();
         if (part("byneuron")) bad += nano_byneuron_parity();
         if (part("q2")) bad += nano_q2_parity();

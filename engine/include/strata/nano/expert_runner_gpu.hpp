@@ -3,7 +3,8 @@
 // Every routed expert of a row lives in VRAM as the GGUF tensors ffn_up_exps (MXFP4 [512][4096][768]) and
 // ffn_down_exps (MXFP4 [512][768][4096]).  `begin` enqueues, on call.stream: the grouping of the T x 10 picks by expert
 // (strata/kernels/nano_experts.hpp nano_expert_plan), the grouped up -> ClampedReLU2 -> down kernels (UP's grouped
-// arithmetic, bf16 latent_in) and the weighted rank-order combine into call.latent_out; `finish` has nothing left to do.
+// arithmetic, bf16 latent_in) and the weighted rank-order combine into call.latent_out, or its norm where the call offers it; `finish` has
+// nothing left to do.
 // No host sync, no allocation per call: graph-capturable.  One runner per device and stream chain (its scratch is reused
 // call after call in stream order).  The cache / split-pin / CPU tiers (WP3b/WP3c) wrap or replace this runner.
 #pragma once

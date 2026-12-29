@@ -575,9 +575,9 @@ void moe_shared(Run& r, const MoeWeights& m, const bf* ffn_in, bf* shared_out, f
 }
 
 // ---- UP finish_moe_routed tail (nc_engine.cu:2974-2976): latent RMSNorm -> latent_up
-void moe_routed_up(Run& r, const MoeWeights& m, bf* routed_out, float* x32 = nullptr) {
+void moe_routed_up(Run& r, const MoeWeights& m, bf* routed_out, float* x32 = nullptr, bool normed = false) {   // normed: the runner did the norm
     Scratch& s = r.s;
-    nc_rmsnorm_f32_to_bf16(s.latent_accum, B(m.routed_norm), B(s.latent_normed), r.T, kLatent, kRmsEps, r.st, nullptr);
+    if (!normed) nc_rmsnorm_f32_to_bf16(s.latent_accum, B(m.routed_norm), B(s.latent_normed), r.T, kLatent, kRmsEps, r.st, nullptr);
     r.linear_out(B(s.latent_normed), m.latent_up, routed_out, x32);
 }
 
@@ -592,6 +592,15 @@ ExpertCall expert_call(Run& r, int layer, int moe_ord) {
     c.latent_out = r.s.latent_accum;
     c.stream = r.st;
     return c;
+}
+
+/// offers the runner the norm behind the experts' sum.  latent_normed has a place of its own in a window's and the drafter's scratch, so
+/// the runner may write it before the mixer has run; not for a prompt's region (prompt_layout.hpp)
+void offer_norm(ExpertCall& c, const Run& r, const MoeWeights& m, bool* done) {
+    c.norm_w = U(m.routed_norm);
+    c.normed = r.s.latent_normed;
+    c.norm_eps = kRmsEps;
+    c.normed_done = done;
 }
 
 bool check_common(Scratch* s, const LayerWeights* w, int T, std::string& err, bool kv_only = false) {
@@ -641,6 +650,7 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
     const bool pb = true;            // GGUF: read / write / mix vectors are prebaked
     const float eps = kRmsEps;
     ExpertCall call{};
+    bool normed = false;   // the runner did the norm of the experts' sum
 
     // FIX D1 (STRATA_NANO_HC_FUSE): the MoE read and the mixer's read in one pass, the mixer's write and the FFN read in one
     const bool fuse = hc_fuse_on() && nc_wide_fuse_ok(H, R);
@@ -667,6 +677,7 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
         else nc_wide_read_rmsnorm(streams, w.moe.hc_moe_read, B(w.moe.pre_exp_norm), B(s.shortcut), T, H, R, eps, r.st, pb, nullptr);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindRouter, r.st); moe_router(r, w.moe, B(s.shortcut));
         call = expert_call(r, row.layer, row.moe_ord);
+        offer_norm(call, r, w.moe, &normed);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindExpBegin, r.st); if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
     }
 
@@ -701,7 +712,7 @@ bool block(BlockCtx& ctx, const NanoLayer& row, int T, int64_t pos0, StateMode m
         if (!fuse_ffn) nc_wide_read_rmsnorm(streams, w.ffn.read, B(w.ffn_norm), B(s.ffn_in), T, H, R, eps, r.st, pb, nullptr);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindShared, r.st); moe_shared(r, w.moe, B(s.ffn_in), B(s.shared_out), o_sh);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindExpFinish, r.st); if (ctx.experts.finish && !ctx.experts.finish(ctx.experts.user, call, err)) return false;
-        if (ctx.mark) ctx.mark(ctx.mark_user, kKindRoutedUp, r.st); moe_routed_up(r, w.moe, B(s.routed_out), o_ro);
+        if (ctx.mark) ctx.mark(ctx.mark_user, kKindRoutedUp, r.st); moe_routed_up(r, w.moe, B(s.routed_out), o_ro, normed);
         if (ctx.mark) ctx.mark(ctx.mark_user, kKindHc, r.st); last_write(u_ro, u_sh, w.ffn.write, w.ffn.mix_diag, mid);
     }
     if (ctx.mark) ctx.mark(ctx.mark_user, kKindOut, r.st); return true;
@@ -802,11 +813,13 @@ bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::stri
     if (has_sc) nano_rmsnorm_two(s.mtp_res, U(m.attn_norm), s.normed, U(m.moe.pre_exp_norm), s.shortcut, T, H, eps, r.st);
     else nc_rmsnorm_bf16(B(s.mtp_res), B(m.attn_norm), B(s.normed), T, H, eps, r.st);
     ExpertCall call{};
+    bool normed = false;
     uint16_t* res = s.mtp_res + (size_t) (T - A) * H;
     if (has_sc) {
         r.T = A;
         moe_router(r, m.moe, B(s.shortcut) + (size_t) (T - A) * H);
         call = expert_call(r, kLayers, kMoeLayers);
+        offer_norm(call, r, m.moe, &normed);
         if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
         r.T = T;
     }
@@ -817,11 +830,12 @@ bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::stri
     if (!has_sc) {
         moe_router(r, m.moe, B(s.ffn_in));
         call = expert_call(r, kLayers, kMoeLayers);
+        offer_norm(call, r, m.moe, &normed);
         if (ctx.experts.begin && !ctx.experts.begin(ctx.experts.user, call, err)) return false;
     }
     moe_shared(r, m.moe, B(s.ffn_in), B(s.shared_out));
     if (ctx.experts.finish && !ctx.experts.finish(ctx.experts.user, call, err)) return false;
-    moe_routed_up(r, m.moe, B(s.routed_out));
+    moe_routed_up(r, m.moe, B(s.routed_out), nullptr, normed);
 
     nano_add2_rmsnorm(res, s.routed_out, s.shared_out, ctx.h_row, U(m.shared_head_norm), ctx.h_out, A, H, eps, r.st, ctx.h_act);
     return true;

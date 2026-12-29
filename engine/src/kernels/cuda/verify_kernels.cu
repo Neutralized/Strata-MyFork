@@ -2466,11 +2466,21 @@ __device__ __forceinline__ void bounded_wait(const volatile uint32_t* flag, uint
     }
     __threadfence_system();
 }
+#if STRATA_LANE_OPS_AMD
+typedef int32_t MappedI32x4 __attribute__((ext_vector_type(4)));   // 16 bytes a (volatile) load
+#endif
 __global__ void wait_handoff_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, int32_t* __restrict__ dst,
                                              const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) bounded_wait(flag, value, err);
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = lanes::global_mem(src)[i];
+    int first = 0;   // the words before it are copied four at a time
+#if STRATA_LANE_OPS_AMD
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15) == 0) {
+        first = n & ~3;
+        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((MappedI32x4*) dst)[i] = lanes::global_mem((const volatile MappedI32x4*) src)[i];
+    }
+#endif
+    for (int i = first + threadIdx.x; i < n; i += blockDim.x) dst[i] = lanes::global_mem(src)[i];
 }
 // block = row
 __global__ void wait_handoff_rows_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, float4* __restrict__ dst,
