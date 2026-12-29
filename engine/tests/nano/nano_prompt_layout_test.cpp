@@ -234,6 +234,9 @@ int main() {
             CHECK((table[(size_t) i].live & table[(size_t) j].live) != 0, "buffers %d and %d hold data together, no step in common", i, j);
         }
     }
+    // Run::q_src (nano_block.cu) knows an input of up to 8 rows again by its address: inputs of one width in a row must differ in it
+    for (const auto& p : {std::array<int, 2>{kGShortcut, kGNormed}, std::array<int, 2>{kSShortcut, kSNormed}, std::array<int, 2>{kSNormed, kSQinRows}})
+        CHECK(needs.with[(size_t) p[0]][(size_t) p[1]], "inputs %d and %d may lie at one address", p[0], p[1]);
     std::printf("%d live steps, %d pairs of buffers that hold data together\n", steps_seen, pairs);
 
     // ---- the layouts
