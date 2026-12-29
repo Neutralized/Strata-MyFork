@@ -1128,6 +1128,7 @@ struct Options {
     std::string window_hashes;
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
     std::string mtp;
+    std::string trunk_gguf;            // NemoChonk-Nano: the official weights of the matrices the model is served with in FP8, in the place of --native's
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
@@ -1374,6 +1375,8 @@ void usage() {
                  "                       GR MMVF, BF16, head, dense + PLE key, MoE combine, GDN, router, QSA,\n"
                  "                       indexer, RoPE, PLE postops, and the CPU q8_0 contract unless the\n"
                  "                       expert cache is on. Individual --native-* flags stay for A/B.\n"
+                 "  --trunk-gguf PATH    NemoChonk-Nano: the official weights of the matrices the model is served with in FP8 (and of the indexer's two beside them),\n"
+                 "                       in the place of --native's Q8_0 ones; everything else stays --native's\n"
                  "  --native-head-gguf PATH  the output head on the native kernels (its GGUF type), from model shard 1; requires --stream-token\n"
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
@@ -4301,6 +4304,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--trunk-gguf") o.trunk_gguf = next("--trunk-gguf");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
@@ -6253,6 +6257,7 @@ int main(int argc, char** argv) {
         nopt.devices[1] = split_devs.empty() ? cur_dev : split_devs.front();
         nopt.split_layer = split_at.empty() ? strata::nano::kLayers : (int) split_at.front();
         nopt.mtp_path = o.mtp;
+        nopt.trunk_path = o.trunk_gguf;
         nopt.head_planes = !o.mtp.empty() && strata::core::MtpDrafter::nano_shares_head();
         // Only a drafter on the first card reads the token table there (0.8 GiB; the windows and the prompt read the host's rows): not
         // one on the split's second card.  Left on the card where that is settled later: a split that can still be given up (auto), and
@@ -6276,13 +6281,14 @@ int main(int argc, char** argv) {
         nano_dbg_sync("after load_weights");
         strata::nano::g_split_layer = nopt.split_layer;
         std::fprintf(stderr, "strata-nano: NemoChonk-Nano loaded in %.1f s: CUDA%d blocks 0-%d%s (%.2f GiB), CUDA%d %s (%.2f GiB); "
-                             "experts %s\n",
+                             "experts %s%s\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - nano_t0).count(), nopt.devices[0],
                      nopt.split_layer - 1, nopt.split_layer >= strata::nano::kLayers ? " + head" : "",
                      strata::nano::g_weights.device_bytes[0] / 1073741824.0, nopt.devices[1],
                      nopt.split_layer >= strata::nano::kLayers ? "-" : (std::string("blocks ") + std::to_string(nopt.split_layer) + "-39 + head").c_str(),
                      strata::nano::g_weights.device_bytes[1] / 1073741824.0,
-                     strata::nano::g_weights.has_mtp ? "+ the MTP block" : "(no MTP head)");
+                     strata::nano::g_weights.has_mtp ? "+ the MTP block" : "(no MTP head)",
+                     o.trunk_gguf.empty() ? "" : ("; FP8 matrices from " + o.trunk_gguf).c_str());
     }
     strata::core::NativeEmbed native_embed;
     if (false) {   // the Qwen token embedding: NemoChonk-Nano's is in nano::program_weights()->embd
@@ -14964,6 +14970,7 @@ int main(int argc, char** argv) {
                 in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
+                if (!o.trunk_gguf.empty()) files.push_back({"nano trunk", o.trunk_gguf});
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
                 if (!o.pack.empty()) {
                     for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});

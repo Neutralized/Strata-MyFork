@@ -45,6 +45,7 @@ enum class NcQuantType : uint8_t {
     F32 = 2,
     Q8_0 = 4,   // 32 elems, 34 B
     F32_IN_BF16 = 5,   // NANO: F32 values that are all exact bf16, stored as bf16 (raw); the F32 kernels' arithmetic and bits
+    TRUNK_FP8 = 6,     // NANO: trunk_format.hpp; nano_trunk_linear only
     UNKNOWN = 255
 };
 inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept { return qt == NcQuantType::Q8_0; }
@@ -215,6 +216,22 @@ bool nano_bf16_q8x_linear(const __nv_bfloat16* A, const void* WB, int NB, float*
 bool nano_q8x_on();
 int nano_q8x_layout(int K, int N, int M);     ///< the kernel layout for a shape (gfx12, measured by nano_q8x_bench)
 void nano_q8x_force_layout(int layout);       ///< tests: -1 = by shape
+/// nano_trunk.cu: products of a trunk file's matrices, FP8 (kTrunkFp8) or, for more than 8 rows, BF16, with fp16 rows A [T][K], K a multiple of 128.  The output is Cf
+/// (F32) when given, else `split`'s buffers, else C (fp16).  An FP8 matrix's inputs are rounded as the model's reference does it; `in`: how, for
+/// more than 8 rows (up to 8 are rounded inside the product).  act_clamp > 0: C takes the clamped ReLU^2 of the product; with more than 8 rows it
+/// has these already rounded, as the down projection's inputs (TrunkIn::done).  false: not taken, and nothing else takes these matrices.
+enum class TrunkIn { keep, own, done };       ///< a rounded copy in b.f32; in place (nobody reads A after this); they are FP8 values already
+bool nano_trunk_linear(bool fp8, const __nv_bfloat16* A, const void* W, int K, int N, int T, __nv_bfloat16* C, float* Cf, const NanoSplit6* split,
+                       const NanoLinBufs& b, cudaStream_t stream, float act_clamp = 0.0f, TrunkIn in = TrunkIn::keep);
+/// An FP8 matrix, F32 rows A [T][K], T <= 8, F32 out
+bool nano_trunk_linear_from_f32(const float* A, const void* W, int K, int N, int T, float* C, cudaStream_t stream);
+/// One product, T <= 8, of an FP8 matrix's rows (columns 0 .. N8 - 1) and a BF16 one's (the next NB), into split buffers
+bool nano_trunk_fp8_bf16(const __nv_bfloat16* A, const void* W8, int N8, const void* WB, int NB, const NanoSplit6& split, int K, int T, cudaStream_t stream);
+/// rows n0 .. n0 + n - 1 of a matrix as fp16; n values of whole rows rounded as an FP8 matrix's inputs (in == out: in place)
+void nano_trunk_widen(bool fp8, const void* W, int n0, int n, int K, uint16_t* out, cudaStream_t stream);
+void nano_trunk_round_inputs(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t stream);
+inline constexpr int kTrunkLayouts = 6;
+void nano_trunk_force_layout(int layout);     ///< tests: -1 = the products' own
 /// -1 (default): T <= 8 native_mmvq, larger T the WMMA GEMM when STRATA_WMMA_GEMM is on; 0: UP's path everywhere (tests);
 /// 1: the Qwen4 kernels everywhere (tests).
 void nano_linear_set_mode(int mode);

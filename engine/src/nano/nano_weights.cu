@@ -8,6 +8,8 @@
 #include "strata/nano/act16.hpp"
 #include "strata/nano/load_convert.hpp"
 #include "strata/nano/retention.hpp"
+#include "strata/nano/scratch.hpp"
+#include "strata/nano/trunk_format.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -18,12 +20,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <thread>
 #include <vector>
 
 namespace strata::nano {
@@ -35,12 +39,35 @@ size_t row_bytes_of(uint32_t type, int cols) {
     return (size_t) (cols / be) * (size_t) bb;
 }
 
+/// Bytes of a row in the form a matrix has on the card
+size_t loaded_row_bytes(uint32_t type, int cols) { return type == kTrunkFp8 ? trunk_fp8_row_bytes(cols) : row_bytes_of(type, cols); }
+
+/// Whether the model is served with this matrix of block `layer` in FP8 (the official weights carry FP8 scales for these only)
+bool served_in_fp8(int layer, const std::string& s) {
+    if (s == "ffn_up.weight" || s == "ffn_down.weight" || s == "ffn_up_shexp.weight" || s == "ffn_down_shexp.weight") return true;
+    return is_dsa(layer) && (s == "attn_q.weight" || s == "attn_k.weight" || s == "attn_v.weight" || s == "attn_output.weight" || s == "indexer.attn_q_b.weight");
+}
+
+/// The matrices of block `layer` a trunk file has: the FP8 ones and, in BF16, the indexer's two that are multiplied in one launch with q, k, v
+bool trunk_file_has(int layer, const std::string& s) {
+    return served_in_fp8(layer, s) || (is_dsa(layer) && (s == "indexer.attn_k.weight" || s == "indexer.proj.weight"));
+}
+
+/// A matrix as it goes to the card: its rows in the file, or packed to FP8
+struct Loaded {
+    const uint8_t* p = nullptr;
+    uint32_t type = 0;
+    std::vector<uint8_t> own;
+};
+
 /// The upload context: one GGUF model (trunk or MTP file), the target slot, the weights' bookkeeping.
 struct Up {
     ModelWeights& w;
     const strata::GgufModel& m;
     int slot = 0;
     std::string& err;
+    int layer = -1;                                      ///< the block being loaded
+    const strata::GgufModel* over = nullptr;             ///< a trunk file: its matrices come before m's
 
     bool set_device() {
         const cudaError_t e = cudaSetDevice(w.devices[slot]);
@@ -65,10 +92,36 @@ struct Up {
     }
     const strata::TensorInfo* find(const std::string& name, const uint8_t*& data) {
         size_t s = 0;
-        const strata::TensorInfo* t = m.find(name, &s);
+        const strata::GgufModel& f = over != nullptr && over->find(name) != nullptr ? *over : m;
+        const strata::TensorInfo* t = f.find(name, &s);
         if (t == nullptr) { err = "missing " + name; return nullptr; }
-        data = m.shard(s).tensor_data(*t);
+        data = f.shard(s).tensor_data(*t);
         return t;
+    }
+    /// The matrix `name` in the form it has on the card
+    bool matrix(const std::string& name, int rows, int cols, Loaded& l) {
+        const strata::TensorInfo* t = find(name, l.p);
+        if (t == nullptr) return false;
+        l.type = t->type;
+        const size_t rb = row_bytes_of(t->type, cols);
+        if (rb == 0 || strata::tensor_payload_bytes(*t) != (size_t) rows * rb) { err = name + ": not [" + std::to_string(rows) + " x " + std::to_string(cols) + "]"; return false; }
+        const std::string bp = "blk." + std::to_string(layer) + ".";
+        if (over == nullptr || over->find(name) == nullptr || name.compare(0, bp.size(), bp) != 0 || !served_in_fp8(layer, name.substr(bp.size()))) return true;
+        const size_t to = trunk_fp8_row_bytes(cols);
+        l.own.resize((size_t) rows * to);
+        std::atomic<bool> exact{true};
+        std::vector<std::thread> pool;
+        constexpr int kThreads = 8;
+        for (int i = 0; i < kThreads; ++i)
+            pool.emplace_back([&, i] {
+                for (int r = (int) ((int64_t) rows * i / kThreads); r < (int) ((int64_t) rows * (i + 1) / kThreads); ++r)
+                    if (!trunk_fp8_pack_row(l.p + (size_t) r * rb, cols, l.own.data() + (size_t) r * to)) exact = false;
+            });
+        for (std::thread& t1 : pool) t1.join();
+        if (!exact) { err = name + ": the trunk file's values are not FP8 (E4M3 with a power of two for 32 inputs)"; return false; }
+        l.p = l.own.data();
+        l.type = kTrunkFp8;
+        return true;
     }
     /// F32 values of a F32 / F16 tensor (UP read_tensor_f32 for these types).
     bool f32_values(const std::string& name, size_t n, std::vector<float>& out) {
@@ -87,17 +140,15 @@ struct Up {
 
     /// UP gguf_upload_linear's raw path: the block bytes unchanged (`at`: into memory the caller has).
     bool raw(const std::string& name, int rows, int cols, QMat& q, uint8_t* at = nullptr) {
-        const uint8_t* p = nullptr;
-        const strata::TensorInfo* t = find(name, p);
-        if (t == nullptr) return false;
+        Loaded l;
+        if (!matrix(name, rows, cols, l)) return false;
         q = QMat{};
-        q.type = t->type;
+        q.type = l.type;
         q.rows = rows;
         q.cols = cols;
-        q.row_bytes = row_bytes_of(t->type, cols);
-        if (q.row_bytes == 0 || strata::tensor_payload_bytes(*t) != q.bytes()) { err = name + ": not [" + std::to_string(rows) + " x " + std::to_string(cols) + "]"; return false; }
+        q.row_bytes = loaded_row_bytes(l.type, cols);
         void* d = at != nullptr ? at : alloc(q.bytes());
-        if (d == nullptr || !h2d(d, p, q.bytes())) return false;
+        if (d == nullptr || !h2d(d, l.p, q.bytes())) return false;
         q.d = (const uint8_t*) d;
         return true;
     }
@@ -141,28 +192,26 @@ struct Up {
     /// `stacked` false (nothing allocated) when the types differ, as UP falls back.
     bool stack(const std::vector<std::pair<std::string, int>>& items, int cols, QMat& fused, QMat* const* views, bool& stacked) {
         stacked = false;
-        std::vector<const uint8_t*> src(items.size());
+        std::vector<Loaded> src(items.size());
         uint32_t type = 0;
         int total = 0;
         for (size_t i = 0; i < items.size(); ++i) {
-            const strata::TensorInfo* t = find(items[i].first, src[i]);
-            if (t == nullptr) return false;
-            if (i == 0) type = t->type;
-            else if (t->type != type) return true;
+            if (!matrix(items[i].first, items[i].second, cols, src[i])) return false;
+            if (i == 0) type = src[i].type;
+            else if (src[i].type != type) return true;
             total += items[i].second;
         }
         fused = QMat{};
         fused.type = type;
         fused.rows = total;
         fused.cols = cols;
-        fused.row_bytes = row_bytes_of(type, cols);
-        if (fused.row_bytes == 0) { err = items[0].first + ": no block size"; return false; }
+        fused.row_bytes = loaded_row_bytes(type, cols);
         uint8_t* d = (uint8_t*) alloc(fused.bytes());
         if (d == nullptr) return false;
         size_t off = 0;
         for (size_t i = 0; i < items.size(); ++i) {
             const size_t nb = (size_t) items[i].second * fused.row_bytes;
-            if (!h2d(d + off, src[i], nb)) return false;
+            if (!h2d(d + off, src[i].p, nb)) return false;
             QMat& v = *views[i];
             v = fused;
             v.rows = items[i].second;
@@ -246,7 +295,13 @@ struct Up {
         const int H = kHidden;
         QMat* views[5] = {&a.wq, &a.wk, &a.wv, &a.idx_wk, &a.idx_proj};
         bool stacked = false;
-        if (!stack({{bp + ".attn_q.weight", kDsaQ}, {bp + ".attn_k.weight", kDsaHeadDim}, {bp + ".attn_v.weight", kDsaHeadDim},
+        if (over != nullptr) {   // a trunk file: q, k, v in FP8, the indexer's two in BF16
+            bool two = false;
+            if (!stack({{bp + ".attn_q.weight", kDsaQ}, {bp + ".attn_k.weight", kDsaHeadDim}, {bp + ".attn_v.weight", kDsaHeadDim}}, H, a.in_fp8, views, stacked) ||
+                !stack({{bp + ".indexer.attn_k.weight", kIdxDim}, {bp + ".indexer.proj.weight", kIdxHeads}}, H, a.in_bf16, views + 3, two))
+                return false;
+            if (!stacked || !two || a.in_fp8.type != kTrunkFp8 || a.in_bf16.type != kGgufBF16) { err = bp + ": the DSA inputs are not a trunk file's FP8 and BF16"; return false; }
+        } else if (!stack({{bp + ".attn_q.weight", kDsaQ}, {bp + ".attn_k.weight", kDsaHeadDim}, {bp + ".attn_v.weight", kDsaHeadDim},
                     {bp + ".indexer.attn_k.weight", kIdxDim}, {bp + ".indexer.proj.weight", kIdxHeads}},
                    H, a.in_fused, views, stacked))
             return false;
@@ -281,6 +336,29 @@ struct Up {
     }
 };
 
+/// A trunk file has exactly the matrices trunk_file_has names, in BF16 and the trunk's shapes
+bool check_trunk_file(const strata::GgufModel& m, const strata::GgufModel& trunk, std::string& err) {
+    const auto dims = [](std::vector<uint64_t> d) { while (d.size() > 1 && d.back() == 1) d.pop_back(); return d; };
+    size_t want = 0, have = 0;
+    for (int l = 0; l < kLayers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        for (size_t s = 0; s < trunk.size(); ++s)
+            for (const strata::TensorInfo& t : trunk.shard(s).tensors()) {
+                if (t.name.compare(0, bp.size(), bp) != 0 || !trunk_file_has(l, t.name.substr(bp.size()))) continue;
+                ++want;
+                size_t at = 0;
+                const strata::TensorInfo* o = m.find(t.name, &at);
+                if (o == nullptr || o->type != kGgufBF16 || dims(o->shape) != dims(t.shape) || !m.in_bounds(*o, at)) {
+                    err = m.meta().path() + ": " + t.name + (o == nullptr ? " is missing" : " is not BF16 of the trunk's shape");
+                    return false;
+                }
+            }
+    }
+    for (size_t s = 0; s < m.size(); ++s) have += m.shard(s).tensors().size();
+    if (have != want) { err = m.meta().path() + ": " + std::to_string(have) + " tensors, a trunk file has " + std::to_string(want); return false; }
+    return true;
+}
+
 bool check_file(const strata::GgufModel& m, bool mtp, std::string& err) {
     strata::core::ModelGeometry g;
     int64_t top_k = 0;
@@ -301,15 +379,22 @@ bool load_weights(const std::string& trunk_shard, const LoadOptions& opt, ModelW
     w.split_layer = opt.split_layer;
     w.devices[0] = opt.devices[0];
     w.devices[1] = opt.devices[1];
+    std::unique_ptr<strata::GgufModel> trunk_file;   // closed again once its matrices are on the cards
     try {
         w.trunk = std::make_shared<strata::GgufModel>(strata::gguf_split_paths(trunk_shard));
         if (!opt.mtp_path.empty()) w.mtp_file = std::make_shared<strata::GgufModel>(std::vector<std::string>{opt.mtp_path});
+        if (!opt.trunk_path.empty()) trunk_file = std::make_unique<strata::GgufModel>(std::vector<std::string>{opt.trunk_path});
     } catch (const std::exception& e) {
         err = e.what();
         return false;
     }
     if (!check_file(*w.trunk, false, err)) return false;
     if (w.mtp_file && !check_file(*w.mtp_file, true, err)) return false;
+    if (trunk_file && !check_trunk_file(*trunk_file, *w.trunk, err)) return false;
+    for (int i = 0; trunk_file && i < 2; ++i) {
+        cudaSetDevice(w.devices[i]);
+        if (!trunk_file_ready(err)) return false;
+    }
 
     const NanoLayerTable& table = kLayerTable;
     for (int l = 0; l < kLayers; ++l) {
@@ -317,7 +402,7 @@ bool load_weights(const std::string& trunk_shard, const LoadOptions& opt, ModelW
         L.layer = l;
         L.row = table[l];
         L.device = l < w.split_layer ? 0 : 1;
-        Up u{w, *w.trunk, L.device, err};
+        Up u{w, *w.trunk, L.device, err, l, trunk_file.get()};
         if (!u.set_device()) return false;
         const std::string bp = "blk." + std::to_string(l);
         if (!u.bf16(bp + ".attn_norm.weight", kHidden, L.attn_norm) || !u.conn(l, false, L.attn)) return false;
@@ -331,6 +416,7 @@ bool load_weights(const std::string& trunk_shard, const LoadOptions& opt, ModelW
             L.moe.expert_row = l;
         }
     }
+    trunk_file.reset();
     std::fprintf(stderr, "strata nano: retention constants: %d in F32 from the official release, %d as the GGUF has them (fp16)\n", w.ret_exact, w.ret_file);
     {   // the head on the last device (UP: gl = gpus[n_gpus - 1])
         Up u{w, *w.trunk, 1, err};

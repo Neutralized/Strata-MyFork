@@ -53,7 +53,7 @@ inline constexpr int kDsaFusedRows = kDsaQ + 2 * kDsaHeadDim + kIdxDim + kIdxHea
 /// One matrix on the device in its GGUF block form: `rows` output features of `cols` inputs, `row_bytes` apart.
 struct QMat {
     const uint8_t* d = nullptr;   ///< device; row r at d + r * row_bytes
-    uint32_t type = 0;            ///< GGUF type: kGgufQ8_0 (34 B / 32 values) or kGgufF32
+    uint32_t type = 0;            ///< GGUF type: kGgufQ8_0 (34 B / 32 values), kGgufF32 or kGgufBF16; or kTrunkFp8 (trunk_format.hpp)
     int rows = 0;                 ///< N (GGUF dim 1)
     int cols = 0;                 ///< K (GGUF dim 0)
     size_t row_bytes = 0;
@@ -90,6 +90,8 @@ struct GdpWeights {
 struct DsaWeights {
     QMat in_fused;                    ///< trunk: Q8_0 [4740 x 3072] attn_q | attn_k | attn_v | indexer.attn_k | indexer.proj; MTP: none
     QMat in_four;                          ///< q, k, v, indexer k stacked where proj is of another type (the MTP block), else empty
+    QMat in_fp8;                      ///< a trunk file's (--trunk-gguf): FP8 [4608 x 3072] attn_q | attn_k | attn_v; in_fused is empty then
+    QMat in_bf16;                     ///< and BF16 [132 x 3072] indexer.attn_k | indexer.proj
     QMat wq;                          ///< attn_q.weight          [4096 x 3072]
     QMat wk;                          ///< attn_k.weight          [256 x 3072]
     QMat wv;                          ///< attn_v.weight          [256 x 3072]
@@ -163,6 +165,7 @@ struct LoadOptions {
     int devices[2] = {0, 1};                ///< GPU ids for slot 0 and slot 1
     int split_layer = kSplitLayer;
     std::string mtp_path;                   ///< the MTP GGUF ("" = no MTP block)
+    std::string trunk_path;                 ///< a trunk file ("" = none): its matrices replace the GGUF's of the same names (trunk_format.hpp)
     bool embd_on_device = true;
     bool head_planes = false;               ///< output.weight in two halves (head_planes_make)
 };

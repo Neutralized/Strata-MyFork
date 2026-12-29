@@ -9,6 +9,7 @@
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/prompt_layout.hpp"
 #include "strata/nano/scratch.hpp"
+#include "strata/nano/trunk_format.hpp"
 #include "strata/nano/weight_slice.hpp"
 #include "strata/nano/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -50,12 +51,19 @@ constexpr int kIdxTile = 32;   // UP GpuCtx::IDX_TILE
 
 NcLinearWeight lin(const QMat& m) {
     NcLinearWeight w;
-    w.qtype = (m.type == kGgufF32) ? NcQuantType::F32 : (m.type == kGgufBF16) ? NcQuantType::F32_IN_BF16 : NcQuantType::Q8_0;
+    w.qtype = (m.type == kGgufF32) ? NcQuantType::F32 : (m.type == kGgufBF16) ? NcQuantType::F32_IN_BF16 : m.type == kTrunkFp8 ? NcQuantType::TRUNK_FP8 : NcQuantType::Q8_0;
+    if (w.qtype == NcQuantType::Q8_0 && m && m.type != kGgufQ8_0) {
+        std::fprintf(stderr, "[nano] FATAL: no product for a matrix of type %u (%d x %d)\n", m.type, m.rows, m.cols);
+        std::abort();
+    }
     w.raw = const_cast<uint8_t*>(m.d);
     w.N = m.rows;
     w.K = m.cols;
     return w;
 }
+
+/// a trunk file's FP8 matrix (trunk_format.hpp): nano_trunk.cu's products and nothing else
+bool trunk(const QMat& m) { return m.type == kTrunkFp8; }
 
 NanoLinBufs lin_bufs(Scratch& s) {
     NanoLinBufs b;
@@ -82,7 +90,29 @@ struct Run {
     int T;
     const bf* q_src = nullptr;
     int q_K = 0;
-    void linear(const bf* A, const QMat& W, bf* C, float act = 0.0f) {   // C in the activations' format
+    /// a trunk file's product; `in`: what may happen to A's rows, which an FP8 matrix takes rounded (more than 8 rows)
+    void trunk_linear(const bf* A, const QMat& W, bf* C, float* C32, const NanoSplit6* sp = nullptr, float act = 0.0f, TrunkIn in = TrunkIn::keep) {
+        if (!nano_trunk_linear(W.type == kTrunkFp8, A, W.d, W.cols, W.rows, T, C, C32, sp, lin_bufs(s), st, act, in)) no_path(lin(W));
+    }
+    /// the products of A with `a` (FP8) and `b` (BF16), whose columns follow each other in `sp`
+    void trunk_split(const bf* A, const QMat& a, const QMat& b, const NanoSplit6& sp) {
+        if (a.type != kTrunkFp8 || b.type != kGgufBF16 || a.cols != b.cols) no_path(lin(a));
+        if (T <= kNanoNarrowT) {
+            if (!nano_trunk_fp8_bf16(A, a.d, a.rows, b.d, b.rows, sp, a.cols, T, st)) no_path(lin(a));
+            return;
+        }
+        NanoSplit6 pa{}, pb{};
+        int i = 0, k = 0, at = 0;
+        for (; i < 6 && at < a.rows; at += sp.d[i++]) { pa.o[i] = sp.o[i]; pa.d[i] = sp.d[i]; }
+        if (at != a.rows) no_path(lin(a));
+        pa.half = sp.half & ((1u << i) - 1u); pa.wide = sp.wide & ((1u << i) - 1u);
+        pb.half = sp.half >> i; pb.wide = sp.wide >> i;
+        for (; i < 6; ++i, ++k) { pb.o[k] = sp.o[i]; pb.d[k] = sp.d[i]; }
+        trunk_linear(A, a, nullptr, nullptr, &pa);
+        trunk_linear(A, b, nullptr, nullptr, &pb);
+    }
+    void linear(const bf* A, const QMat& W, bf* C, float act = 0.0f, TrunkIn in = TrunkIn::keep) {   // C in the activations' format
+        if (trunk(W)) { trunk_linear(A, W, C, nullptr, nullptr, act, in); return; }
         const NcLinearWeight lw = lin(W);
         const bool ready = T <= kNanoNarrowT && A == q_src && q_K == lw.K;
         if (nano_q8_linear(A, lw, C, nullptr, T, lin_bufs(s), st, ready, nullptr, act)) {
@@ -97,7 +127,12 @@ struct Run {
         std::abort();
     }
     /// the product in one 16-bit format of the caller's choice (the attention's q, K, V, the indexer's rows): f16, else bf16
-    void linear_as(const bf* A, const QMat& W, bf* C, bool f16) {
+    void linear_as(const bf* A, const QMat& W, bf* C, bool f16, TrunkIn in = TrunkIn::keep) {
+        if (trunk(W)) {
+            const NanoSplit6 sp{{C}, {W.rows}, f16 ? 1u : 0u};
+            trunk_linear(A, W, nullptr, nullptr, &sp, 0.0f, in);
+            return;
+        }
         const NcLinearWeight lw = lin(W);
         if (!nano_act_f16() && !f16) { linear(A, W, C); return; }
         if (lw.qtype != NcQuantType::Q8_0 && nano_act_f16()) {
@@ -119,9 +154,9 @@ struct Run {
     float* gates() const { return T <= kNanoNarrowT ? s.w_decay : s.p_decay; }
     float* gates_b() const { return T <= kNanoNarrowT ? s.w_beta : s.p_beta; }
     /// a layer's last projection: into C32 as F32 when given, else into C as bf16
-    void linear_out(const bf* A, const QMat& W, bf* C, float* C32) {
-        if (C32) linear_f32(A, W, C32);
-        else linear(A, W, C);
+    void linear_out(const bf* A, const QMat& W, bf* C, float* C32, TrunkIn in = TrunkIn::keep) {
+        if (C32) linear_f32(A, W, C32, in);
+        else linear(A, W, C, 0.0f, in);
     }
     /// an up projection and its clamped ReLU^2: in one launch rounded once (f32_mid), else the product in bf16, then the activation
     void linear_act(const bf* A, const QMat& W, bf* C, int n) {
@@ -132,7 +167,20 @@ struct Run {
     }
     /// up projection, its clamped ReLU^2, down projection.  A window with F32 updates (C32) and fp16 activations keeps the inner rows F32 too, in
     /// lin_f32: only a product nano_q8x does not take writes that
+    /// A trunk file's rows may be rounded in place (prompts): nothing reads an FFN's input after it
     void ffn(const bf* A, const QMat& up, const QMat& down, bf* inner, bf* C, float* C32) {
+        if (trunk(up) || trunk(down)) {
+            if (up.type != kTrunkFp8 || down.type != kTrunkFp8 || C32 == nullptr) no_path(lin(up));
+            if (T > kNanoNarrowT) {
+                trunk_linear(A, up, inner, nullptr, nullptr, kClamp, TrunkIn::own);   // (stored as the FP8 values the next one takes)
+                trunk_linear(inner, down, nullptr, C32, nullptr, 0.0f, TrunkIn::done);
+            } else {
+                if ((size_t) T * (size_t) up.rows > s.lin_f32_elems) no_path(lin(up));
+                trunk_linear(A, up, nullptr, s.lin_f32, nullptr, kClamp);
+                if (!nano_trunk_linear_from_f32(s.lin_f32, down.d, down.cols, down.rows, T, C32, st)) no_path(lin(down));
+            }
+            return;
+        }
         const NcLinearWeight u = lin(up), d = lin(down);
         if (C32 != nullptr && T <= kNanoNarrowT && mid() && nano_act_f16() && u.qtype == NcQuantType::Q8_0 && d.qtype == NcQuantType::Q8_0 && d.K % 128 == 0 &&
             (size_t) T * (size_t) u.N <= s.lin_f32_elems && nano_q8x_linear(A, u.raw, u.K, u.N, T, nullptr, s.lin_f32, nullptr, st, kClamp)) {
@@ -157,7 +205,8 @@ struct Run {
         for (int i = 0; i < 6; ++i)
             if ((sp.half >> i) & 1u) nano_bf16_to_f16(sp.o[i], (int64_t) T * sp.d[i], st);   // rounded twice: the fallback only
     }
-    void linear_f32(const bf* A, const QMat& W, float* C) {
+    void linear_f32(const bf* A, const QMat& W, float* C, TrunkIn in = TrunkIn::keep) {
+        if (trunk(W)) { trunk_linear(A, W, nullptr, C, nullptr, 0.0f, in); return; }
         const NcLinearWeight lw = lin(W);
         if (nano_q8_linear(A, lw, nullptr, C, T, lin_bufs(s), st, T <= kNanoNarrowT && A == q_src && q_K == lw.K)) {
             if (T <= kNanoNarrowT) { q_src = A; q_K = lw.K; }
@@ -363,13 +412,17 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
     const bf* p_ik = B(s.idx_k);
     const bf* p_iw = B(s.idx_w);
 
-    const bool fused = (bool) d.in_fused;   // UP fused_in_mode 5, else 0
+    const bool two = (bool) d.in_fp8;   // a trunk file's: q, K, V in FP8, the indexer's two in BF16, one launch in a window
+    const bool fused = (bool) d.in_fused || two;   // UP fused_in_mode 5, else 0
     const bool f16 = nano_kv_f16();   // --kv fp16: q, K, V, the indexer's keys, queries and head weights; only nano_dsa.cu's kernels read them
     const bool wmma = pos_d == nullptr && (T > strata::kernels::kVerifyNarrowT || f16 || nano_act_f16()) && nano_dsa_wmma_on();   // prompt rows (nano_dsa.cu)
     const bool a16 = nano_act_f16();
     if ((f16 || a16) && !wmma && pos_d == nullptr) kv_f16_unread("a prompt call without matrix cores");
     static const bool split_in = [] { const char* e = std::getenv("STRATA_NANO_SPLIT_EPI"); return e == nullptr || e[0] != '0'; }();
-    if (kv_only && (fused || (bool) d.in_four)) {   // k, v and the indexer's k lie behind q in the stack: one range of its rows
+    if (two) {
+        if (kv_only) r.no_path(lin(d.in_fp8));   // (the drafter's block only, whose weights are the MTP file's)
+        r.trunk_split(x_in, d.in_fp8, d.in_bf16, NanoSplit6{{B(s.dsa_q), B(s.dsa_k), B(s.dsa_v), B(s.idx_k), B(s.idx_w), nullptr}, {q_dim, kv_dim, kv_dim, idx_k_dim, idx_w_dim, 0}, f16 ? 31u : 0u});
+    } else if (kv_only && (fused || (bool) d.in_four)) {   // k, v and the indexer's k lie behind q in the stack: one range of its rows
         QMat in = fused ? d.in_fused : d.in_four;
         in.d += (size_t) q_dim * in.row_bytes;
         in.rows = 2 * kv_dim + idx_k_dim;
@@ -441,7 +494,7 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         r.T = T = 1;
     }
     auto idx_query = [&] {   // the indexer's queries from idx_qin, in the format of its keys
-        r.linear_as(B(s.idx_qin), d.idx_wq_b, B(s.idx_q), f16);
+        r.linear_as(B(s.idx_qin), d.idx_wq_b, B(s.idx_q), f16, TrunkIn::own);
     };
 
     const int32_t* sparse_ptr = nullptr;
@@ -520,12 +573,12 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
             nano_mqa_wmma(p_q + (size_t) t0 * q_dim, B(c.k), B(c.v), ids, kIdxTopK, B(s.dsa_o) + (size_t) t0 * q_dim, pos_start + t0, g,
                           r.st, c.stream.page_table);
         }
-        r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
+        r.linear_out(B(s.dsa_o), d.wo, x_out, x32, TrunkIn::own);
         return;
     }
     if (wmma) {
         nano_mqa_wmma(p_q, B(kc), B(vc), sparse_ptr, kIdxTopK, B(s.dsa_o), pos_start, T, r.st);
-        r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
+        r.linear_out(B(s.dsa_o), d.wo, x_out, x32, TrunkIn::own);
         return;
     }
     const int mqa_max_kv = sparse_ptr ? kIdxTopK : (pos_start + T);
@@ -548,13 +601,13 @@ void dsa_mixer(Run& r, const DsaWeights& d, const DsaStateRef& c, const bf* x_in
         page_table = c.stream.page_table;
     }
     if (nano_mqa_window(p_q, kc, vc, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_d, T, r.st, page_table)) {
-        r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
+        r.linear_out(B(s.dsa_o), d.wo, x_out, x32, TrunkIn::own);
         return;
     }
     if (f16 || a16) kv_f16_unread("this window's attention");
     nc_mqa_attention(p_q, kc, vc, sparse_ptr, kIdxTopK, B(s.dsa_o), s.attn_split_o, s.attn_split_ml, pos_start, T,
                      kDsaHeads, kDsaHeadDim, r.st, nullptr, NcKvType::BF16, false, pos_d, page_table);
-    r.linear_out(B(s.dsa_o), d.wo, x_out, x32);
+    r.linear_out(B(s.dsa_o), d.wo, x_out, x32, TrunkIn::own);
 }
 
 // ---- UP queue_moe_router (nc_engine.cu:2281-2332): router + bias top-10 + latent_down (the host copies are the runner's)
@@ -1148,9 +1201,9 @@ size_t widest_q8_weight(const LayerWeights& w) {
     cudaGetDevice(&dev);
     if (!nc_device_has_bf16_tc(dev)) return 0;
     size_t m = 0;
-    for (const QMat* q : {&w.eh_proj, &w.dsa.in_fused, &w.dsa.in_four, &w.dsa.wq, &w.dsa.wk, &w.dsa.wv, &w.dsa.idx_wk, &w.dsa.idx_proj, &w.dsa.wo,
+    for (const QMat* q : {&w.eh_proj, &w.dsa.in_fused, &w.dsa.in_four, &w.dsa.in_fp8, &w.dsa.in_bf16, &w.dsa.wq, &w.dsa.wk, &w.dsa.wv, &w.dsa.idx_wk, &w.dsa.idx_proj, &w.dsa.wo,
                           &w.dsa.idx_wq_b, &w.moe.latent_down, &w.moe.latent_up, &w.moe.shared_up, &w.moe.shared_down})
-        if (*q && q->type == kGgufQ8_0) m = std::max(m, (size_t) q->rows * (size_t) q->cols);
+        if (*q && (q->type == kGgufQ8_0 || q == &w.dsa.in_bf16 || trunk(*q))) m = std::max(m, (size_t) q->rows * (size_t) q->cols);
     return m;
 }
 
@@ -1213,6 +1266,12 @@ bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t 
     return true;
 }
 
+bool trunk_file_ready(std::string& err) {
+    const char* miss = !g_act_f16 ? "fp16 activations" : !nano_kv_f16() ? "fp16 K/V" : !f32_mid() ? "F32 updates of the streams" :
+                       nano_linear_mode() == 0 ? "the own linear kernels" : !nano_q8x_on() ? "STRATA_NANO_Q8X" : !nano_prompt_wmma() ? "a prompt on matrix cores (STRATA_WMMA_GEMM)" : nullptr;
+    if (miss != nullptr) err = std::string("a trunk file needs ") + miss;
+    return miss == nullptr;
+}
 bool prompt_lean() { return g_act_f16 && nano_kv_f16() && f32_mid() && nano_linear_mode() != 0 && nano_q8x_on() && nano_prompt_wmma(); }
 
 bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt::PromptLayout& l, int max_T, int64_t max_ctx, std::string& err, void* blas) {

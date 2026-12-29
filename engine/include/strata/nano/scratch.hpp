@@ -89,6 +89,9 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
 /// Every row of a prompt call goes through the fp16 / F32 path (STRATA_NANO_ACT_F16, _KV_F16, _F32_MID on matrix cores).  Its bf16 updates,
 /// the fused products, the 32-row selection, the window attention's partials and the MTP block's rows then have no writer and no reader.
 bool prompt_lean();
+/// Whether this start computes with a trunk file's matrices (--trunk-gguf) on the current card; else `err` says what is missing.  Asked before the
+/// blocks run: they stop the program at such a matrix otherwise
+bool trunk_file_ready(std::string& err);
 /// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
 /// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.
 bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
