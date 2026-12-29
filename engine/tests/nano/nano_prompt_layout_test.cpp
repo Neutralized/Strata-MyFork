@@ -225,6 +225,30 @@ int main() {
                 CHECK(p::prompt_super_chunk(t, r, target, true) == S, "read of %lld: %lld rows of room change its super-chunks", (long long) t, (long long) r);
         }
     CHECK(p::prompt_super_chunk(16640, 15360, 12288, true) < p::prompt_super_chunk(12000, 15360, 12288, true), "a longer read may need fewer rows");
+    // the staging slots: enough for every layer once the loan is out, and one fewer is not (or the cap)
+    for (const int per_layer : {0, 1, 60, 250, 400, 511, 512})
+        for (const int64_t front : {0, 40, 340, 900}) {
+            const int64_t lo = 14, hi = 40, slots = per_layer * (hi - lo);
+            std::vector<int32_t> res((size_t) (n::kLayers * n::kExperts), -1);
+            for (int64_t s = 0; s < slots; ++s)   // the hot end of each layer first, unevenly: later layers sit nearer the tail
+                res[(size_t) ((lo + (s * 7 + s / 97) % (hi - lo)) * n::kExperts + s / (hi - lo))] = (int32_t) s;
+            const auto first = [&](int s) { return slots - front - s; };
+            const auto missing = [&](int s) {
+                int most = 0;
+                for (int64_t l = lo; l < hi; ++l) {
+                    int held = 0;
+                    for (int e = 0; e < n::kExperts; ++e) held += res[(size_t) (l * n::kExperts + e)] >= 0 && res[(size_t) (l * n::kExperts + e)] < first(s);
+                    if (n::has_moe((int) l)) most = std::max(most, n::kExperts - held);
+                }
+                return most;
+            };
+            for (const int cap : {16, 128, 512}) {
+                const int s = p::prompt_staging_slots(res.data(), lo, hi, cap, first);
+                CHECK(s >= 16 && s <= cap, "%d staging slots", s);
+                CHECK(s == cap || missing(s) <= s, "%d staging slots, a layer misses %d", s, missing(s));
+                CHECK(s == 16 || missing(s - 1) > s - 1, "%d staging slots, %d would do", s, s - 1);
+            }
+        }
     // the check itself: buffers of steps that follow each other, laid on one place, must be found
     const p::PromptNeed need{4096, 327680, (size_t) 327680 * 1024, true};
     const int wrong[][2] = {{p::kIShared, p::kIInter}, {p::kIStage, p::kSTopk}, {p::kIRouted, p::kSNormed}, {p::kIRouted, p::kIStage}, {p::kGGate, p::kGWy}, {p::kIMix, p::kSShortcut}};

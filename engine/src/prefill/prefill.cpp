@@ -101,6 +101,7 @@
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/state.hpp"
 #include "strata/nano/weights.hpp"
+#include "strata/program/split_ring.hpp"
 namespace strata::nano::nk { bool nano_dsa_wmma_on(); }
 namespace strata::nano::nk { using NcStampFn = void (*)(int, cudaStream_t); extern NcStampFn g_nc_stamp; }   // nano_kernels.cu (measurement only)   // nano_dsa.cu (nano_kernels.cuh is a device header)
 #endif
@@ -3175,7 +3176,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         // the new loan; the pinned host buffers, the Stager's ring and threads, the streams and the BLAS handle stay.  Only for a
         // layout that was carved whole from a loan and a chunk its host buffers hold; anything else is set up anew.
         static const bool recarve_on = [] { const char* e = std::getenv("STRATA_NANO_RECARVE"); return e == nullptr || e[0] != '0'; }();
-        if (recarve_on && p.carved && chunk > 0 && chunk <= p.t_max && borrow != nullptr && borrow_bytes >= nano_bytes(*ss, chunk, false))
+        if (recarve_on && p.carved && chunk > 0 && chunk <= p.t_max && borrow != nullptr && borrow_bytes >= nano_least_bytes(*ss, chunk))
             return nano_recarve(chunk, borrow, borrow_bytes, err);
         return nano_init(*ss, src, cache, hr, chunk, st, err, borrow, borrow_bytes);
     }
@@ -10585,8 +10586,15 @@ uint16_t nano_float_to_bf16(float f) {   // round to nearest even (as __float2bf
 /// The most rows the CPU share computes in one call of `chunk` tokens: it takes experts of up to cpu_share_nt() tokens, each once.
 int64_t nano_share_rows(int64_t chunk) { return std::min<int64_t>(chunk * kNK, (int64_t) cpu_share_nt() * kNExp); }
 size_t nano_slot_stride() { return (size_t) ((kNBlob + 255) / 256 * 256); }
-/// The staging slots a prompt path asks for: STRATA_NANO_PF_SLOTS, else one whole expert row (512 blobs, 1.6 GiB) so a
-/// layer's streamed experts stay staged for every sub-chunk of a layer-major super-chunk.
+int nano_slots_env() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_NANO_PF_SLOTS");
+        return e != nullptr && e[0] != '\0' ? std::clamp(std::atoi(e), 16, kNExp) : 0;
+    }();
+    return v;
+}
+/// The most staging slots a prompt path takes: STRATA_NANO_PF_SLOTS, else one whole expert row (512 blobs, 1.6 GiB), so a layer's
+/// streamed experts stay staged for every sub-chunk of a layer-major super-chunk.  (What it takes of them: nano_bytes.)
 /// A chunk below 4,096 tokens (a request's planned chunk: a short prompt, read in one step) takes 128: a smaller loan leaves more
 /// experts in VRAM (384 tokens 1.52 -> 1.34 s, 3,000 4.36 -> 4.14 s; 16.6K wants the whole row: 13.0-13.4 s against 14.5 s).
 /// A read of one chunk of up to 4,096 tokens takes 128 too, and one that walks a single super-chunk of fewer than two chunks takes
@@ -10595,13 +10603,11 @@ bool nano_one_pass(int64_t tokens, int64_t chunk);
 int64_t nano_one_pass_min();
 std::atomic<int64_t> g_nano_req_tokens{0};   // the tokens the next loan is for (Prefill::set_nano_request_rows, from the lend; 0: not known)
 std::atomic<int64_t> g_nano_req_rows{0};     // the wide rows the request's reads need at least (as above)
-std::atomic<int> g_nano_start_slots{kNExp};   // the start-up layout's staging slots: a loan's experts have copies in RAM up to there
-int nano_slots_wanted(int64_t chunk) {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_NANO_PF_SLOTS");
-        return e != nullptr && e[0] != '\0' ? std::clamp(std::atoi(e), 16, kNExp) : 0;
-    }();
-    if (v > 0) return v;
+std::atomic<int> g_nano_start_slots{kNExp};   // the start-up layout's most staging slots: a loan's experts have copies in RAM up to there
+struct NanoLender { const core::SessionState* ss; const core::ExpertCache* cache; const int32_t* host_res; };
+std::vector<NanoLender> g_nano_lenders;       // the stages' expert caches (Prefill::set_nano_lender, at the start; read by the loan's price)
+int nano_slots_most(int64_t chunk) {
+    if (nano_slots_env() > 0) return nano_slots_env();
     const int64_t t = g_nano_req_tokens.load(std::memory_order_relaxed);
     if (nano_one_pass(t, chunk)) return g_nano_start_slots.load(std::memory_order_relaxed);   // (too few for a layer: nano_run reads chunk by chunk)
     if (nano_one_pass_min() > 0 && t > 0 && t <= std::min<int64_t>(chunk, 4096)) return 128;
@@ -10803,12 +10809,33 @@ bool Prefill::NanoPf::set_buffers(void* const* d, size_t scratch_bytes, int64_t 
     return true;
 }
 
-uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool owned_pages) {
-    const uint64_t gran = owned_pages ? (2ull << 20) : 256;
+/// The buffers in front of the staging slots.
+static uint64_t nano_front_bytes(const core::SessionState& ss, int64_t chunk, uint64_t gran) {
     uint64_t b = 0;
     nano_buffers(ss, chunk, [&](NanoBuf, size_t bytes) { b += (bytes + gran - 1) / gran * gran; });
-    const uint64_t slots = (uint64_t) nano_slots_wanted(chunk) * nano_slot_stride();
-    return b + (slots + gran - 1) / gran * gran;
+    return b;
+}
+/// The least a loan must hold to be carved: with fewer staging slots than a layer needs its experts stream in rounds.
+uint64_t Prefill::nano_least_bytes(const core::SessionState& ss, int64_t chunk) { return nano_front_bytes(ss, chunk, 256) + 16 * nano_slot_stride(); }
+
+/// The price of a loan: the buffers and the staging slots its stage needs with the experts its cache holds now (prompt_staging_slots).
+/// An exchange of the adaptive placement stays inside its layer and its slot, so the need stays the start's.
+uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool owned_pages) {
+    const uint64_t gran = owned_pages ? (2ull << 20) : 256, front = nano_front_bytes(ss, chunk, gran);
+    const auto with = [&](int slots) { return front + ((uint64_t) slots * nano_slot_stride() + gran - 1) / gran * gran; };
+    int slots = nano_slots_most(chunk);
+    if (nano_slots_env() == 0)
+        for (const NanoLender& c : g_nano_lenders)
+            if (c.ss == &ss && c.cache->slots() > 0)
+                slots = strata::nano::prompt::prompt_staging_slots(c.host_res, ss.layer_lo, ss.layer_hi, slots, [&](int s) {
+                    return c.cache->slots() - strata::program::split_lend_slots(c.cache->slots(), c.cache->bytes(), c.cache->slot_offsets(),
+                                                                        (uint64_t) strata::kernels::cpu::expert_layout().max_blob, with(s));
+                });
+    return with(slots);
+}
+
+void Prefill::set_nano_lender(const core::SessionState& ss, const core::ExpertCache& cache, const int32_t* host_res) {
+    g_nano_lenders.push_back({&ss, &cache, host_res});
 }
 
 void Prefill::set_nano_request_rows(int64_t tokens, int64_t rows) {
@@ -10857,9 +10884,8 @@ bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, s
         return false;
     }
     p.rows_cap = rows;
-    const int want = nano_slots_wanted(chunk);
     p.slots = (uint8_t*) borrow + loan_at;
-    p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_at) / p.slot_stride);
+    p.n_slots = (int) std::min<uint64_t>((uint64_t) nano_slots_most(chunk), (borrow_bytes - loan_at) / p.slot_stride);
     p.slots_borrowed = true;
     p.slot_e.assign((size_t) p.n_slots, -1);
     p.slot_tick.assign((size_t) p.n_slots, 0);
@@ -11045,7 +11071,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     }
     // WP11: with a loan, the chunk's device buffers are carved from it in nano_buffers' order, as the lend sizing priced them, so
     // the VRAM the plan counted is the VRAM used.  Without one (or a loan too small for them) each is its own cudaMalloc.
-    const bool carve_loan = borrow != nullptr && borrow_bytes >= nano_bytes(ss, chunk, false);
+    const bool carve_loan = borrow != nullptr && borrow_bytes >= nano_least_bytes(ss, chunk);
     uint64_t loan_at = 0;
     auto dev_alloc = [&](size_t bytes, void** d) {
         if (carve_loan) {
@@ -11113,15 +11139,16 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     p.t_max = chunk;
     p.carved = carve_loan && !stage_own();
     // the staging slots: the loan when there is one (the prompt path's VRAM the cache gave up), else our own, as many as
-    // fit (at least 16: a call with more streamed experts than slots runs them in rounds)
+    // a layer needs and fit (at least 16: a call with more streamed experts than slots runs them in rounds)
     p.slot_stride = nano_slot_stride();
-    const int want = nano_slots_wanted(chunk);
+    int want = nano_slots_most(chunk);
     if (g_nano_req_tokens.load(std::memory_order_relaxed) <= 0) g_nano_start_slots.store(want, std::memory_order_relaxed);
     if (borrow != nullptr && borrow_bytes >= loan_at + 16 * p.slot_stride) {
         p.slots = (uint8_t*) borrow + loan_at;
         p.n_slots = (int) std::min<uint64_t>((uint64_t) want, (borrow_bytes - loan_at) / p.slot_stride);
         p.slots_borrowed = true;
     } else {
+        if (nano_slots_env() == 0) want = std::clamp(p.most_missing(stage_lb_, stage_le_), 16, want);
         for (int k = want; k >= 16; k /= 2)
             if (dev_alloc((size_t) k * p.slot_stride, (void**) &p.slots)) { p.n_slots = k; break; }
         if (p.slots == nullptr) { err = "prefill (nano): device buffers for the expert staging slots do not fit"; nano_free(); return false; }

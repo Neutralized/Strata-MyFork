@@ -11860,6 +11860,10 @@ int main(int argc, char** argv) {
         thits.scratch = drive.d.hit_scratch;
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
+#if defined(STRATA_NANO)
+        strata::prefill::Prefill::set_nano_lender(ss, xcache, host_res.data());
+        for (auto& st : stages) strata::prefill::Prefill::set_nano_lender(st->ss, st->cache, host_res.data());
+#endif
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }

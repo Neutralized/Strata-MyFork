@@ -14,6 +14,7 @@
 
 #include "strata/kernels/window_limits.hpp"
 #include "strata/nano/layer_table.hpp"
+#include "strata/nano/shape.hpp"
 #include "strata/nano/weights.hpp"
 
 #include <algorithm>
@@ -167,6 +168,29 @@ constexpr PromptLayout prompt_layout(const PromptNeed& n) {
     l.at[kSScores] = lo;
     l.bytes[kSScores] = hi - lo;
     return l;
+}
+
+/// The staging slots a stage's prompt path needs, at most `cap` and at least 16: the most experts any of its layers [lo, hi) misses once the
+/// loan with these slots has taken the tail of the stage's expert cache.  `host_res`: the cache slot of each (layer, expert), negative where
+/// none holds it; `first_lent(s)`: the cache's first lent slot with s staging slots.  More staging slots lend more, so a layer misses no
+/// fewer: the count only climbs, to the smallest one that is enough (or to the cap: the experts then stream in rounds).
+template <typename FirstLent>
+int prompt_staging_slots(const int32_t* host_res, int64_t lo, int64_t hi, int cap, FirstLent&& first_lent) {
+    for (int s = std::min(16, cap);;) {
+        const int64_t first = first_lent(s);
+        int most = s;
+        for (int64_t l = lo; l < hi; ++l) {
+            if (!has_moe((int) l)) continue;
+            int held = 0;
+            for (int64_t e = 0; e < kExperts; ++e) {
+                const int32_t slot = host_res[l * kExperts + e];
+                held += slot >= 0 && slot < first ? 1 : 0;
+            }
+            most = std::max(most, kExperts - held);
+        }
+        if (most == s || most >= cap) return std::min(most, cap);
+        s = most;
+    }
 }
 
 constexpr bool dsa_blocks_are_moe() {
