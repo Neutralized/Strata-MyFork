@@ -7252,10 +7252,9 @@ struct Verifier::NanoWin {
     float* hits = nullptr;              ///< device F32 [max_t * 10][768]: the GPU's rows (VRAM hits + PCIe share)
     uint16_t* inter = nullptr;          ///< device bf16 [max_t * 10][4096]: the hit kernels' intermediate
     uint8_t* staging = nullptr;         ///< device kStagingBlobs blobs: the PCIe share (copy kernel / DMA)
-    // the doorbell's payload (mapped; doorbell_publish writes it, the host reads it when the ring arrives)
+    // the doorbell's payload (mapped; doorbell_publish_value writes it, the host reads it when the ring arrives)
     uint16_t *lat_h = nullptr, *lat_m = nullptr;   ///< bf16 [max_t][768] (published as raw 32-bit words)
     int32_t *ids_h = nullptr, *ids_m = nullptr;    ///< [max_t][10]
-    float *wt_h = nullptr, *wt_m = nullptr;        ///< [max_t][10] (published, not read by the pool)
     std::vector<float> x_h;                        ///< host F32 [max_t][768]: the latent widened for the pool
     std::vector<int32_t> ids_c;                    ///< [max_t][10]: the ids the pool works from (ids_h belongs to the next ring once the plan is out)
     float *y_h = nullptr, *y_m = nullptr;          ///< mapped F32 [max_t * 10][768]: the pool's rows
@@ -7312,12 +7311,13 @@ struct Verifier::NanoWin {
         }
         if (n.row_res[c.moe_ord]) return n.gpu_r.begin(n.gpu_r.user, c, err);
         if (n.rec_ring >= strata::nano::kLayers) { err = "verify (nano): more rings than blocks"; return false; }
-        // the doorbell: the bf16 latent (as raw 32-bit words), the ids and weights into the mapped payload, then the ring
+        // the doorbell: the latent's 16-bit rows (as raw 32-bit words) and the ids into the mapped payload, then the ring's number: counted
+        // here, as a window rings once a layer with rows for the pool and nano_launch clears the word before each one
         n.ring_layer[n.rec_T][n.rec_ring++] = c.layer;
         n.cur_ring = n.rec_ring;
-        strata::kernels::doorbell_publish((const float*) c.latent_in, c.ids, c.weights, (int64_t) c.T * kNanoIo / 2,
-                                          (int64_t) c.T * kNanoK, (float*) n.lat_m, n.ids_m, n.wt_m, n.v->m_seq_,
-                                          c.stream);
+        strata::kernels::doorbell_publish_value((const float*) c.latent_in, c.ids, nullptr, (int64_t) c.T * kNanoIo / 2,
+                                                (int64_t) c.T * kNanoK, (float*) n.lat_m, n.ids_m, nullptr, n.v->m_seq_,
+                                                (uint32_t) n.cur_ring, c.stream);
         return true;
     }
     static bool finish_cb(void* u, const strata::nano::ExpertCall& c, std::string& err) {
@@ -7560,7 +7560,7 @@ bool Verifier::nano_init(SessionState& ss, int max_t, std::string& err) {
               dev(sz.inter, (void**) &n->inter) &&
               (sz.staging == 0 || dev(sz.staging, (void**) &n->staging)) &&
               host(T * kTokenRowBytes, (void**) &n->emb_h, (void**) &n->emb_m) && host(T * 4 + 16, (void**) &n->pos_h, (void**) &n->pos_m) &&
-              host(ne * 4, (void**) &n->ids_h, (void**) &n->ids_m) && host(ne * 4, (void**) &n->wt_h, (void**) &n->wt_m) &&
+              host(ne * 4, (void**) &n->ids_h, (void**) &n->ids_m) &&
               host(T * kNanoIo * 2, (void**) &n->lat_h, (void**) &n->lat_m) && host(ne * kNanoIo * 4, (void**) &n->y_h, (void**) &n->y_m) &&
               host(64, (void**) &n->werr_h, (void**) &n->werr_m) && host(64, (void**) &n->end_h, (void**) &n->end_m) &&
               host(128 * 16 * 4, (void**) &n->nf_h, (void**) &n->nf_m);

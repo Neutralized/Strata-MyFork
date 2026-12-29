@@ -1,6 +1,8 @@
 // tests/nano/nano_moe_parity.cu - nano_bits_parity's part "moe": the steps of a window's MoE block against the launches they replace.
 //   router:   the router's product and the experts' input projection in one launch against the two
 //   inner:    the shared expert's and the dense layer's inner rows as F32 and as fp16, both against F64
+// and its part "decsig": what a window's MoE block and the host tell each other
+//   doorbell: the ring's number stored against counted up in host memory, in a captured graph that rings and waits as a window does
 #include "nano_kernels.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/nano_experts.hpp"
@@ -194,6 +196,61 @@ void inner_rows() {
     }
     g_act_f16 = act0;
 }
+
+// ---- a window's rings: each layer's latent and ids go to the same mapped words, the host copies them at the ring and lets the next layer go
+void doorbell() {
+    constexpr int kRings = 19, kWindows = 1500;
+    for (int T : {1, 2, 3, 8}) {
+        const size_t nl = (size_t) T * IO, ni = (size_t) T * K;
+        std::vector<std::vector<uint16_t>> lat(kRings); std::vector<std::vector<int32_t>> ids(kRings);
+        std::vector<const float*> dl(kRings); std::vector<const int32_t*> di(kRings);
+        for (int r = 0; r < kRings; ++r) {   // every 16-bit pattern: the payload must not pass through arithmetic
+            lat[r].resize(nl); ids[r].resize(ni);
+            for (auto& x : lat[r]) x = (uint16_t) rng();
+            for (auto& x : ids[r]) x = (int32_t) (rng() % (unsigned) kExperts);
+            dl[r] = (const float*) up(lat[r]); di[r] = up(ids[r]);
+        }
+        const float* wt = up(std::vector<float>(ni, 0.5f));
+        auto lm = mapped<uint16_t>(nl); auto im = mapped<int32_t>(ni); auto wm = mapped<float>(ni); auto seq = mapped<uint32_t>(16), flag = mapped<uint32_t>(16), err = mapped<uint32_t>(16);
+        double t[2];
+        for (int now = 0; now < 2; ++now) {
+            cudaGraph_t g; cudaGraphExec_t ex;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            for (int r = 0; r < kRings; ++r) {
+                if (now) sk::doorbell_publish_value(dl[r], di[r], nullptr, T * IO / 2, T * K, (float*) lm.d, im.d, nullptr, seq.d, (uint32_t) r + 1, st);
+                else sk::doorbell_publish(dl[r], di[r], wt, T * IO / 2, T * K, (float*) lm.d, im.d, wm.d, seq.d, st);
+                sk::wait_handoff(flag.d, (uint32_t) r + 1, err.d, 0ull, st);
+            }
+            CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0)); CK(cudaGraphDestroy(g));
+            int never = 0, stale = 0, count = 0;
+            const double t0 = clock_s();
+            for (int w = 0; w < kWindows && never == 0; ++w) {
+                for (int i = 0; i < 16; ++i) ((volatile uint32_t*) seq.h)[i] = 0;
+                *(volatile uint32_t*) flag.h = 0;
+                fence();
+                CK(cudaGraphLaunch(ex, st)); (void) cudaStreamQuery(st);
+                for (int r = 0; r < kRings; ++r) {
+                    const double s = clock_s();
+                    while (*(volatile uint32_t*) seq.h < (uint32_t) r + 1) { strata_cpu_pause(); if (clock_s() - s > 1.0) { ++never; break; } }
+                    if (never) { *(volatile uint32_t*) flag.h = UINT32_MAX; break; }
+                    stale += *(volatile uint32_t*) seq.h != (uint32_t) r + 1 || std::memcmp(lm.h, lat[r].data(), nl * 2) != 0 || std::memcmp(im.h, ids[r].data(), ni * 4) != 0;
+                    fence();
+                    *(volatile uint32_t*) flag.h = (uint32_t) r + 1;
+                }
+                CK(cudaStreamSynchronize(st));
+                count += never == 0 && *(volatile uint32_t*) seq.h != (uint32_t) kRings;
+            }
+            t[now] = (clock_s() - t0) / kWindows / kRings * 1e6;
+            CK(cudaGraphExecDestroy(ex));
+            const bool wrong = never || stale || count || err.h[0] != 0;
+            if (now) bad += wrong;   // (the old one: for comparison)
+            std::printf("decsig doorbell T %d, %s: %d windows of %d rings, %d never came, %d with another number or payload, %d windows ended on another number\n", T,
+                        now ? "stored" : "counted on the card", kWindows, kRings, never, stale, count);
+        }
+        std::printf("decsig doorbell T %d: a ring and its answer %.1f -> %.1f us\n", T, t[0], t[1]);
+        release();
+    }
+}
 }  // namespace
 
 /// 0: every check passed.  The current device.
@@ -201,6 +258,12 @@ int nano_moe_parity() {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     router();
     inner_rows();
+    CK(cudaStreamDestroy(st));
+    return bad;
+}
+int nano_decsig_parity() {
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    doorbell();
     CK(cudaStreamDestroy(st));
     return bad;
 }
