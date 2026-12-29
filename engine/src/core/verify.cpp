@@ -314,13 +314,13 @@ inline float g_route_prior() {
     return lambda;
 }
 // The verify window's non-native router in one launch pair per layer (moe_route_window) instead of a pair per
-// token (a router the native one does not take: the Coder's 256 experts).  On by default on gfx906 builds, as before; on every
-// other backend OFF unless STRATA_ROUTE_WIN=1 (#3476: the PR measured +9% decode on a gfx1201 R9700 with bitwise equal outputs and
-// had it on for every HIP card; we have not repeated that measurement, so it is opt-in).  STRATA_ROUTE_WIN=0 turns it off on gfx906.
+// token (a router the native one does not take: the Coder's 256 experts).  On by default on AMD (#3476: +9% decode on a
+// gfx1201 R9700; here, RX 9060 XT + RX 9070 XT with the 35B: 0.97 +- 0.38 ms of a 22.5 ms window; bitwise equal on both, route_window_parity);
+// elsewhere OFF unless STRATA_ROUTE_WIN=1.  STRATA_ROUTE_WIN=0 turns it off.
 inline bool route_window_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ROUTE_WIN");
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         return v == nullptr || v[0] != '0';
 #else
         return v != nullptr && v[0] == '1';
