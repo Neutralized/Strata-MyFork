@@ -101,39 +101,43 @@ __device__ __forceinline__ float4 jn_ld_mapped(const float4* p) {
 #endif
 }
 
-// HAND: no write; the streams come from the mapped rows `u` and are stored as they are
-template <bool HAND>
+// HAND: no write; the streams come from the mapped rows `u` and are stored as they are.  LIVE: rows of kJnLiveH, F32 updates
+// and mix, fp16 rows out as constants (nano_kernels.cu's LIVE)
+constexpr int kJnLiveH = 3072;
+template <bool HAND, bool LIVE>
 __global__ void __launch_bounds__(256) k_nano_wide_write_read2(float* __restrict__ streams, const void* __restrict__ u, const void* __restrict__ extra,
     bool u32, const float* __restrict__ write, const float* __restrict__ mix, const float* __restrict__ read_a, const uint2* __restrict__ norm_a,
     uint2* __restrict__ out_a, const float* __restrict__ read_b, const uint2* __restrict__ norm_b, uint2* __restrict__ out_b, int H, float eps, unsigned mid) {
+    if constexpr (LIVE) { H = kJnLiveH; u32 = true; mid = 3u; }
+    constexpr int parts = LIVE ? kJnLiveH / 4 / 256 : 6;   // the float4s of a stream a thread has
     const int t = blockIdx.x, tid = threadIdx.x, H4 = H >> 2;
     __shared__ float s_warp[2][9];
     float wf[3], rf[3], fa[3], fb[3];
 #pragma unroll
     for (int r = 0; r < 3; ++r) { if constexpr (!HAND) { wf[r] = write[r]; rf[r] = mix[r]; } fa[r] = read_a[r]; fb[r] = read_b[r]; }
-    uint2 wa[6], wb[6];
+    uint2 wa[parts], wb[parts];
 #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < parts; ++k) {
         const int i = tid + k * 256;
-        wa[k] = (i < H4) ? norm_a[i] : make_uint2(0u, 0u);
-        wb[k] = (i < H4) ? norm_b[i] : make_uint2(0u, 0u);
+        wa[k] = (LIVE || i < H4) ? norm_a[i] : make_uint2(0u, 0u);
+        wb[k] = (LIVE || i < H4) ? norm_b[i] : make_uint2(0u, 0u);
     }
     float4* st = reinterpret_cast<float4*>(streams + (int64_t) t * 3 * H);
-    float4 xa[6], xb[6];
-    float4 in[HAND ? 6 : 1][3];
+    float4 xa[parts], xb[parts];
+    float4 in[HAND ? parts : 1][3];
     if constexpr (HAND) {   // every load under way before the first is used
         const float4* row = static_cast<const float4*>(u) + (int64_t) t * 3 * H4;
 #pragma unroll
-        for (int k = 0; k < 6; ++k) if (tid + k * 256 < H4) {
+        for (int k = 0; k < parts; ++k) if (LIVE || tid + k * 256 < H4) {
 #pragma unroll
             for (int r = 0; r < 3; ++r) in[k][r] = jn_ld_mapped(row + (int64_t) r * H4 + tid + k * 256);
         }
     }
     float sum[2] = {0.0f, 0.0f};
 #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < parts; ++k) {
         const int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             float4 s[3];
             if constexpr (HAND) {
 #pragma unroll
@@ -154,17 +158,20 @@ __global__ void __launch_bounds__(256) k_nano_wide_write_read2(float* __restrict
     if ((lane & 15) == 0) s_warp[lane >> 4][wid] = part;
     lanes::lds_barrier();
     if (wid == 0) {
-#pragma clang fp reciprocal(off)   // two quotients by the same H: each a full division, not a product with 1 / H
+#pragma clang fp reciprocal(off)   // two quotients by the same H: each a full division, not a product with 1 / H (LIVE: that, corrected)
         float v[2] = {(tid < 8) ? s_warp[0][tid] : 0.0f, (tid < 8) ? s_warp[1][tid] : 0.0f};
         const float total = lanes::tsum<2>(v, lane);
-        if ((lane & 15) == 0) s_warp[lane >> 4][8] = rsqrtf(total / (float) H + eps);
+        float mean;
+        if constexpr (LIVE) mean = lanes::div_const<kJnLiveH>(total);   // (below 1e-30, where the two may differ, `+ eps` leaves eps)
+        else mean = total / (float) H;
+        if ((lane & 15) == 0) s_warp[lane >> 4][8] = rsqrtf(mean + eps);
     }
     lanes::lds_barrier();
     const float ia = s_warp[0][8], ib = s_warp[1][8];
 #pragma unroll
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < parts; ++k) {
         const int i = tid + k * 256;
-        if (i < H4) {
+        if (LIVE || i < H4) {
             out_a[(int64_t) t * H4 + i] = jn_scale(xa[k], ia, wa[k], mid);
             out_b[(int64_t) t * H4 + i] = jn_scale(xb[k], ib, wb[k], mid);
         }
@@ -584,14 +591,16 @@ void nano_wide_write_read2(float* streams, const void* u, const void* extra, boo
                            const uint16_t* norm_a, uint16_t* out_a, const float* read_b, const uint16_t* norm_b, uint16_t* out_b, int T, int H, float eps,
                            void* stream) {
     const unsigned mid = (strata::nano::f32_mid() ? 1u : 0u) | (nano_act_f16() ? 2u : 0u);
-    k_nano_wide_write_read2<false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, u, extra, u32, write, mix, read_a, reinterpret_cast<const uint2*>(norm_a),
+    const auto k = H == kJnLiveH && u32 && mid == 3u ? k_nano_wide_write_read2<false, true> : k_nano_wide_write_read2<false, false>;
+    k<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, u, extra, u32, write, mix, read_a, reinterpret_cast<const uint2*>(norm_a),
         reinterpret_cast<uint2*>(out_a), read_b, reinterpret_cast<const uint2*>(norm_b), reinterpret_cast<uint2*>(out_b), H, eps, mid);
     jn_check("nano_wide_write_read2");
 }
 void nano_hand_read2(const float* rows_in, float* streams, const float* read_a, const uint16_t* norm_a, uint16_t* out_a, const float* read_b, const uint16_t* norm_b,
                      uint16_t* out_b, int T, int H, float eps, void* stream) {
     const unsigned mid = (strata::nano::f32_mid() ? 1u : 0u) | (nano_act_f16() ? 2u : 0u);
-    k_nano_wide_write_read2<true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, rows_in, nullptr, true, nullptr, nullptr, read_a, reinterpret_cast<const uint2*>(norm_a),
+    const auto k = H == kJnLiveH && mid == 3u ? k_nano_wide_write_read2<true, true> : k_nano_wide_write_read2<true, false>;
+    k<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(streams, rows_in, nullptr, true, nullptr, nullptr, read_a, reinterpret_cast<const uint2*>(norm_a),
         reinterpret_cast<uint2*>(out_a), read_b, reinterpret_cast<const uint2*>(norm_b), reinterpret_cast<uint2*>(out_b), H, eps, mid);
     jn_check("nano_hand_read2");
 }
