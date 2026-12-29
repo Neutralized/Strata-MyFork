@@ -7,6 +7,7 @@
 #include "strata/nano/embed_head.hpp"
 #include "strata/nano/expert_runner_ref.hpp"
 #include "strata/nano/layer_api.hpp"
+#include "strata/nano/prompt_layout.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1047,16 +1048,13 @@ struct Carve {
     }
 };
 
-// lean: prompt_lean()'s scratch, without what has no writer there
-void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, bool lean = false) {
+void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     Carve c{base};
     const size_t T = (size_t) Tm;
     auto bf_ = [&](size_t n) { return c.take<uint16_t>(n); };
-    s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H);
-    if (!lean) {
-        s.mixer_out = bf_(T * H); s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
-        s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
-    }
+    s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H); s.mixer_out = bf_(T * H);
+    s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
+    s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
     // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace.  Windows of up to 8 rows
     // dequantize nothing, and a scratch for given blocks only needs their largest weight (scratch.hpp)
     const size_t max_q = !tight_buffers() ? (size_t) kGdpFusedRows * H
@@ -1076,34 +1074,28 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, bool l
     s.lin_xq = c.take<uint8_t>(s.lin_xq_bytes);
     s.gdp_fused = bf_(T * kGdpFusedRows);
     s.gdp_q = bf_(T * kGdpQ); s.gdp_k = bf_(T * kGdpK); s.gdp_v = bf_(T * kGdpV); s.gdp_gate = bf_(T * kGdpO);
-    if (!lean) { s.gdp_decay = bf_(T * kGdpVHeads); s.gdp_beta = bf_(T * kGdpBeta); }
+    s.gdp_decay = bf_(T * kGdpVHeads); s.gdp_beta = bf_(T * kGdpBeta);
     s.gdp_q_c = bf_(T * kGdpQ); s.gdp_k_c = bf_(T * kGdpK); s.gdp_v_c = bf_(T * kGdpV);
-    if (!lean) s.gdp_o = bf_(T * kGdpO);
-    s.gdp_onorm = bf_(T * kGdpO);
-    // a prompt's F32 rows and scores have no buffers of their own.  The three updates lie in the fused GDP product (18528 bf16 a row, 9216
+    s.gdp_o = bf_(T * kGdpO); s.gdp_onorm = bf_(T * kGdpO);
+    // a prompt's F32 rows and scores have no buffers of their own here.  The three updates lie in the fused GDP product (18528 bf16 a row, 9216
     // F32 needed), which a call that splits its products never writes; the SSM's output takes the q rows once the convolution has read
-    // them.  A DSA block leaves all of the GDP part idle until its last product: the scores
+    // them, the gates the drafter's input, idle in the trunk.  A DSA block leaves all of the GDP part idle until its last product: the scores
     s.p_mix = reinterpret_cast<float*>(s.gdp_fused); s.p_shared = s.p_mix + T * H; s.p_routed = s.p_shared + T * H;
     s.p_gdp_o = reinterpret_cast<float*>(s.gdp_q);
     s.p_scores = s.p_mix;
     s.p_scores_floats = (size_t) (reinterpret_cast<uint8_t*>(s.gdp_onorm + T * kGdpO) - reinterpret_cast<uint8_t*>(s.gdp_fused)) / 4;
-    if (!lean) s.dsa_fused = bf_(T * kDsaFusedRows);
+    s.dsa_fused = bf_(T * kDsaFusedRows);
     s.dsa_q = bf_(T * kDsaQ); s.dsa_k = bf_(T * kDsaHeadDim); s.dsa_v = bf_(T * kDsaHeadDim);
-    s.idx_k = bf_(T * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_qin = bf_(T * H);
-    if (!lean) s.idx_kn = bf_(T * kIdxDim);
+    s.idx_k = bf_(T * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_kn = bf_(T * kIdxDim); s.idx_qin = bf_(T * H);
     s.idx_q = bf_(T * kIdxHeads * kIdxDim); s.dsa_o = bf_(T * kDsaQ);
-    if (!lean) {
-        s.idx_scores = c.take<float>((size_t) std::min(Tm, kIdxTile) * (size_t) ctx);
-        s.idx_topk_scratch = c.take<uint32_t>(2052 + 2 * (size_t) ctx + 64);   // UP 2052 + ctx, + the ordered emission's block counts
-    }
+    s.idx_scores = c.take<float>((size_t) std::min(Tm, kIdxTile) * (size_t) ctx);
+    s.idx_topk_scratch = c.take<uint32_t>(2052 + 2 * (size_t) ctx + 64);   // UP 2052 + ctx, + the ordered emission's block counts
     s.idx_topk = c.take<int32_t>(T * kIdxTopK);
     // split-KV partials: rows * heads * splits slots (32 splits for windows of <= 8 rows, 4 up to 16 rows)
     const size_t split_slots = std::max<size_t>({(size_t) std::min(Tm, 8) * kDsaHeads * 32, (size_t) std::min(Tm, 16) * kDsaHeads * 4,
                                                  (size_t) 64 * kDsaHeads});
-    if (!lean) {
-        s.attn_split_o = c.take<float>(split_slots * kDsaHeadDim);
-        s.attn_split_ml = c.take<float>(split_slots * 2);
-    }
+    s.attn_split_o = c.take<float>(split_slots * kDsaHeadDim);
+    s.attn_split_ml = c.take<float>(split_slots * 2);
     s.dense_inter = bf_(T * kDenseFF); s.shared_inter = bf_(T * kSharedFF);
     s.router_logits = c.take<float>(T * kExperts);
     s.topk_ids = c.take<int32_t>(T * kTopK); s.topk_wts = c.take<float>(T * kTopK);
@@ -1116,12 +1108,8 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, bool l
         s.w_decay = c.take<float>(Tw * kGdpVHeads); s.w_beta = c.take<float>(Tw * kGdpBeta);
         s.gdp_arrived = c.take<uint32_t>(kGdpVHeads);
     }
-    if (lean) s.p_decay = c.take<float>(T * (kGdpVHeads + kGdpBeta));
-    else {
-        s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_res = bf_(T * H);
-        s.p_decay = reinterpret_cast<float*>(s.mtp_concat);   // the drafter's input, idle in the trunk
-    }
-    s.p_beta = s.p_decay + T * kGdpVHeads;
+    s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_res = bf_(T * H);
+    s.p_decay = reinterpret_cast<float*>(s.mtp_concat); s.p_beta = s.p_decay + T * kGdpVHeads;
     s.bytes = c.off;
 }
 }  // namespace
@@ -1176,16 +1164,8 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
     return true;
 }
 
-bool prompt_lean() { return g_act_f16 && nano_kv_f16() && f32_mid() && nano_linear_mode() != 0 && nano_q8x_on() && nano_prompt_wmma(); }
-
-size_t prompt_scratch_bytes(int max_T, int64_t max_ctx) {
-    Scratch s{};
-    carve(s, nullptr, max_T, max_ctx, 0, prompt_lean());
-    return s.bytes;
-}
-
-bool prompt_scratch_create(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas) {
-    const size_t need = prompt_scratch_bytes(max_T, max_ctx);
+bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas) {
+    const size_t need = scratch_bytes(max_T, max_ctx);
     if (base == nullptr || bytes < need) { err = "nano scratch: the given region is too small"; return false; }
     s = Scratch{};
     s.max_T = max_T;
@@ -1195,7 +1175,7 @@ bool prompt_scratch_create(Scratch& s, void* base, size_t bytes, int max_T, int6
         err = "nano scratch: zeroing the given region failed";
         return false;
     }
-    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0, prompt_lean());
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0);
     s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
     if (blas != nullptr) {
         s.blas = blas;
@@ -1205,6 +1185,63 @@ bool prompt_scratch_create(Scratch& s, void* base, size_t bytes, int max_T, int6
         s.blas = h;
         s.owns_blas = true;
     }
+    return true;
+}
+
+bool prompt_lean() { return g_act_f16 && nano_kv_f16() && f32_mid() && nano_linear_mode() != 0 && nano_q8x_on() && nano_prompt_wmma(); }
+
+bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt::PromptLayout& l, int max_T, int64_t max_ctx, std::string& err, void* blas) {
+    using namespace prompt;
+    gdp = dsa = Scratch{};
+    if (base == nullptr) { err = "nano prompt scratch: no region"; return false; }
+    // done before this returns, as scratch_create_in
+    if (cudaMemset(base, 0, l.total) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = "nano prompt scratch: zeroing the region failed";
+        return false;
+    }
+    auto at = [&](PromptItem i) { return static_cast<uint8_t*>(base) + l.at[(size_t) i]; };
+    auto h16 = [&](PromptItem i) { return reinterpret_cast<uint16_t*>(at(i)); };
+    auto f32 = [&](PromptItem i) { return reinterpret_cast<float*>(at(i)); };
+    // both kinds: a tail's rows, the updates of the streams, the experts' sum
+    Scratch c{};
+    c.max_T = max_T;
+    c.max_ctx = max_ctx;
+    Carve n{at(kIAlways)};
+    c.w_mix = n.take<float>((size_t) kNanoNarrowT * H); c.w_shared = n.take<float>((size_t) kNanoNarrowT * H); c.w_routed = n.take<float>((size_t) kNanoNarrowT * H);
+    c.w_gdp_o = n.take<float>((size_t) kNanoNarrowT * kGdpO);
+    c.w_decay = n.take<float>((size_t) strata::kernels::kWindowMaxT * kGdpVHeads); c.w_beta = n.take<float>((size_t) strata::kernels::kWindowMaxT * kGdpBeta);
+    c.gdp_arrived = n.take<uint32_t>(kGdpVHeads);
+    c.lin_xq_bytes = kPromptXqBytes;
+    c.lin_xq = n.take<uint8_t>(c.lin_xq_bytes);
+    if (n.off > l.bytes[kIAlways]) { err = "nano prompt scratch: a tail's rows do not fit their place"; return false; }
+    c.p_mix = f32(kIMix); c.p_shared = f32(kIShared); c.p_routed = f32(kIRouted);
+    c.latent_accum = f32(kIAccum); c.latent_normed = h16(kILatentNorm);
+    c.lin_f32_elems = prompt_f32_floats(max_T);
+    if (blas != nullptr) {
+        c.blas = blas;
+    } else {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { err = "nano prompt scratch: BLAS handle"; return false; }
+        c.blas = h;
+    }
+    gdp = dsa = c;
+    gdp.owns_blas = blas == nullptr;
+    // a GDP block (its FFN dense, MoE or none)
+    gdp.normed = h16(kGNormed); gdp.shortcut = h16(kGShortcut); gdp.ffn_in = h16(kGFfnIn); gdp.router_logits = f32(kGRouterLogits);
+    gdp.deq = h16(kGDeq); gdp.deq_elems = kPromptGdpWeight; gdp.lin_f32 = f32(kGF32);
+    gdp.wy = h16(kGWy); gdp.wy_bytes = prompt_wy_bytes(max_T);
+    gdp.gdp_q = h16(kGQ); gdp.gdp_k = h16(kGK); gdp.gdp_v = h16(kGV); gdp.gdp_gate = h16(kGGate);
+    gdp.p_decay = f32(kGGates); gdp.p_beta = gdp.p_decay + (size_t) max_T * kGdpVHeads;
+    gdp.gdp_q_c = h16(kGQc); gdp.gdp_k_c = h16(kGKc); gdp.gdp_v_c = h16(kGVc);
+    gdp.p_gdp_o = f32(kGO32); gdp.gdp_onorm = h16(kGONorm);
+    gdp.dense_inter = gdp.shared_inter = h16(kGInner);   // a block has one of the two
+    // a DSA block (its FFN is MoE)
+    dsa.normed = h16(kSNormed); dsa.shortcut = h16(kSShortcut); dsa.ffn_in = h16(kSFfnIn); dsa.router_logits = f32(kSRouterLogits);
+    dsa.deq = h16(kSDeq); dsa.deq_elems = kPromptDsaWeight; dsa.lin_f32 = f32(kSF32);
+    dsa.dsa_q = h16(kSQ); dsa.dsa_k = h16(kSK); dsa.dsa_v = h16(kSV); dsa.idx_k = h16(kSIdxK); dsa.idx_w = h16(kSIdxW);
+    dsa.idx_qin = h16(kSQinRows); dsa.idx_q = h16(kSIdxQ); dsa.p_scores = f32(kSScores); dsa.p_scores_floats = l.bytes[kSScores] / 4;
+    dsa.idx_topk = reinterpret_cast<int32_t*>(at(kSTopk)); dsa.dsa_o = h16(kSO);
+    dsa.shared_inter = h16(kSInner);
     return true;
 }
 

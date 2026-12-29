@@ -592,6 +592,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # WP3c: the VRAM tier's slot plan over Nano's expert table (no GPU; tests/nano/nano_expert_slots_test.cpp), built on request
     add_executable(nano_expert_slots_test EXCLUDE_FROM_ALL tests/nano/nano_expert_slots_test.cpp)
     target_include_directories(nano_expert_slots_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # where a prompt's buffers lie and when they hold something (no GPU; tests/nano/nano_prompt_layout_test.cpp), built on request
+    add_executable(nano_prompt_layout_test EXCLUDE_FROM_ALL tests/nano/nano_prompt_layout_test.cpp)
+    target_include_directories(nano_prompt_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     message(STATUS "strata: NemoChonk-Nano build (strata-nano), ${CMAKE_CURRENT_SOURCE_DIR}/src/nano")
   endif()
 

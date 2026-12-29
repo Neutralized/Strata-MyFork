@@ -1,0 +1,180 @@
+// include/strata/nano/prompt_layout.hpp - where a prompt call's working memory lies when every row goes through the fp16 / F32 path
+// (scratch.hpp prompt_lean): one region a stage, in which buffers that never hold something at the same time share their bytes.
+//
+// One table (prompt_items) says for every buffer how big it is and during which steps of a block it holds something.  prompt_layout()
+// places them so that two buffers with a step in common never overlap; the loan's price and its carve both use it.  All steps run on
+// the stage's one compute stream, so "a step later" means the memory's last reader is done before its next writer starts.
+//
+// A block is of one of two kinds, the GDP one (its FFN: none, dense or MoE) and the DSA one (always MoE).  Several sub-chunks of a
+// layer repeat the kind's steps; what must outlive a sub-chunk is the staged K/V (until kBack) and, in the two-half walk, the rows of
+// MoeSave, which are not in this region.  The K/V of a layer leaves the region at kBack, before the experts take its place.
+//
+// Header-only and GPU-free: tests/nano/nano_prompt_layout_test.cpp plays whole walks on it.
+#pragma once
+
+#include "strata/kernels/window_limits.hpp"
+#include "strata/nano/layer_table.hpp"
+#include "strata/nano/weights.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::nano::prompt {
+
+/// The steps, in the order a block runs them.  G: a GDP block's, S: a DSA block's; the rest is the same for both.
+enum PromptStep : int {
+    kEmbed,                                    ///< the token rows on their way into the streams, before the first block
+    // the first launch of a block reads the streams and does the write the block before left (BlockCtx::carry): its updates are read here.
+    // "After0": the block before had no FFN, so it left the mixer's update, else the FFN's
+    kGReadAfter0, kGRead, kGRouter, kGLatent, kGIn, kGConv, kGRec, kGNorm, kGOut, kGWrite, kGUp, kGDown, kGAdd,
+    kSStageAfter0, kSReadAfter0, kSStage,      ///< kSStage: the layer's cells from the host copy, queued in front of its first launch
+    kSRead, kSRouter, kSLatent, kSIn, kSPre, kSQin, kSQuery, kSScore, kSAttn, kSOut, kSWrite, kSUp, kSDown, kSAdd,
+    kSBack,                                    ///< the layer's new cells to the host copy, its last ones to the slots
+    kRunExperts, kCombine, kRoutedNorm, kGRoutedUp, kSRoutedUp, kRoutedWrite,
+    kPromptSteps
+};
+constexpr uint64_t step(PromptStep s) { return uint64_t(1) << s; }
+constexpr uint64_t steps(PromptStep a, PromptStep b) { return ((uint64_t(2) << b) - 1) & ~((uint64_t(1) << a) - 1); }
+
+enum PromptItem : int {
+    kIAlways,                                  ///< what a call of up to 8 rows (a prompt's tail) uses, small: at no other buffer's place
+    kIEmb, kIMix, kIShared, kIRouted, kIStage, kIInter, kIParts, kIAccum, kILatentNorm,
+    kGNormed, kGShortcut, kGRouterLogits, kGDeq, kGF32, kGWy, kGQ, kGK, kGV, kGGate, kGGates, kGQc, kGKc, kGVc, kGO32, kGONorm, kGFfnIn, kGInner,
+    kSNormed, kSShortcut, kSRouterLogits, kSDeq, kSF32, kSQ, kSK, kSV, kSIdxK, kSIdxW, kSQinRows, kSIdxQ, kSScores, kSTopk, kSO, kSFfnIn, kSInner,
+    kPromptItems
+};
+
+struct PromptNeed {
+    int64_t T = 0;                 ///< the rows of one block call: the chunk
+    int64_t cells = 0;             ///< the context
+    size_t stage_bytes = 0;        ///< one DSA layer's staged K/V, 0: it is not staged here
+    bool first = false;            ///< the stage embeds
+};
+struct PromptBuffer { size_t bytes; uint64_t live; };
+
+/// kIAlways: F32 updates [8][3][3072] and SSM output [8][1536], decay and beta [16][96], the recurrence's 24 counters, q8_1 rows [8][12288]; up to
+/// 8 parts, each 256-aligned
+inline constexpr size_t kPromptMixFloats = 8 * (size_t) (3 * kHidden + kGdpO), kPromptGateFloats = (size_t) strata::kernels::kWindowMaxT * (kGdpVHeads + kGdpBeta);
+inline constexpr size_t kPromptXqBytes = 8 * (size_t) (kDenseFF / 32) * 36;
+/// F32 rows of an up projection on their way to 16 bits, 1024 at a time; up to 8 rows of any product
+constexpr size_t prompt_f32_floats(int64_t T) { return std::max((size_t) std::min<int64_t>(T, 1024) * kDenseFF, (size_t) std::min<int64_t>(T, 8) * kGdpFusedRows); }
+/// The largest weight unpacked at once, per kind; the GDP's recurrence takes as many 32-row blocks a launch as fit its workspace
+inline constexpr size_t kPromptGdpWeight = (size_t) kGdpFusedRows * kHidden;
+inline constexpr size_t kPromptDsaWeight = (size_t) std::max<int>(kDsaFusedRows, kSharedFF) * kHidden;
+constexpr size_t prompt_wy_bytes(int64_t T) { return std::max(kPromptGdpWeight * 2, (size_t) T * 4 * (kDenseFF + kHidden)); }
+/// The indexer's scores of 16 rows must fit (one launch's least); more rows a launch are faster up to about this size, and the layout
+/// gives them whatever else is idle then
+inline constexpr size_t kPromptScoreBytes = (size_t) 64 << 20;
+constexpr size_t prompt_score_row(int64_t cells) { return (size_t) ((cells + 63) / 64 * 64) * 4; }
+
+constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& n) {
+    const size_t T = (size_t) n.T, bf = 2, f32 = 4, H = kHidden;
+    const uint64_t after0 = step(kGReadAfter0) | step(kSStageAfter0) | step(kSReadAfter0), after = step(kGRead) | step(kSStage) | step(kSRead);
+    std::array<PromptBuffer, kPromptItems> b{};
+    b[kIAlways] = {(kPromptMixFloats + kPromptGateFloats + kGdpVHeads) * f32 + kPromptXqBytes + 8 * 256, ~uint64_t(0)};
+    b[kIEmb] = {n.first ? T * H * bf : 0, step(kEmbed)};
+    // the updates of the streams; the last one of a block may wait for the next block's first launch
+    b[kIMix] = {T * H * f32, steps(kGOut, kGWrite) | steps(kSOut, kSWrite) | after0};
+    b[kIShared] = {T * H * f32, steps(kGDown, kGAdd) | steps(kSDown, kSBack) | steps(kRunExperts, kRoutedWrite) | after};
+    b[kIRouted] = {T * H * f32, steps(kGRoutedUp, kRoutedWrite) | after};
+    b[kIStage] = {n.stage_bytes, steps(kSStageAfter0, kSBack)};
+    b[kIInter] = {T * kTopK * kExpertFF * bf, step(kRunExperts)};
+    b[kIParts] = {T * kTopK * kLatent * f32, steps(kRunExperts, kCombine)};
+    b[kIAccum] = {T * kLatent * f32, steps(kCombine, kRoutedNorm)};
+    b[kILatentNorm] = {T * kLatent * bf, steps(kRoutedNorm, kSRoutedUp)};
+    // ---- a GDP block
+    b[kGNormed] = {T * H * bf, steps(kGReadAfter0, kGIn)};
+    b[kGShortcut] = {T * H * bf, steps(kGReadAfter0, kGLatent)};
+    b[kGRouterLogits] = {T * kExperts * f32, step(kGRouter)};
+    b[kGDeq] = {kPromptGdpWeight * bf, step(kGLatent) | step(kGIn) | step(kGOut) | steps(kGUp, kGDown) | step(kGRoutedUp)};
+    b[kGF32] = {prompt_f32_floats(n.T) * f32, step(kGLatent) | step(kGIn) | steps(kGUp, kGDown)};
+    b[kGWy] = {prompt_wy_bytes(n.T), step(kGRec)};
+    b[kGQ] = {T * kGdpQ * bf, steps(kGIn, kGConv)};
+    b[kGK] = {T * kGdpK * bf, steps(kGIn, kGConv)};
+    b[kGV] = {T * kGdpV * bf, steps(kGIn, kGConv)};
+    b[kGGate] = {T * kGdpO * bf, steps(kGIn, kGNorm)};
+    b[kGGates] = {T * (kGdpVHeads + kGdpBeta) * f32, steps(kGIn, kGRec)};
+    b[kGQc] = {T * kGdpQ * bf, steps(kGConv, kGRec)};
+    b[kGKc] = {T * kGdpK * bf, steps(kGConv, kGRec)};
+    b[kGVc] = {T * kGdpV * bf, steps(kGConv, kGRec)};
+    b[kGO32] = {T * kGdpO * f32, steps(kGRec, kGNorm)};
+    b[kGONorm] = {T * kGdpO * bf, steps(kGNorm, kGOut)};
+    b[kGFfnIn] = {T * H * bf, steps(kGWrite, kGUp)};
+    b[kGInner] = {T * kDenseFF * bf, steps(kGUp, kGDown)};
+    // ---- a DSA block
+    b[kSNormed] = {T * H * bf, step(kSReadAfter0) | steps(kSRead, kSQin)};
+    b[kSShortcut] = {T * H * bf, step(kSReadAfter0) | steps(kSRead, kSLatent)};
+    b[kSRouterLogits] = {T * kExperts * f32, step(kSRouter)};
+    b[kSDeq] = {kPromptDsaWeight * bf, step(kSLatent) | step(kSIn) | steps(kSQin, kSQuery) | step(kSOut) | steps(kSUp, kSDown) | step(kSRoutedUp)};
+    b[kSF32] = {prompt_f32_floats(n.T) * f32, step(kSLatent) | step(kSIn) | steps(kSQin, kSQuery) | steps(kSUp, kSDown)};
+    b[kSQ] = {T * kDsaQ * bf, steps(kSIn, kSAttn)};
+    b[kSK] = {T * kDsaHeadDim * bf, steps(kSIn, kSPre)};
+    b[kSV] = {T * kDsaHeadDim * bf, steps(kSIn, kSPre)};
+    b[kSIdxK] = {T * kIdxDim * bf, steps(kSIn, kSPre)};
+    b[kSIdxW] = {T * kIdxHeads * bf, steps(kSIn, kSScore)};
+    b[kSQinRows] = {T * H * bf, steps(kSQin, kSQuery)};
+    b[kSIdxQ] = {T * kIdxHeads * kIdxDim * bf, steps(kSQuery, kSScore)};
+    b[kSScores] = {std::max(16 * prompt_score_row(n.cells), std::min(T * prompt_score_row(n.cells), kPromptScoreBytes)), step(kSScore)};
+    b[kSTopk] = {T * kIdxTopK * sizeof(int32_t), steps(kSScore, kSAttn)};
+    b[kSO] = {T * kDsaQ * bf, steps(kSAttn, kSOut)};
+    b[kSFfnIn] = {T * H * bf, steps(kSWrite, kSUp)};
+    b[kSInner] = {T * kSharedFF * bf, steps(kSUp, kSDown)};
+    return b;
+}
+
+struct PromptLayout {
+    std::array<size_t, kPromptItems> at{}, bytes{};   ///< 256-aligned; bytes 0: the buffer is not there
+    size_t total = 0;
+};
+
+/// The biggest first, each at the lowest place that is free during all of its steps.  Then the scores take the whole gap they lie in.
+constexpr PromptLayout prompt_layout(const PromptNeed& n) {
+    const std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
+    PromptLayout l;
+    std::array<int, kPromptItems> order{};
+    for (int i = 0; i < kPromptItems; ++i) {
+        l.bytes[(size_t) i] = (item[(size_t) i].bytes + 255) / 256 * 256;
+        int k = i;
+        for (; k > 0 && l.bytes[(size_t) order[(size_t) k - 1]] < l.bytes[(size_t) i]; --k) order[(size_t) k] = order[(size_t) k - 1];
+        order[(size_t) k] = i;
+    }
+    // the first gap of `need` bytes from `at` on beside the first `placed` buffers of `order` that live in one of `live`'s steps
+    const auto shares = [&](int a, int b) { return a != b && l.bytes[(size_t) a] != 0 && (item[(size_t) a].live & item[(size_t) b].live) != 0; };
+    for (int o = 0; o < kPromptItems; ++o) {
+        const int i = order[(size_t) o];
+        if (l.bytes[(size_t) i] == 0) break;
+        size_t at = 0;
+        for (bool moved = true; moved;) {
+            moved = false;
+            for (int p = 0; p < o; ++p) {
+                const int q = order[(size_t) p];
+                if (!shares(q, i) || at + l.bytes[(size_t) i] <= l.at[(size_t) q] || l.at[(size_t) q] + l.bytes[(size_t) q] <= at) continue;
+                at = l.at[(size_t) q] + l.bytes[(size_t) q];
+                moved = true;
+            }
+        }
+        l.at[(size_t) i] = at;
+        l.total = std::max(l.total, at + l.bytes[(size_t) i]);
+    }
+    size_t lo = 0, hi = l.total;
+    for (int q = 0; q < kPromptItems; ++q) {
+        if (!shares(q, kSScores)) continue;
+        if (l.at[(size_t) q] < l.at[kSScores]) lo = std::max(lo, l.at[(size_t) q] + l.bytes[(size_t) q]);
+        else hi = std::min(hi, l.at[(size_t) q]);
+    }
+    l.at[kSScores] = lo;
+    l.bytes[kSScores] = hi - lo;
+    return l;
+}
+
+constexpr bool dsa_blocks_are_moe() {
+    for (int l = 0; l < kLayers; ++l)
+        if (is_dsa(l) && !has_moe(l)) return false;
+    return true;
+}
+static_assert(dsa_blocks_are_moe(), "prompt_layout: a DSA block without experts needs steps of its own");
+static_assert(kPromptSteps < 63);
+
+}  // namespace strata::nano::prompt

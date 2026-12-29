@@ -14,6 +14,7 @@
 namespace strata::nano {
 
 struct LayerWeights;
+namespace prompt { struct PromptLayout; }
 
 struct Scratch {
     int max_T = 0;
@@ -84,11 +85,14 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
 /// Every row of a prompt call goes through the fp16 / F32 path (STRATA_NANO_ACT_F16, _KV_F16, _F32_MID on matrix cores).  Its bf16 updates,
 /// the fused products, the 32-row selection, the window attention's partials and the MTP block's rows then have no writer and no reader.
 bool prompt_lean();
-/// The prompt path's scratch in caller-owned device memory (the loan from the expert cache, or its own): `bytes` must hold
-/// prompt_scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.  With prompt_lean() only what a prompt touches is
-/// there, the other pointers are null.
-size_t prompt_scratch_bytes(int max_T, int64_t max_ctx);
-bool prompt_scratch_create(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
+/// The same scratch carved from caller-owned device memory (the prompt path's loan from the expert cache): `bytes` must
+/// hold scratch_bytes(max_T, max_ctx); the memory is not freed by scratch_destroy.
+bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr);
+/// A prompt's scratch with prompt_lean(), in caller-owned device memory of l.total bytes: `gdp` for the GDP blocks, `dsa` for the DSA ones, one
+/// region whose buffers take turns (prompt_layout.hpp).  What a prompt never touches is null; so are latent_in, topk_ids and topk_wts,
+/// which the caller sets.  Both use one BLAS handle, gdp's.
+bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt::PromptLayout& l, int max_T, int64_t max_ctx, std::string& err,
+                           void* blas = nullptr);
 void scratch_destroy(Scratch& s);
 
 }  // namespace strata::nano
