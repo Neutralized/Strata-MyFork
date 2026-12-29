@@ -255,7 +255,7 @@ void select() {
 }
 
 // a prompt piece: only the rows' K, V and indexer keys are kept
-void prompt(Model& m) {
+void prompt_rows(Model& m) {
     size_t n = 0, wrote = 0; int cases = 0;
     const auto start = read(m.start, m.cache);
     std::string err, times;
@@ -335,7 +335,7 @@ int nano_drafter_parity() {
     {
         Model m;
         model(m);
-        prompt(m);
+        prompt_rows(m);
         rounds(m);
         CK(cudaStreamSynchronize(st));
         gpu_expert_runner_destroy(m.runner);
