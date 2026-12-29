@@ -45991,7 +45991,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "core/conversation",
-   "note": "PR #6546: parallel host memcpy for conversation park/restore",
+   "note": "PR #6546: parallel host memcpy for conversation park/restore; on by default on HIP (=0 turns it off)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -61828,7 +61828,7 @@
    "last_date": "2026-11-19",
    "status": "research",
    "owner": "program",
-   "note": "[reviewed] #3476: the verify window's routing for a router the native one does not take (256 experts) in one launch pair per layer (moe_route_window); on by default on gfx906 builds, opt-in (=1) on every other backend; bitwise equal to the per-token calls (route_window_parity).",
+   "note": "[reviewed] #3476: the verify window's routing for a router the native one does not take (256 experts) in one launch pair per layer (moe_route_window); on by default on HIP (=0 turns it off), opt-in (=1) elsewhere; bitwise equal to the per-token calls (route_window_parity).",
    "retire_after": "",
    "retired_in": ""
   },
