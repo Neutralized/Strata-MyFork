@@ -4,7 +4,7 @@
 //
 // One Scratch per device and stream chain: a block call uses it in stream order and keeps nothing in it between calls,
 // so every block of a stage (and the MTP block) can share one.  GPU-free header: device pointers are raw (bf16 =
-// uint16_t bits); `blas` holds the hipblasHandle_t / cublasHandle_t the prompt GEMMs run on.
+// uint16_t bits); `blas` holds the hipblasHandle_t / cublasHandle_t the prompt GEMMs run on, null where none does.
 #pragma once
 
 #include <cstddef>
@@ -18,8 +18,9 @@ namespace prompt { struct PromptLayout; }
 
 struct Scratch {
     int max_T = 0;
+    int kv_T = 0;                         ///< rows of an mtp_block call at a host position that keeps only K, V and the indexer's keys (h_out null): at least max_T
     int64_t max_ctx = 0;
-    void* blas = nullptr;                 ///< hipblasHandle_t (created by scratch_create, or the caller's)
+    void* blas = nullptr;                 ///< hipblasHandle_t (created by scratch_create, or the caller's); null when no product uses it
     bool owns_blas = false;
     void* base = nullptr;                 ///< the one device allocation everything below points into
     size_t bytes = 0;
@@ -75,13 +76,16 @@ struct Scratch {
 /// A weight that does not fit `deq` is still multiplied, in slices or 6 rows at a time: slower, and the 6-row way quantizes the
 /// activations to Q8_1 as a window of up to 6 rows does, so its low bits differ from the wide product.
 /// STRATA_NANO_TIGHT_BUFFERS=0: always the largest.
-size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0);
+/// kv_T > max_T: the MTP block's K/V-only calls hold that many rows, everything else max_T.  On matrix cores `deq` then holds a slice of
+/// the widest weight (weight_slice.hpp): the same bits.
+size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight = 0, int kv_T = 0);
 /// The elements of the largest Q8_0 weight the MTP block `w` multiplies, for scratch_bytes / scratch_create on the current
 /// device; 0 (the trunk's largest) on a GPU whose GEMM needs converted activations beside the weight.
 size_t widest_q8_weight(const LayerWeights& w);
 bool tight_buffers();   ///< STRATA_NANO_TIGHT_BUFFERS (default on)
-/// Allocates the scratch on the current device (and a BLAS handle unless `blas` is given).  False with `err`.
-bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0);
+bool scratch_makes_blas();   ///< scratch_create makes a BLAS handle of its own when it is given none (nk::nano_blas_wanted)
+/// Allocates the scratch on the current device (and a BLAS handle where a product may use one, unless `blas` is given).  False with `err`.
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas = nullptr, size_t widest_weight = 0, int kv_T = 0);
 /// Every row of a prompt call goes through the fp16 / F32 path (STRATA_NANO_ACT_F16, _KV_F16, _F32_MID on matrix cores).  Its bf16 updates,
 /// the fused products, the 32-row selection, the window attention's partials and the MTP block's rows then have no writer and no reader.
 bool prompt_lean();

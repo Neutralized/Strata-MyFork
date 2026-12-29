@@ -1,6 +1,7 @@
 // tests/nano/nano_drafter_parity.cu - nano_bits_parity's part "drafter": the MTP block (nano::mtp_block) and its kernels against the ones
 // before (nano_drafter_before.cu) on made-up weights of the real shapes, fp16 rows and K/V as the engine runs: the drafter's K, V and
-// indexer keys over the whole cache, the h it hands on, bit for bit (a NaN equals a NaN).  Needs about 2 GiB on the card (the experts).
+// indexer keys over the whole cache, the h it hands on, bit for bit (a NaN equals a NaN).  The old block works in a scratch of a prompt
+// piece's rows, the new one in the drafter's sizes: a window's rows, a piece's for the K/V-only pass.  Needs about 2 GiB on the card (the experts).
 #include "nano_joined.hpp"
 #include "nano_kernels.cuh"
 #include "nano_planes.hpp"
@@ -71,7 +72,8 @@ QMat q8(int rows, int cols) {   // Q8_0 rows whose values are about 1 / sqrt(col
     m.d = up(b);
     return m;
 }
-struct Model { LayerWeights w; GpuExpertTable table; GpuExpertRunner* runner = nullptr; Scratch s{}; DsaStateRef dsa; uint16_t* start = nullptr; size_t cache = 0; };
+constexpr int kWindows[2] = {4, 8};   // the rows of a decode window: --spec 2 with its lookup rows, the most the drafter takes
+struct Model { LayerWeights w; GpuExpertTable table; GpuExpertRunner *runner = nullptr, *live_runner[2] = {}; Scratch s{}, live[2]{}; DsaStateRef dsa; uint16_t* start = nullptr; size_t cache = 0; };
 void model(Model& m) {
     LayerWeights& w = m.w;
     std::string err;
@@ -98,6 +100,11 @@ void model(Model& m) {
     m.table.up[kMoeLayers] = e; m.table.down[kMoeLayers] = e + ub;
     m.runner = gpu_expert_runner_create(m.table, kPromptRows, err);
     if (m.runner == nullptr || !scratch_create(m.s, kPromptRows, kCells, err, nullptr, widest_q8_weight(w))) { std::fprintf(stderr, "%s\n", err.c_str()); std::exit(2); }
+    for (int i = 0; i < 2; ++i) {
+        m.live_runner[i] = gpu_expert_runner_create(m.table, kWindows[i], err);
+        if (m.live_runner[i] == nullptr || !scratch_create(m.live[i], kWindows[i], kCells, err, nullptr, widest_q8_weight(w), kPromptRows)) { std::fprintf(stderr, "%s\n", err.c_str()); std::exit(2); }
+        bad += m.live[i].bytes >= m.s.bytes;
+    }
     m.cache = (size_t) kCells * (2 * kDsaKvHeads * kDsaHeadDim + kIdxDim);
     uint16_t* c = static_cast<uint16_t*>(alloc(m.cache * 2));
     m.dsa.k = c; m.dsa.v = c + (size_t) kCells * kDsaHeadDim; m.dsa.idx_k = m.dsa.v + (size_t) kCells * kDsaHeadDim; m.dsa.capacity = kCells;
@@ -144,6 +151,8 @@ MtpCtx context(Model& m, const uint16_t* emb, const uint16_t* h) {
     c.stream = st; c.w = &m.w; c.scratch = &m.s; c.emb = emb; c.h_in = h; c.dsa = m.dsa; c.experts = gpu_expert_runner(m.runner);
     return c;
 }
+// the same call in the drafter's own buffers for windows of kWindows[i] rows
+MtpCtx live(Model& m, const MtpCtx& c, int i) { MtpCtx l = c; l.scratch = &m.live[i]; l.experts = gpu_expert_runner(m.live_runner[i]); return l; }
 void must(bool ok, const std::string& err) { if (!ok) { std::fprintf(stderr, "drafter: %s\n", err.c_str()); std::exit(2); } }
 
 // the block's tail kernels alone: the sums as nc_add_bf16 stores them, then the norm.  Rows of nothing but fp16 denormals are compared with
@@ -266,7 +275,8 @@ void prompt(Model& m) {
         std::vector<uint16_t> r[2];
         for (int k = 0; k < 2; ++k) {
             CK(cudaMemcpyAsync(m.dsa.k, m.start, m.cache * 2, cudaMemcpyDeviceToDevice, st));
-            must(k ? mtp_block(c, T, pos, nullptr, err) : nano_drafter_before::mtp_block(c, T, pos, nullptr, err), err);
+            MtpCtx l = live(m, c, cases % 2);
+            must(k ? mtp_block(l, T, pos, nullptr, err) : nano_drafter_before::mtp_block(c, T, pos, nullptr, err), err);
             r[k] = read(m.dsa.k, m.cache);
         }
         const size_t d = differ(r[0], r[1]);
@@ -275,10 +285,17 @@ void prompt(Model& m) {
         wrote += differ(r[0], start) > 0;
         if (kind == 0 && pos == 9000 && (T == 8 || T == 64 || T == 256)) {
             char t[64];
-            const double a = us([&] { nano_drafter_before::mtp_block(c, T, pos, nullptr, err); }), b = us([&] { mtp_block(c, T, pos, nullptr, err); });
+            MtpCtx l = live(m, c, 0);
+            const double a = us([&] { nano_drafter_before::mtp_block(c, T, pos, nullptr, err); }), b = us([&] { mtp_block(l, T, pos, nullptr, err); });
             std::snprintf(t, sizeof t, "  T%d %.1f -> %.1f", T, a, b); times += t;
         }
         release(keep);
+    }
+    {   // a piece longer than the scratch holds, and a call with an output longer than a window, are refused
+        MtpCtx c = context(m, m.start, m.start), l = live(m, c, 0);
+        const bool wide = mtp_block(l, kPromptRows + 1, 0, nullptr, err);
+        l.h_out = m.start;
+        if (wide || mtp_block(l, kWindows[0] + 1, 0, nullptr, err)) { std::printf("drafter prompt: rows past the scratch were taken\n"); ++bad; }
     }
     if (wrote != (size_t) cases) { std::printf("drafter prompt: %zu of %d cases wrote cells\n", wrote, cases); ++bad; }
     std::printf("drafter prompt pass (K, V, indexer keys)   %4d cases, %zu differing values; us%s\n", cases, n, times.c_str());
@@ -300,7 +317,8 @@ void rounds(Model& m) {
             const bool last = k == 1 && T > 1 && T <= c.kRowwise && a == T - 1;
             c.h_row = T > 1 && !last ? rd : nullptr;
             c.last_pos = last ? rd + 2 : nullptr;   // as the engine: the last row is all the new round runs
-            must(k ? mtp_block(c, T, 0, pd, err) : nano_drafter_before::mtp_block(c, T, 0, pd, err), err);
+            MtpCtx l = live(m, c, T > kWindows[0] ? 1 : cases % 2);
+            must(k ? mtp_block(l, T, 0, pd, err) : nano_drafter_before::mtp_block(c, T, 0, pd, err), err);
             r[k] = read(m.dsa.k, m.cache);
             const auto h = read(out, H);
             r[k].insert(r[k].end(), h.begin(), h.end());
@@ -310,9 +328,9 @@ void rounds(Model& m) {
         n += d; bad += d != 0; ++cases;
         if (kind == 0 && pos == 9000 && a == T - 1 && T <= 4) {
             char t[64];
-            MtpCtx o = c;
+            MtpCtx o = c, l = live(m, c, 0);
             o.h_row = T > 1 ? rd : nullptr; o.last_pos = nullptr;
-            const double x = us([&] { nano_drafter_before::mtp_block(o, T, 0, pd, err); }), y = us([&] { mtp_block(c, T, 0, pd, err); });
+            const double x = us([&] { nano_drafter_before::mtp_block(o, T, 0, pd, err); }), y = us([&] { mtp_block(l, T, 0, pd, err); });
             std::snprintf(t, sizeof t, "  T%d %.1f -> %.1f", T, x, y); times += t;
         }
         release(keep);
@@ -340,6 +358,7 @@ int nano_drafter_parity() {
         CK(cudaStreamSynchronize(st));
         gpu_expert_runner_destroy(m.runner);
         scratch_destroy(m.s);
+        for (int i = 0; i < 2; ++i) { gpu_expert_runner_destroy(m.live_runner[i]); scratch_destroy(m.live[i]); }
     }
     release(0);
     CK(cudaStreamDestroy(st));

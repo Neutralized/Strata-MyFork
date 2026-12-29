@@ -9,6 +9,7 @@
 // should compile src/nano/*.cu with -fgpu-flush-denormals-to-zero too (only denormal inputs differ without it).
 #include "nano_kernels.cuh"
 #include "strata/nano/f32_mid.hpp"
+#include "strata/nano/weight_slice.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -2133,6 +2134,12 @@ static bool nano_f32_blas_env(char use = 0) {   // STRATA_NANO_F32_BLAS=1: the F
     static const char v = [] { const char* e = std::getenv("STRATA_NANO_F32_BLAS"); return e != nullptr ? e[0] : '0'; }();
     return use == 'd' ? v == 'd' : v == '1' || (use != 0 && v == use);
 }
+static bool nano_wy_check() {   // STRATA_NANO_WY_CHECK=1: the first products of GDP's WY on hipBLAS beside the own ones
+    static const bool on = [] { const char* e = std::getenv("STRATA_NANO_WY_CHECK"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// fp16 rows: the linears never fall back to UP's (Run::no_path), which leaves GDP's WY and its two switches
+bool nano_blas_wanted() { return !nano_act_f16() || nano_f32_blas_env('w') || nano_wy_check(); }
 
 // ---- UP nc_kquant_kernels.cu:1444-1573 nc_kquant_linear (F16 branch and non-Q8_0 cases dropped)
 void nc_kquant_linear(cublasHandle_t handle,
@@ -3402,16 +3409,15 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                        bool neg_exp_a_prebaked, bool hh_outer, unsigned f32) {
-    if (!cublas || !workspace || T <= 0 || n_heads <= 0) return false;
+    if (!workspace || T <= 0 || n_heads <= 0) return false;
     const size_t per_chunk_bytes = (size_t)n_heads * sizeof(GdpWyBlock);
     const int max_chunks = (int)(workspace_bytes / per_chunk_bytes);
     if (max_chunks < 1) return false;
     const int max_sub_T = max_chunks * 32;
 
-    cublasSetStream(cublas, stream);
+    if (cublas != nullptr) cublasSetStream(cublas, stream);   // null: nothing below uses it (nano_blas_wanted)
     constexpr long long stride = (long long)(sizeof(GdpWyBlock) / sizeof(float));
     const float one = 1.0f, zero = 0.0f;
-    static const bool wy_check = [] { const char* e = std::getenv("STRATA_NANO_WY_CHECK"); return e != nullptr && e[0] == '1'; }();
     auto mm_blas = [&](int M, int N, int K, const float* A, int lda, const float* Bp, int ldb,
                        float* C, int ldc, int batch, bool tr, bool add, bool state) -> cublasStatus_t {
         return cublasSgemmStridedBatched(
@@ -3428,7 +3434,7 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                   float* C, int ldc, int batch, bool tr, bool add, bool state, bool lower = false) -> cublasStatus_t {
         if (nano_f32_blas_env('w')) return mm_blas(M, N, K, A, lda, Bp, ldb, C, ldc, batch, tr, add, state);
         static int nchk = 0;
-        if (wy_check && !add && nchk < 12) {
+        if (nano_wy_check() && !add && nchk < 12) {
             ++nchk;
             const size_t n_el = (size_t) (batch - 1) * (size_t) stride + (size_t) M * ldc;
             float* ref = nullptr;
@@ -6306,7 +6312,7 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
     if (!(g_nano_lin_mode == 1 || nano_wmma_env())) return false;
     if (b.deq == nullptr || (Cf == nullptr && b.f32 == nullptr) || K % 64 != 0) return false;
     if (cudaPeekAtLastError() != cudaSuccess) return false;   // Gemm::bf16: the WMMA "false" is hipGetLastError
-    const int64_t rows_w = std::min<int64_t>(N, (int64_t) (b.deq_elems / (size_t) K));
+    const int64_t rows_w = slice_rows(N, K, b.deq_elems);   // (every value is one row's product with one activation row: the slices change no bit)
     if (rows_w <= 0) return false;
     bool first = true;
     for (int64_t n0 = 0; n0 < N; n0 += rows_w) {

@@ -59,6 +59,9 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// NemoChonk-Nano, before `load`: the rows of the longest decode window (nano::window_rows) and of the longest prompt chunk this
+    /// start can run.  The rounds' buffers hold the first; the K/V-only pass of prefill() takes at most the second in one piece.
+    void set_nano_rows(int window, int64_t chunk) { nano_window_ = window; nano_chunk_ = chunk; }
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: returns `base_mib` (1000 MiB)
     /// for legacy Q2_0 packs and scales up by the extra expert bytes for larger native packs (e.g. ~1675 MiB for Q4_0 / IQ4_NL).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
@@ -340,6 +343,8 @@ private:
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
     int max_t_ = 0;
+    int nano_window_ = 0;      ///< set_nano_rows; 0: max_t
+    int64_t nano_chunk_ = 0;   ///< 0: not known, prefill() takes the widest pieces
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;

@@ -32,7 +32,7 @@ namespace strata::core {
 ///   GDP layers (mixer_ord gdp_ord0 .. gdp_ord0 + gdp_n - 1): one contiguous row of kGdpState.bytes() per layer,
 ///   ssm F32 [24][64][128] then conv bf16 q [3072][3] | k [9216][3] | v [4608][3].  The rows are SessionState::gdn_state
 ///   (gdn_alloc = gdp_n), so the prefix cache's checkpoints copy them as the GDN rows they copy for Qwen.  Plus the verify
-///   windows' replay rows (2 x kWindowMaxT rows of kGdpReplay per layer: one slot per pipelined parity verifier).
+///   windows' replay rows (nano_set_replay: a window's rows of kGdpReplay per layer, once per pipelined parity verifier).
 ///   DSA layers (mixer_ord dsa_ord0 .. dsa_ord0 + dsa_n - 1): K, V bf16 [cells][256] and idx-K bf16 [cells][128], NoPE,
 ///   one cell per token (no pooling, no indexer tail).  A rejected window row's cells are overwritten when the position
 ///   is processed again, so nothing of DSA is snapshotted.  The Qwen fields of SessionState stay null in the Nano build.
@@ -41,7 +41,8 @@ struct NanoSeqState {
     int dsa_ord0 = 0, dsa_n = 0;
     int64_t cells = 0;
     uint8_t* gdp_rows = nullptr;   ///< [gdp_n][kGdpState.bytes()]: ssm F32 then conv bf16
-    uint8_t* replay = nullptr;     ///< [gdp_n][kWindowMaxT][kGdpReplay.bytes_per_row()]
+    int replay_rows = 0, replay_windows = 0;   ///< the longest window's rows, and the windows that keep theirs at once (nano_set_replay)
+    uint8_t* replay = nullptr;     ///< [gdp_n][replay_windows][replay_rows][kGdpReplay.bytes_per_row()]
     uint16_t* dsa_k = nullptr;     ///< [dsa_n][cells][256]
     uint16_t* dsa_v = nullptr;     ///< [dsa_n][cells][256]
     uint16_t* dsa_idx = nullptr;   ///< [dsa_n][cells][128]
@@ -56,8 +57,7 @@ struct NanoSeqState {
     static constexpr int64_t kMapCtlInts = 16;   ///< strata::kernels::kKvCtlInts
     static int64_t map_ints(int64_t cells, int64_t slots) { return cells + 5 * slots + kMapCtlInts; }
     bool kv_streamed() const { return kv_slots > 0; }
-    static constexpr int64_t kReplayRows = 2 * strata::kernels::kWindowMaxT;   ///< two slots: the pipelined parities (Verifier::set_nano_replay_slot)
-    static constexpr int64_t kReplayLayerBytes = kReplayRows * strata::nano::kGdpReplay.bytes_per_row();
+    int64_t replay_layer_bytes() const { return (int64_t) replay_windows * replay_rows * strata::nano::kGdpReplay.bytes_per_row(); }
     bool owns_gdp(int ord) const { return ord >= gdp_ord0 && ord < gdp_ord0 + gdp_n; }
     bool owns_dsa(int ord) const { return ord >= dsa_ord0 && ord < dsa_ord0 + dsa_n; }
     /// The block's view of GDP layer `ord` (a global mixer_ord this stage owns).
@@ -71,7 +71,7 @@ struct NanoSeqState {
         r.conv_q = c;
         r.conv_k = c + kGdpState.conv_q_bf16;
         r.conv_v = c + kGdpState.conv_q_bf16 + kGdpState.conv_k_bf16;
-        r.replay = replay + j * kReplayLayerBytes;
+        r.replay = replay + j * replay_layer_bytes();
         r.replay_row0 = 0;
         return r;
     }
@@ -107,6 +107,10 @@ struct NanoSeqState {
 /// NemoChonk-Nano KV streaming: the VRAM cells each DSA layer keeps for `cells` of context (0: no streaming, every cell in
 /// VRAM).  STRATA_NANO_KV_SLOTS, default 32768 (session.cpp).
 int64_t nano_kv_slots(int64_t cells);
+
+/// The replay rows of the sessions sized and made after this call: `rows` a window (nano::window_rows), `windows` 2 with
+/// --pipeline-windows (one per parity, Verifier::set_nano_replay_slot), else 1.  Never called: the most the build allows.
+void nano_set_replay(int rows, int windows);
 
 /// The residency map of a streamed DSA layer as the kv_stream functions take it (one cell a page).
 inline strata::kernels::KvStreamMap nano_dsa_map(const strata::nano::DsaStateRef& d) {

@@ -66,11 +66,14 @@ int64_t nano_kv_slots(int64_t cells) {
 }
 
 namespace {
+int g_replay_rows = strata::kernels::kWindowMaxT, g_replay_windows = 2;   // nano_set_replay
 /// NemoChonk-Nano: the mixer ordinals a stage [lo, hi) owns (ordinals follow layer order, so they are contiguous).
 void nano_ranges(int64_t lo, int64_t hi, NanoSeqState& n) {
     using namespace strata::nano;
     n.gdp_ord0 = n.dsa_ord0 = -1;
     n.gdp_n = n.dsa_n = 0;
+    n.replay_rows = g_replay_rows;
+    n.replay_windows = g_replay_windows;
     int gb = 0, db = 0;
     for (int64_t l = 0; l < kLayers; ++l) {
         const NanoLayer& r = kLayerTable[(int) l];
@@ -87,7 +90,7 @@ uint64_t nano_bytes(const NanoSeqState& n, int64_t cells) {
     uint64_t b = 0;
     static_assert(kGdpState.bytes() % 256 == 0, "nano: GDP state rows stay 256-byte aligned");
     b += al((uint64_t) n.gdp_n * kGdpState.bytes());
-    b += al((uint64_t) n.gdp_n * NanoSeqState::kReplayLayerBytes);
+    b += al((uint64_t) n.gdp_n * n.replay_layer_bytes());
     // KV streaming: the K/V in VRAM are the slots (the host copy is pinned RAM, outside this carve), plus the maps
     const int64_t slots = nano_kv_slots(cells), kv_rows = slots > 0 ? slots : cells;
     b += al((uint64_t) n.dsa_n * kv_rows * kDsaState.k_bf16_per_token * 2);
@@ -97,6 +100,7 @@ uint64_t nano_bytes(const NanoSeqState& n, int64_t cells) {
     return b;
 }
 }  // namespace
+void nano_set_replay(int rows, int windows) { g_replay_rows = rows; g_replay_windows = windows; }
 #endif
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
@@ -164,7 +168,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         nano_ranges(layer_lo, layer_hi, n);
         n.cells = max_cells;
         n.gdp_rows = take((uint64_t) n.gdp_n * kGdpState.bytes());
-        n.replay = take((uint64_t) n.gdp_n * NanoSeqState::kReplayLayerBytes);
+        n.replay = take((uint64_t) n.gdp_n * n.replay_layer_bytes());
         n.kv_slots = n.dsa_n > 0 ? nano_kv_slots(max_cells) : 0;
         const int64_t kv_rows = n.kv_streamed() ? n.kv_slots : max_cells;
         n.dsa_k = (uint16_t*) take((uint64_t) n.dsa_n * kv_rows * kDsaState.k_bf16_per_token * 2);

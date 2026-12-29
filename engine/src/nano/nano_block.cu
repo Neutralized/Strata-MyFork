@@ -9,6 +9,7 @@
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/prompt_layout.hpp"
 #include "strata/nano/scratch.hpp"
+#include "strata/nano/weight_slice.hpp"
 #include "strata/nano/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -591,9 +592,10 @@ ExpertCall expert_call(Run& r, int layer, int moe_ord) {
     return c;
 }
 
-bool check_common(Scratch* s, const LayerWeights* w, int T, std::string& err) {
+bool check_common(Scratch* s, const LayerWeights* w, int T, std::string& err, bool kv_only = false) {
     if (s == nullptr || w == nullptr) { err = "nano::block: no scratch or weights"; return false; }
-    if (T < 1 || T > s->max_T) { err = "nano::block: T=" + std::to_string(T) + " outside 1.." + std::to_string(s->max_T); return false; }
+    const int most = kv_only ? s->kv_T : s->max_T;
+    if (T < 1 || T > most) { err = "nano::block: T=" + std::to_string(T) + " outside 1.." + std::to_string(most); return false; }
     return true;
 }
 
@@ -770,7 +772,7 @@ bool block_experts(BlockCtx& ctx, const NanoLayer& row, int T, const MoeSave& sa
 bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, std::string& err) { return mtp_block(ctx, T, pos0, nullptr, err); }
 
 bool mtp_block(MtpCtx& ctx, int T, int64_t pos0, const int32_t* pos_d, std::string& err) {
-    if (!check_common(ctx.scratch, ctx.w, T, err)) return false;
+    if (!check_common(ctx.scratch, ctx.w, T, err, ctx.h_out == nullptr && pos_d == nullptr)) return false;
     if (!pos_d && pos0 + T > ctx.dsa.capacity) { err = "nano::mtp_block: DSA cache too small"; return false; }
     if (pos_d && (T > strata::kernels::kVerifyNarrowT || ctx.dsa.capacity > ctx.scratch->max_ctx)) {
         err = "nano::mtp_block: device positions need T <= 8 and a DSA capacity within the scratch's max_ctx";
@@ -1048,19 +1050,23 @@ struct Carve {
     }
 };
 
-void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
+// kv: the rows of the MTP block's K/V-only pass where they are more than the block's, for the buffers that pass writes: the token and h
+// norms, eh_proj's product, its norm, K, V and the indexer's keys, and what their products need (deq, lin_f32, lin_xq)
+void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest, int kv) {
     Carve c{base};
-    const size_t T = (size_t) Tm;
+    const size_t T = (size_t) Tm, Tkv = (size_t) std::max(kv, Tm);
     auto bf_ = [&](size_t n) { return c.take<uint16_t>(n); };
-    s.normed = bf_(T * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H); s.mixer_out = bf_(T * H);
+    s.normed = bf_(Tkv * H); s.shortcut = bf_(T * H); s.ffn_in = bf_(T * H); s.mixer_out = bf_(T * H);
     s.ffn_out = bf_(T * H); s.routed_out = bf_(T * H); s.shared_out = bf_(T * H);
     s.act_q8 = c.take<uint8_t>(6 * nc_act_img_col_bytes(kDenseFF));
     // UP: max(largest dequantized Q8_0 linear, 2 * Tmax * largest N + K); also the GDP WY workspace.  Windows of up to 8 rows
     // dequantize nothing, and a scratch for given blocks only needs their largest weight (scratch.hpp)
+    // the drafter's prompt pass on matrix cores multiplies slices of its widest weight: the values do not depend on the slices
+    if (Tm <= kNanoNarrowT && Tkv > (size_t) kNanoNarrowT && nano_linear_mode() != 0 && nano_prompt_wmma()) widest = std::min(widest, (size_t) (kKvSliceRows * kMtpEhIn));
     const size_t max_q = !tight_buffers() ? (size_t) kGdpFusedRows * H
-                         : Tm <= kNanoNarrowT ? 0
+                         : Tkv <= (size_t) kNanoNarrowT ? 0
                          : widest > 0 ? std::min(widest, (size_t) kGdpFusedRows * H) : (size_t) kGdpFusedRows * H;
-    const size_t f32_io = 2 * T * (size_t) (kDenseFF + H);
+    const size_t f32_io = std::max(2 * T * (size_t) (kDenseFF + H), 2 * Tkv * (size_t) (kMtpEhIn + H));
     s.deq_elems = std::max(max_q, f32_io);
     s.deq = bf_(s.deq_elems);
     s.wy = s.deq;
@@ -1068,9 +1074,9 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     // the F32 rows of a product before their 16-bit form.  gfx12 (fp16 rows): only an up projection's, whose ReLU^2 is taken from them,
     // and the 8 rows of a window's fallback; the other products are written in their final form
     s.lin_f32_elems = std::max(std::min<size_t>(T, 1024) * (size_t) (tight_buffers() && nano_act_f16() ? kDenseFF : kGdpFusedRows),
-                               std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) kGdpFusedRows);
+                               std::max(std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) kGdpFusedRows, std::min<size_t>(Tkv, (size_t) kNanoNarrowT) * (size_t) H));
     s.lin_f32 = c.take<float>(s.lin_f32_elems);
-    s.lin_xq_bytes = std::min<size_t>(T, (size_t) kNanoNarrowT) * (size_t) (kDenseFF / 32) * 36;
+    s.lin_xq_bytes = std::min<size_t>(Tkv, (size_t) kNanoNarrowT) * (size_t) (kDenseFF / 32) * 36;
     s.lin_xq = c.take<uint8_t>(s.lin_xq_bytes);
     s.gdp_fused = bf_(T * kGdpFusedRows);
     s.gdp_q = bf_(T * kGdpQ); s.gdp_k = bf_(T * kGdpK); s.gdp_v = bf_(T * kGdpV); s.gdp_gate = bf_(T * kGdpO);
@@ -1084,9 +1090,9 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
     s.p_gdp_o = reinterpret_cast<float*>(s.gdp_q);
     s.p_scores = s.p_mix;
     s.p_scores_floats = (size_t) (reinterpret_cast<uint8_t*>(s.gdp_onorm + T * kGdpO) - reinterpret_cast<uint8_t*>(s.gdp_fused)) / 4;
-    s.dsa_fused = bf_(T * kDsaFusedRows);
-    s.dsa_q = bf_(T * kDsaQ); s.dsa_k = bf_(T * kDsaHeadDim); s.dsa_v = bf_(T * kDsaHeadDim);
-    s.idx_k = bf_(T * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_kn = bf_(T * kIdxDim); s.idx_qin = bf_(T * H);
+    s.dsa_fused = bf_(std::max(T * kDsaFusedRows, Tkv * (2 * kDsaHeadDim + kIdxDim)));
+    s.dsa_q = bf_(T * kDsaQ); s.dsa_k = bf_(Tkv * kDsaHeadDim); s.dsa_v = bf_(Tkv * kDsaHeadDim);
+    s.idx_k = bf_(Tkv * kIdxDim); s.idx_w = bf_(T * kIdxHeads); s.idx_kn = bf_(T * kIdxDim); s.idx_qin = bf_(T * H);
     s.idx_q = bf_(T * kIdxHeads * kIdxDim); s.dsa_o = bf_(T * kDsaQ);
     s.idx_scores = c.take<float>((size_t) std::min(Tm, kIdxTile) * (size_t) ctx);
     s.idx_topk_scratch = c.take<uint32_t>(2052 + 2 * (size_t) ctx + 64);   // UP 2052 + ctx, + the ordered emission's block counts
@@ -1108,7 +1114,7 @@ void carve(Scratch& s, uint8_t* base, int Tm, int64_t ctx, size_t widest) {
         s.w_decay = c.take<float>(Tw * kGdpVHeads); s.w_beta = c.take<float>(Tw * kGdpBeta);
         s.gdp_arrived = c.take<uint32_t>(kGdpVHeads);
     }
-    s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(T * kMtpEhIn); s.mtp_res = bf_(T * H);
+    s.mtp_normed_h = bf_(T * H); s.mtp_concat = bf_(Tkv * kMtpEhIn); s.mtp_res = bf_(Tkv * H);
     s.p_decay = reinterpret_cast<float*>(s.mtp_concat); s.p_beta = s.p_decay + T * kGdpVHeads;
     s.bytes = c.off;
 }
@@ -1118,6 +1124,8 @@ bool tight_buffers() {
     static const bool on = [] { const char* e = std::getenv("STRATA_NANO_TIGHT_BUFFERS"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
+
+bool scratch_makes_blas() { return nano_blas_wanted(); }
 
 size_t widest_q8_weight(const LayerWeights& w) {
     int dev = 0;
@@ -1130,17 +1138,18 @@ size_t widest_q8_weight(const LayerWeights& w) {
     return m;
 }
 
-size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight) {
+size_t scratch_bytes(int max_T, int64_t max_ctx, size_t widest_weight, int kv_T) {
     Scratch s{};
-    carve(s, nullptr, max_T, max_ctx, widest_weight);
+    carve(s, nullptr, max_T, max_ctx, widest_weight, kv_T);
     return s.bytes;
 }
 
-bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas, size_t widest_weight) {
+bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, void* blas, size_t widest_weight, int kv_T) {
     s = Scratch{};
     s.max_T = max_T;
+    s.kv_T = std::max(max_T, kv_T);
     s.max_ctx = max_ctx;
-    const size_t bytes = scratch_bytes(max_T, max_ctx, widest_weight);
+    const size_t bytes = scratch_bytes(max_T, max_ctx, widest_weight, kv_T);
     void* base = nullptr;
     if (cudaMalloc(&base, bytes) != cudaSuccess) {
         err = "nano scratch: cudaMalloc of " + std::to_string(bytes >> 20) + " MiB failed";
@@ -1152,8 +1161,8 @@ bool scratch_create(Scratch& s, int max_T, int64_t max_ctx, std::string& err, vo
         return false;
     }
     s.base = base;
-    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, widest_weight);
-    if (blas != nullptr) {
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, widest_weight, kv_T);
+    if (blas != nullptr || !nano_blas_wanted()) {
         s.blas = blas;
     } else {
         cublasHandle_t h = nullptr;
@@ -1168,16 +1177,16 @@ bool scratch_create_in(Scratch& s, void* base, size_t bytes, int max_T, int64_t 
     const size_t need = scratch_bytes(max_T, max_ctx);
     if (base == nullptr || bytes < need) { err = "nano scratch: the given region is too small"; return false; }
     s = Scratch{};
-    s.max_T = max_T;
+    s.max_T = s.kv_T = max_T;
     s.max_ctx = max_ctx;
     // done before this returns: the owner may write the region again through another stream (the cache's experts, at start)
     if (cudaMemset(base, 0, need) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         err = "nano scratch: zeroing the given region failed";
         return false;
     }
-    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0);
+    carve(s, static_cast<uint8_t*>(base), max_T, max_ctx, 0, 0);
     s.base = nullptr;   // not ours: scratch_destroy leaves the region to its owner
-    if (blas != nullptr) {
+    if (blas != nullptr || !nano_blas_wanted()) {
         s.blas = blas;
     } else {
         cublasHandle_t h = nullptr;
@@ -1204,7 +1213,7 @@ bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt:
     auto f32 = [&](PromptItem i) { return reinterpret_cast<float*>(at(i)); };
     // both kinds: a tail's rows, the updates of the streams, the experts' sum
     Scratch c{};
-    c.max_T = max_T;
+    c.max_T = c.kv_T = max_T;
     c.max_ctx = max_ctx;
     Carve n{at(kIAlways)};
     c.w_mix = n.take<float>((size_t) kNanoNarrowT * H); c.w_shared = n.take<float>((size_t) kNanoNarrowT * H); c.w_routed = n.take<float>((size_t) kNanoNarrowT * H);
@@ -1217,7 +1226,7 @@ bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt:
     c.p_mix = f32(kIMix); c.p_shared = f32(kIShared); c.p_routed = f32(kIRouted);
     c.latent_accum = f32(kIAccum); c.latent_normed = h16(kILatentNorm);
     c.lin_f32_elems = prompt_f32_floats(max_T);
-    if (blas != nullptr) {
+    if (blas != nullptr || !nano_blas_wanted()) {
         c.blas = blas;
     } else {
         cublasHandle_t h = nullptr;
@@ -1225,7 +1234,7 @@ bool prompt_scratch_create(Scratch& gdp, Scratch& dsa, void* base, const prompt:
         c.blas = h;
     }
     gdp = dsa = c;
-    gdp.owns_blas = blas == nullptr;
+    gdp.owns_blas = c.blas != blas;
     // a GDP block (its FFN dense, MoE or none)
     gdp.normed = h16(kGNormed); gdp.shortcut = h16(kGShortcut); gdp.ffn_in = h16(kGFfnIn); gdp.router_logits = f32(kGRouterLogits);
     gdp.deq = h16(kGDeq); gdp.deq_elems = kPromptGdpWeight; gdp.lin_f32 = f32(kGF32);
