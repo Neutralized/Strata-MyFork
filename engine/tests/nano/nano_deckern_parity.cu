@@ -1,6 +1,6 @@
 // tests/nano/nano_deckern_parity.cu - nano_bits_parity's part "deckern": kernels of a decode window, a commit and a draft (nano_joined.cu,
 // nano_planes.cu, nano_kernels.cu, kv_stream.cu) against the ones before (nano_deckern_before.cu): every output bit for bit (a NaN equals a
-// NaN), then the time of both for 1, 2 and 3 rows.  The sampler's lists are compared by the parts step3kernels and pass2.
+// NaN), then the time of both for 1, 2 and 3 rows.  The sampler's lists are compared by the part step3kernels.
 #include "nano_kernels.cuh"
 #include "nano_joined.hpp"
 #include "nano_planes.hpp"
@@ -57,9 +57,19 @@ using Outs = std::vector<Rig::Out>;
 using bf = __nv_bfloat16;
 constexpr int H = kHidden;
 constexpr float kEps = 1e-5f;
-constexpr int kKinds = 4;
+constexpr int kKinds = 4, kSmall = 4;   // Rig::gen's kinds, and one more for rows (row_values)
 Rig::Kind k16() { return g_act_f16 ? Rig::HALF : Rig::BF16; }
 uint16_t* row16(Rig& g, size_t n, float s, int kind) { return g.up(Rig::to16(g.gen(n, s, kind), g_act_f16)); }   // rows in the activations' format
+// T rows of h values that a kernel sums over.  A sum hides what a kernel does with one value when the row also holds a huge one or a NaN, so
+// here kind 3 spoils one row only, with one value, and kSmall has rows of about s * 1e-4 without outliers: half of the values are denormal in
+// fp16, and a kernel that takes those as 0 gives other bits.
+std::vector<float> row_values(Rig& g, int T, size_t h, float s, int kind) {
+    std::vector<float> v = g.gen((size_t) T * h, kind == kSmall ? s * 1e-4f : s, kind >= 3 ? 0 : kind);
+    const float inf = std::numeric_limits<float>::infinity(), bad[3] = {std::nanf(""), inf, -inf};
+    if (kind == 3) v[(size_t) (T / 2) * h + g.rng() % h] = bad[g.rng() % 3];
+    return v;
+}
+uint16_t* sum_rows16(Rig& g, int T, size_t h, float s, int kind) { return g.up(Rig::to16(row_values(g, T, h, s, kind), g_act_f16)); }
 uint16_t* weights(Rig& g, size_t n, float s, int kind = 0) { return g.up(Rig::to16(g.gen(n, s, kind), false)); }
 uint16_t* rows(Rig& g, size_t n) { return static_cast<uint16_t*>(g.alloc(n * 2)); }
 void both(Rig& g, const char* what, int T, const Rig::Go& a, const Rig::Go& b) {
@@ -73,14 +83,15 @@ void streams(Rig& g) {
     for (int mid = 0; mid < 2; ++mid) for (int act = 0; act < 2; ++act) for (int kind = 0; kind < kKinds; ++kind) for (int T : {1, 2, 3, 5, 8, 40}) {
         g_f32_mid = mid; g_act_f16 = act != 0;
         const size_t n = (size_t) T * H;
-        const float *s0 = g.up(g.gen(3 * n, 2.0f, kind)), *ra = g.up(std::vector<float>{0.9f, 0.4f, 0.7f}), *rb = g.up(std::vector<float>{0.2f, 1.1f, 0.5f}),
-                    *wr = g.up(std::vector<float>{0.8f, 1.3f, 0.6f}), *keep = g.up(std::vector<float>{0.97f, 0.99f, 0.95f}), *in = g.up(g.gen(3 * n, 2.0f, kind));
+        const float *s0 = g.up(row_values(g, T, 3 * H, 2.0f, kind)), *ra = g.up(std::vector<float>{0.9f, 0.4f, 0.7f}), *rb = g.up(std::vector<float>{0.2f, 1.1f, 0.5f}),
+                    *wr = g.up(std::vector<float>{0.8f, 1.3f, 0.6f}), *keep = g.up(std::vector<float>{0.97f, 0.99f, 0.95f}), *in = g.up(row_values(g, T, 3 * H, 2.0f, kind));
         const uint16_t *na = weights(g, H, 1.0f), *nb = weights(g, H, 1.0f);
         float* s = (float*) g.alloc(3 * n * 4);
         uint16_t *oa = rows(g, n), *ob = rows(g, n);
         const Outs o = {{s, 3 * n * 4, g.F32, s0}, {oa, n * 2, k16(), nullptr}, {ob, n * 2, k16(), nullptr}};
         for (int u32 = 0; u32 < 2; ++u32) {
-            const void *u = u32 ? (const void*) g.up(g.gen(n, 1.0f, kind)) : weights(g, n, 1.0f, kind), *more = u32 ? (const void*) g.up(g.gen(n, 0.5f, kind)) : weights(g, n, 0.5f, kind);
+            const auto update = [&](float scale) { const auto v = row_values(g, T, H, scale, kind); return u32 ? (const void*) g.up(v) : (const void*) g.up(Rig::to16(v, false)); };
+            const void *u = update(1.0f), *more = update(0.5f);
             for (const void* e : {(const void*) nullptr, more}) {
                 const auto a = [&] { was::nano_wide_write_read2(s, u, e, u32 != 0, wr, keep, ra, na, oa, rb, nb, ob, T, H, kEps, g.st); };
                 const auto b = [&] { now::nano_wide_write_read2(s, u, e, u32 != 0, wr, keep, ra, na, oa, rb, nb, ob, T, H, kEps, g.st); };
@@ -134,10 +145,11 @@ void replay(Rig& g) {
 
 // the drafter's joined norms: h 3,072 the constant instance, 2,560 the general one
 void norms(Rig& g) {
-    for (int act = 0; act < 2; ++act) for (int h : {H, 2560}) for (int kind = 0; kind < kKinds; ++kind) for (int T : {1, 2, 3, 5, 8}) {
+    for (int act = 0; act < 2; ++act) for (int h : {H, 2560}) for (int kind = 0; kind <= kSmall; ++kind) for (int T : {1, 2, 3, 5, 8}) {
         g_act_f16 = act != 0;
         const size_t n = (size_t) T * h;
-        const uint16_t *a = row16(g, n, 1.0f, kind), *b = row16(g, n, 3.0f, kind), *c = row16(g, n, 0.5f, kind), *wa = weights(g, h, 1.0f, kind), *wb = weights(g, h, 1.0f);
+        const uint16_t *a = sum_rows16(g, T, h, 1.0f, kind), *b = sum_rows16(g, T, h, 3.0f, kind), *c = sum_rows16(g, T, h, 0.5f, kind),
+                       *wa = weights(g, h, 1.0f, kind % kKinds), *wb = weights(g, h, 1.0f);
         uint16_t *o = rows(g, 2 * n), *o2 = rows(g, n), *x = rows(g, n);
         const Outs two = {{o, 4 * n, k16(), nullptr}}, one = {{o, 2 * n, k16(), nullptr}}, first = {{o, (size_t) h * 2, k16(), nullptr}};
         const auto run = [&](const char* what, const Outs& out, const Rig::Go& ga, const Rig::Go& gb) { g.same(what, out, ga, gb); if (timed(kind, T) && h == H) both(g, what, T, ga, gb); };
@@ -156,7 +168,7 @@ void norms(Rig& g) {
             const int R = 64;
             std::vector<uint8_t> q((size_t) R * h / 32 * 34);
             for (auto& v : q) v = (uint8_t) g.rng();
-            for (size_t i = 0; i < q.size(); i += 34) { const _Float16 s = (_Float16) (kind >= 2 && g.rng() % 5 == 0 ? 3e-6f : 0.001f * (float) (1 + g.rng() % 50)); std::memcpy(&q[i], &s, 2); }
+            for (size_t i = 0; i < q.size(); i += 34) { const _Float16 s = (_Float16) ((kind == kSmall ? 1e-6f : 0.001f) * (float) (1 + g.rng() % 50)); std::memcpy(&q[i], &s, 2); }
             const uint8_t* table = g.up(q);
             std::vector<int32_t> ids((size_t) T); for (auto& i : ids) i = (int32_t) (g.rng() % (R + 8)) - 8;
             const int32_t* id = g.up(ids);
@@ -170,11 +182,11 @@ void norms(Rig& g) {
         g.release();
     }
     g.report("drafter's norms");
-    for (int act = 0; act < 2; ++act) for (int h : {kLatent, H, 500}) for (int kind = 0; kind < kKinds; ++kind) for (int T : {1, 2, 3, 6, 8, 100}) {
+    for (int act = 0; act < 2; ++act) for (int h : {kLatent, H, 500}) for (int kind = 0; kind <= kSmall; ++kind) for (int T : {1, 2, 3, 6, 8, 100}) {
         g_act_f16 = act != 0;
         const size_t n = (size_t) T * h;
-        const float* f = g.up(g.gen(n, kind == 2 ? 1e-3f : 1.0f, kind));
-        const bf *a = (const bf*) row16(g, n, 1.0f, kind), *w = (const bf*) weights(g, h, 1.0f, kind);
+        const float* f = g.up(row_values(g, T, h, 1.0f, kind));
+        const bf *a = (const bf*) sum_rows16(g, T, h, 1.0f, kind), *w = (const bf*) weights(g, h, 1.0f, kind % kKinds);
         bf* o = (bf*) rows(g, n);
         const Outs out = {{o, n * 2, k16(), nullptr}};
         const Rig::Go fa = [&] { was::nc_rmsnorm_f32_to_bf16(f, w, o, T, h, kEps, g.st, nullptr); }, fb = [&] { now::nc_rmsnorm_f32_to_bf16(f, w, o, T, h, kEps, g.st); };
@@ -215,9 +227,9 @@ void head(Rig& g) {
         for (size_t i = 0; i < q.size(); i += 34) { const uint32_t r = g.rng(); const _Float16 s = (_Float16) (r % 101 == 0 ? 4e-6f : r % 103 == 0 ? 0.0f : 1e-4f * (float) (1 + r % 97)); std::memcpy(&q[i], &s, 2); }
         const uint8_t* raw = g.up(q); void* W = g.alloc(q.size());
         if (!nano_planes_make(raw, W, H, N, 0, N, g.st)) ++g.bad;
-        for (int kind = 0; kind < kKinds; ++kind) for (int T = 1; T <= 8; ++T) {
+        for (int kind = 0; kind <= kSmall; ++kind) for (int T = 1; T <= 8; ++T) {
             if (N > 1001 && (kind != 0 || T > 3 || !act)) continue;
-            const uint16_t* a = row16(g, (size_t) T * H, 1.0f, kind);
+            const uint16_t* a = sum_rows16(g, T, H, 1.0f, kind);
             float* o = (float*) g.alloc((size_t) T * N * 4); uint8_t* z = (uint8_t*) g.alloc(nano_planes_act_bytes(T));
             const Outs all = {{o, (size_t) T * N * 4, g.F32, nullptr}};
             Outs up = all;
@@ -231,16 +243,16 @@ void head(Rig& g) {
         const int first = N / 3, room = 400;
         std::vector<int32_t> ids((size_t) room); for (int i = 0; i < room; ++i) ids[(size_t) i] = i == 7 ? N + 5 : i == 9 ? -1 : first + (i * 37) % (N - first);
         const int32_t* list = g.up(ids);
-        for (int n : {0, 1, 333, 400}) for (int kind = 0; kind < kKinds; ++kind) {
+        for (int n : {0, 1, 333, 400}) for (int kind = 0; kind <= kSmall; ++kind) {
             const int32_t* count = g.up(std::vector<int32_t>{n, 0});
-            const uint16_t* a = row16(g, H, 1.0f, kind);
+            const uint16_t* a = sum_rows16(g, 1, H, 1.0f, kind);
             const size_t slots = (size_t) nano_planes_short_slots(first, room);
             float *o = (float*) g.alloc(slots * 4), *p = (float*) g.alloc(16); uint8_t* z = (uint8_t*) g.alloc(nano_planes_act_bytes(1)); int32_t* id = (int32_t*) g.alloc(16);
             const Outs out = {{o, slots * 4, g.F32, nullptr}, {id, 4, g.RAW, nullptr}, {p, 4, g.F32, nullptr}};
             const auto a1 = [&] { if (!was::nano_planes_upper_short(W, a, o, H, N, first, list, count, room, z, g.st, false) || !was::nano_planes_short_pick(o, first, list, count, room, id, p, g.st)) ++g.bad; };
             const auto b1 = [&] { if (!now::nano_planes_upper_short(W, a, o, H, N, first, list, count, room, z, g.st) || !now::nano_planes_short_pick(o, first, list, count, room, id, p, g.st)) ++g.bad; };
             g.same("short head and pick", out, a1, b1);
-            const float* few = g.up(g.gen(slots, 2.0f, kind == 0 ? 1 : kind));   // the pick alone: ties, NaN
+            const float* few = g.up(g.gen(slots, 2.0f, kind == 0 ? 1 : kind % kKinds));   // the pick alone: ties, NaN
             g.same("short head's pick", {out[1], out[2]}, [&] { (void) was::nano_planes_short_pick(few, first, list, count, room, id, p, g.st); }, [&] { (void) now::nano_planes_short_pick(few, first, list, count, room, id, p, g.st); });
             if (N > 1001 && act && kind == 0 && n == 333) both(g, "short head and pick", 1, a1, b1);
         }
