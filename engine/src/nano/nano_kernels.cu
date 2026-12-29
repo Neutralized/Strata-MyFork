@@ -152,14 +152,16 @@ __device__ __forceinline__ uint32_t nano_st162(float a, float b, bool f16) {
 }
 
 // ---- The live shapes: a kernel's LIVE instance has the model's sizes and the running configuration's switches as constants
-constexpr int kLiveH = 3072;
-/// total / H (H = kLiveH when LIVE); a NaN, an infinity and what `+ eps` leaves of a tiny total come out as from the division
-template <bool LIVE>
-__device__ __forceinline__ float d_mean_sq(float total, int H) {
+constexpr int kLiveH = 3072, kLiveLatent = 768;
+/// total / H (HC: H as a constant, 0: any); a NaN, an infinity and what `+ eps` leaves of a tiny total come out as from the division
+template <int HC>
+__device__ __forceinline__ float d_mean_sq_of(float total, int H) {
 #pragma clang fp reciprocal(off)
-    if constexpr (LIVE) return lanes::div_const<kLiveH>(total);
+    if constexpr (HC != 0) return lanes::div_const<HC>(total);
     else return total / (float)H;
 }
+template <bool LIVE>
+__device__ __forceinline__ float d_mean_sq(float total, int H) { return d_mean_sq_of<LIVE ? kLiveH : 0>(total, H); }
 template <typename... P>
 bool nano_al16(const P*... p) { return ((reinterpret_cast<uintptr_t>(p) | ...) & 15u) == 0; }   // 16-byte loads and stores of the rows
 __device__ __forceinline__ uint4 nano_st168(const float (&v)[8], bool f16) {
@@ -756,13 +758,15 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
 // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
 
 // ---- UP nc_kernels.cu:475-672
-template <typename InT, bool LIVE>
+template <typename InT, int HC>   // HC: H as a constant (0: any), then fp16 out and no q8_1 image
 __global__ void __launch_bounds__(256) k_rmsnorm_tmpl(const InT* __restrict__ in,
                                const __nv_bfloat16* __restrict__ w,
                                __nv_bfloat16* __restrict__ out,
                                int H, float eps,
                                uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz, bool h16) {
-    if constexpr (LIVE) { H = kLiveH; out_act_q8 = nullptr; h16 = true; }
+    constexpr bool LIVE = HC != 0;
+    static_assert(HC % 256 == 0);
+    if constexpr (LIVE) { H = HC; out_act_q8 = nullptr; h16 = true; }
     ncpdl::trigger();
     ncpdl::wait();
     int t = blockIdx.x;
@@ -773,11 +777,11 @@ __global__ void __launch_bounds__(256) k_rmsnorm_tmpl(const InT* __restrict__ in
         if constexpr (std::is_same_v<InT, __nv_bfloat16>) return nano_ld16(row + h, h16);
         else return row[h];
     };
-    float held[LIVE ? kLiveH / 256 : 1];   // LIVE: the thread's values of the row stay in registers for the second pass
+    float held[LIVE ? HC / 256 : 1];   // LIVE: the thread's values of the row stay in registers for the second pass
     float sumsq = 0.0f;
     if constexpr (LIVE) {
         #pragma unroll
-        for (int k = 0; k < kLiveH / 256; ++k) { held[k] = load(tid + 256 * k); sumsq = fmaf(held[k], held[k], sumsq); }
+        for (int k = 0; k < HC / 256; ++k) { held[k] = load(tid + 256 * k); sumsq = fmaf(held[k], held[k], sumsq); }
     } else for (int h = tid; h < H; h += 256) { const float x = load(h); sumsq = fmaf(x, x, sumsq); }
     sumsq = warp_reduce_sum(sumsq);
     int lane = tid & 31;
@@ -786,14 +790,14 @@ __global__ void __launch_bounds__(256) k_rmsnorm_tmpl(const InT* __restrict__ in
     lanes::lds_barrier();
     float tot = (tid < 8) ? s_warp[tid] : 0.0f;
     if (wid == 0) tot = warp_reduce_sum(tot);
-    if (tid == 0) s_warp[0] = rsqrtf(d_mean_sq<LIVE>(tot, H) + eps);
+    if (tid == 0) s_warp[0] = rsqrtf(d_mean_sq_of<HC>(tot, H) + eps);
     lanes::lds_barrier();
     float inv_rms = s_warp[0];
 
     __nv_bfloat16* dst = out + (int64_t)t * H;
     if constexpr (LIVE) {
         #pragma unroll
-        for (int k = 0; k < kLiveH / 256; ++k) nano_st16(dst + tid + 256 * k, held[k] * inv_rms * nc_bf16_to_f32_dev(w[tid + 256 * k]), true);
+        for (int k = 0; k < HC / 256; ++k) nano_st16(dst + tid + 256 * k, held[k] * inv_rms * nc_bf16_to_f32_dev(w[tid + 256 * k]), true);
     } else for (int h = tid; h < H; h += 256) {
         nano_st16(dst + h, load(h) * inv_rms * nc_bf16_to_f32_dev(w[h]), h16);
         if (out_act_q8 != nullptr) {
@@ -805,14 +809,15 @@ __global__ void __launch_bounds__(256) k_rmsnorm_tmpl(const InT* __restrict__ in
 
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream) {
-    ncpdl::launch(H == kLiveH && nano_act_f16() ? k_rmsnorm_tmpl<__nv_bfloat16, true> : k_rmsnorm_tmpl<__nv_bfloat16, false>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0, nano_act_f16());
+    ncpdl::launch(H == kLiveH && nano_act_f16() ? k_rmsnorm_tmpl<__nv_bfloat16, kLiveH> : k_rmsnorm_tmpl<__nv_bfloat16, 0>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0, nano_act_f16());
 }
 
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
                             __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream,
                             uint8_t* out_act_q8) {
     const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 31) == 0);
-    const auto k = H == kLiveH && !fuse_q8 && nano_act_f16() ? k_rmsnorm_tmpl<float, true> : k_rmsnorm_tmpl<float, false>;
+    const bool live = !fuse_q8 && nano_act_f16();
+    const auto k = live && H == kLiveH ? k_rmsnorm_tmpl<float, kLiveH> : live && H == kLiveLatent ? k_rmsnorm_tmpl<float, kLiveLatent> : k_rmsnorm_tmpl<float, 0>;
     k<<<T, 256, 0, stream>>>(
         in, w, out, H, eps, fuse_q8 ? out_act_q8 : nullptr,
         fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0, nano_act_f16());
