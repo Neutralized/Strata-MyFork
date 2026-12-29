@@ -45991,7 +45991,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "core/conversation",
-   "note": "PR #6546: parallel host memcpy for conversation park/restore",
+   "note": "PR #6546: parallel host memcpy for conversation park/restore; on by default on HIP (=0 turns it off)",
    "retire_after": "",
    "retired_in": ""
   },

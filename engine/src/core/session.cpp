@@ -180,7 +180,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             n.dsa_map = (int32_t*) take((uint64_t) n.dsa_n * NanoSeqState::map_ints(max_cells, n.kv_slots) * 4);
             const uint64_t half = (uint64_t) n.dsa_n * max_cells * kDsaState.k_bf16_per_token * 2;
             void* dev = nullptr;
-            if (qsa_kv_host_alloc(2 * half, &dev) == nullptr) {
+            void* const cpu = qsa_kv_host_alloc(2 * half, &dev);
+            if (cpu == nullptr) {
                 std::fprintf(stderr, "strata: KV streaming (nano): cannot pin %.2f GiB of RAM for the DSA layers' K/V copy "
                                      "(%.2f GiB pinned so far): lower the context, or STRATA_NANO_KV_SLOTS=0\n",
                              (double) (2 * half) / 1073741824.0, (double) qsa_kv_host_bytes() / 1073741824.0);
@@ -188,6 +189,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             }
             n.dsa_host_k = (uint16_t*) dev;
             n.dsa_host_v = (uint16_t*) ((uint8_t*) dev + half);
+            n.dsa_host_cpu = (uint8_t*) cpu;
+            n.dsa_host_bytes = 2 * half;
             // nothing resident (kv_stream_reset: page table -1, slots free, counters zero)
             for (int j = 0; j < n.dsa_n; ++j) {
                 const DsaStateRef d = n.dsa(n.dsa_ord0 + j);

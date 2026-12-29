@@ -66,6 +66,9 @@ struct GdpStateRef {
 struct DsaStreamRef {
     uint16_t* host_k = nullptr;    ///< bf16 [capacity][256], device-mapped pointer into pinned RAM
     uint16_t* host_v = nullptr;
+    uint8_t* host_cpu_base = nullptr;      ///< the allocation both lie in, as the CPU addresses it, as the card does, and its bytes
+    uint8_t* host_device_base = nullptr;
+    uint64_t host_bytes = 0;
     int32_t* page_table = nullptr; ///< (capacity,) cell -> slot, or -1
     int32_t* slot_block = nullptr; ///< (n_slots,) the KvStreamMap arrays
     int32_t* slot_stamp = nullptr;

@@ -53,6 +53,8 @@ struct NanoSeqState {
     int64_t kv_slots = 0;
     uint16_t* dsa_host_k = nullptr;   ///< device-mapped pointers into pinned RAM
     uint16_t* dsa_host_v = nullptr;
+    uint8_t* dsa_host_cpu = nullptr;  ///< the CPU's address of dsa_host_k's allocation (K, then V, of dsa_host_bytes together)
+    uint64_t dsa_host_bytes = 0;
     int32_t* dsa_map = nullptr;
     static constexpr int64_t kMapCtlInts = 16;   ///< strata::kernels::kKvCtlInts
     static int64_t map_ints(int64_t cells, int64_t slots) { return cells + 5 * slots + kMapCtlInts; }
@@ -89,6 +91,9 @@ struct NanoSeqState {
             r.v = dsa_v + j * kv_slots * kDsaState.v_bf16_per_token;
             r.stream.host_k = dsa_host_k + j * cells * kDsaState.k_bf16_per_token;
             r.stream.host_v = dsa_host_v + j * cells * kDsaState.v_bf16_per_token;
+            r.stream.host_cpu_base = dsa_host_cpu;
+            r.stream.host_device_base = (uint8_t*) dsa_host_k;
+            r.stream.host_bytes = dsa_host_bytes;
             int32_t* m = dsa_map + j * map_ints(cells, kv_slots);
             r.stream.page_table = m;
             m += cells;
@@ -147,6 +152,9 @@ inline QsaState nano_dsa_kv_view(const strata::nano::DsaStateRef& d) {
         q.page_table = d.stream.page_table;
         q.host.k_pool = d.stream.host_k;
         q.host.v_pool = d.stream.host_v;
+        q.host_cpu_base = d.stream.host_cpu_base;
+        q.host_device_base = d.stream.host_device_base;
+        q.host_allocation_bytes = (size_t) d.stream.host_bytes;
         q.map = nano_dsa_map(d);
     }
     return q;
