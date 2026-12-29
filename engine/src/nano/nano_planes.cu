@@ -29,10 +29,17 @@ __device__ __forceinline__ float px_half(uint32_t bits16) {
 }
 template <bool H16>
 __device__ __forceinline__ float px_act(uint32_t bits16) { return H16 ? px_half(bits16) : __uint_as_float(bits16 << 16); }
-__device__ __forceinline__ float px_warp_sum(float v) {
+constexpr int kPxK = 3072;                   // nano_planes_shape's K
+// the wave's sums of acc into part, all M * ROWS together
+template <int M, int ROWS>
+__device__ __forceinline__ void px_wave_sums(const float (&acc)[M][ROWS], float (&part)[M][ROWS]) {
+    constexpr int P = lanes::pow2_ceil(M * ROWS), SH = lanes::tshift<P>();
+    const int lane = threadIdx.x & 31, e = lane >> SH;
+    float v[P] = {};
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
-    return v;
+    for (int i = 0; i < M * ROWS; ++i) v[i] = acc[i / ROWS][i % ROWS];
+    const float s = lanes::tsum<P>(v, lane);
+    if ((lane & ((1 << SH) - 1)) == 0 && e < M * ROWS) part[e / ROWS][e % ROWS] = s;
 }
 
 // Word w (four values) of a block as the four int8 the Q8_0 block had
@@ -46,57 +53,48 @@ __device__ __forceinline__ uint32_t px_word(const uint8_t* row, const uint8_t* l
 // M activation rows times ROWS weight rows on NW warps, nano_q8x.cu's k_nano_q8x step for step (lanes, bundles, sums): the same bits.
 // part: the block's shared memory.
 template <int M, int ROWS, int NW, int U, bool H16>
-__device__ __forceinline__ void px_rows(const uint8_t* const (&wr)[ROWS], const uint8_t* const (&wl)[ROWS], const uint16_t* __restrict__ A, int K, float (*part)[M][ROWS]) {
+__device__ __forceinline__ void px_rows(const uint8_t* const (&wr)[ROWS], const uint8_t* const (&wl)[ROWS], const uint16_t* __restrict__ A, float (*part)[M][ROWS]) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    const int bundles = K >> 7, nblk = K >> 5;
+    constexpr int K = kPxK, bundles = K >> 7, nblk = K >> 5;
+    static_assert(bundles % (NW * U) == 0);   // a pass has a bundle for every wave and u
     const int sub = lane >> 3, word = lane & 7;
     float acc[M][ROWS] = {};
-    for (int b = w; b < bundles; b += NW * U) {
+#pragma nounroll
+    for (int b0 = 0; b0 < bundles; b0 += NW * U) {   // U bundles read ahead, not the whole row
         uint2 x[U][M];
         uint32_t q[U][ROWS];
         half d[U][ROWS];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            const int bb = b + u * NW;
-            if (bb < bundles) {
-                const int blk = bb * 4 + sub;
+            const int blk = (b0 + w + u * NW) * 4 + sub;
 #pragma unroll
-                for (int m = 0; m < M; ++m)
-                    x[u][m] = *reinterpret_cast<const uint2*>(A + (size_t) m * K + (size_t) blk * 32 + word * 4);
+            for (int m = 0; m < M; ++m)
+                x[u][m] = *reinterpret_cast<const uint2*>(A + (size_t) m * K + (size_t) blk * 32 + word * 4);
 #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    d[u][r] = reinterpret_cast<const half*>(wr[r] + nblk * kBlkA)[blk];
-                    q[u][r] = px_word(wr[r], wl[r], blk, word);
-                }
+            for (int r = 0; r < ROWS; ++r) {
+                d[u][r] = reinterpret_cast<const half*>(wr[r] + nblk * kBlkA)[blk];
+                q[u][r] = px_word(wr[r], wl[r], blk, word);
             }
         }
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            if (b + u * NW < bundles) {
 #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    const int v = (int) q[u][r];
-                    const float q0 = (float) ((v << 24) >> 24), q1 = (float) ((v << 16) >> 24), q2 = (float) ((v << 8) >> 24), q3 = (float) (v >> 24);
-                    const float df = __half2float(d[u][r]);
+            for (int r = 0; r < ROWS; ++r) {
+                const int v = (int) q[u][r];
+                const float q0 = (float) ((v << 24) >> 24), q1 = (float) ((v << 16) >> 24), q2 = (float) ((v << 8) >> 24), q3 = (float) (v >> 24);
+                const float df = __half2float(d[u][r]);
 #pragma unroll
-                    for (int m = 0; m < M; ++m) {
-                        float t = q0 * px_act<H16>(x[u][m].x & 0xFFFFu);
-                        t = fmaf(q1, px_act<H16>(x[u][m].x >> 16), t);
-                        t = fmaf(q2, px_act<H16>(x[u][m].y & 0xFFFFu), t);
-                        t = fmaf(q3, px_act<H16>(x[u][m].y >> 16), t);
-                        acc[m][r] = fmaf(df, t, acc[m][r]);
-                    }
+                for (int m = 0; m < M; ++m) {
+                    float t = q0 * px_act<H16>(x[u][m].x & 0xFFFFu);
+                    t = fmaf(q1, px_act<H16>(x[u][m].x >> 16), t);
+                    t = fmaf(q2, px_act<H16>(x[u][m].y & 0xFFFFu), t);
+                    t = fmaf(q3, px_act<H16>(x[u][m].y >> 16), t);
+                    acc[m][r] = fmaf(df, t, acc[m][r]);
                 }
             }
         }
     }
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            const float s = px_warp_sum(acc[m][r]);
-            if (lane == 0) part[w][m][r] = s;
-        }
+    px_wave_sums(acc, part[w]);
 }
 
 __device__ __forceinline__ int px_dot4(uint32_t a, uint32_t b, int c) {   // four int8 pairs
@@ -118,71 +116,62 @@ __global__ void __launch_bounds__(128) k_px_act(const uint16_t* __restrict__ A, 
 // M activation rows times the ROWS weight rows at p (A + D) in int8, on NW warps.  A lane takes 16 values of a block, two words of A.
 // part: the block's shared memory.  Every head from the upper half goes through here: the same bits for a row wherever it stands.
 template <int M, int ROWS, int NW, int U>
-__device__ __forceinline__ void px_upper_rows(const uint8_t* const (&p)[ROWS], const PlanesAct* __restrict__ act, int K, float (*part)[M][ROWS]) {
-    const int nblk = K >> 5, units = K >> 4;
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+__device__ __forceinline__ void px_upper_rows(const uint8_t* const (&p)[ROWS], const PlanesAct* __restrict__ act, float (*part)[M][ROWS]) {
+    constexpr int nblk = kPxK >> 5, units = kPxK >> 4;
+    static_assert(units % (NW * 32 * U) == 0);   // a pass has a unit for every lane and u
+    const int wid = threadIdx.x >> 5;
     float acc[M][ROWS] = {};
-    for (int g = threadIdx.x; g < units; g += NW * 32 * U) {
+    for (int g0 = 0; g0 < units; g0 += NW * 32 * U) {
         uint4 x[U][M];
         float s[U][M];
         uint2 a[U][ROWS];
         half d[U][ROWS];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            const int i = g + u * NW * 32, blk = i >> 1;
-            if (i < units) {
+            const int i = g0 + (int) threadIdx.x + u * NW * 32, blk = i >> 1;
 #pragma unroll
-                for (int m = 0; m < M; ++m) {
-                    x[u][m] = *reinterpret_cast<const uint4*>(act[m].q + i * 16);
-                    s[u][m] = act[m].s[blk];
-                }
+            for (int m = 0; m < M; ++m) {
+                x[u][m] = *reinterpret_cast<const uint4*>(act[m].q + i * 16);
+                s[u][m] = act[m].s[blk];
+            }
 #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    a[u][r] = *reinterpret_cast<const uint2*>(p[r] + i * 8);
-                    d[u][r] = reinterpret_cast<const half*>(p[r] + nblk * kBlkA)[blk];
-                }
+            for (int r = 0; r < ROWS; ++r) {
+                a[u][r] = *reinterpret_cast<const uint2*>(p[r] + i * 8);
+                d[u][r] = reinterpret_cast<const half*>(p[r] + nblk * kBlkA)[blk];
             }
         }
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            if (g + u * NW * 32 < units) {
 #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    const uint32_t q0 = (a[u][r].x << 4 & 0xF0F0F0F0u) | 0x08080808u, q1 = (a[u][r].x & 0xF0F0F0F0u) | 0x08080808u;
-                    const uint32_t q2 = (a[u][r].y << 4 & 0xF0F0F0F0u) | 0x08080808u, q3 = (a[u][r].y & 0xF0F0F0F0u) | 0x08080808u;
-                    const float df = __half2float(d[u][r]);
+            for (int r = 0; r < ROWS; ++r) {
+                const uint32_t q0 = (a[u][r].x << 4 & 0xF0F0F0F0u) | 0x08080808u, q1 = (a[u][r].x & 0xF0F0F0F0u) | 0x08080808u;
+                const uint32_t q2 = (a[u][r].y << 4 & 0xF0F0F0F0u) | 0x08080808u, q3 = (a[u][r].y & 0xF0F0F0F0u) | 0x08080808u;
+                const float df = __half2float(d[u][r]);
 #pragma unroll
-                    for (int m = 0; m < M; ++m) {
-                        const int t = px_dot4(q3, x[u][m].w, px_dot4(q2, x[u][m].z, px_dot4(q1, x[u][m].y, px_dot4(q0, x[u][m].x, 0))));
-                        acc[m][r] = fmaf(df * s[u][m], (float) t, acc[m][r]);
-                    }
+                for (int m = 0; m < M; ++m) {
+                    const int t = px_dot4(q3, x[u][m].w, px_dot4(q2, x[u][m].z, px_dot4(q1, x[u][m].y, px_dot4(q0, x[u][m].x, 0))));
+                    acc[m][r] = fmaf(df * s[u][m], (float) t, acc[m][r]);
                 }
             }
         }
     }
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            const float v = px_warp_sum(acc[m][r]);
-            if (lane == 0) part[wid][m][r] = v;
-        }
+    px_wave_sums(acc, part[wid]);
 }
 // the launch's shape: rows, warps and blocks of weights read ahead a block
 constexpr int kUpRows = 2, kUpWarps = 2, kUpAhead = 3;
 
 // all N rows
 template <int M, int ROWS, int NW, int U>
-__global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int K, int N) {
+__global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int N) {
     static_assert(M * ROWS <= NW * 32);   // a thread writes one result
     __shared__ float part[NW][M][ROWS];
     const int row0 = (int) blockIdx.x * ROWS;
-    const size_t row_bytes = (size_t) (K >> 5) * (kBlkA + kBlkD);
+    constexpr size_t row_bytes = (size_t) (kPxK >> 5) * (kBlkA + kBlkD);
     const uint8_t* p[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) p[r] = W + (size_t) (row0 + (row0 + r < N ? r : 0)) * row_bytes;
-    px_upper_rows<M, ROWS, NW, U>(p, act, K, part);
-    __syncthreads();
+    px_upper_rows<M, ROWS, NW, U>(p, act, part);
+    lanes::lds_barrier();
     const int e = threadIdx.x;
     if (e >= M * ROWS) return;
     const int m = e / ROWS, col = row0 + e % ROWS;
@@ -196,12 +185,12 @@ __global__ void __launch_bounds__(NW * 32) k_px_upper(const uint8_t* __restrict_
 // ---- the short head (nano_planes.hpp): the slots' rows
 __device__ __forceinline__ int px_slots(int first, const int32_t* count, int max_list) { return first + (max_list > 0 ? min(max(*count, 0), max_list) : 0); }
 template <int ROWS, int NW, int U>
-__global__ void __launch_bounds__(NW * 32) k_px_upper_short(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int K, int N,
+__global__ void __launch_bounds__(NW * 32) k_px_upper_short(const uint8_t* __restrict__ W, const PlanesAct* __restrict__ act, float* __restrict__ out, int N,
                                                             int first, const int32_t* __restrict__ list, const int32_t* __restrict__ count, int max_list) {
     __shared__ float part[NW][1][ROWS];
     const int slot0 = (int) blockIdx.x * ROWS, n = px_slots(first, count, max_list);
     if (slot0 >= n) return;
-    const size_t row_bytes = (size_t) (K >> 5) * (kBlkA + kBlkD);
+    constexpr size_t row_bytes = (size_t) (kPxK >> 5) * (kBlkA + kBlkD);
     const uint8_t* p[ROWS];
     bool in[ROWS];
 #pragma unroll
@@ -210,8 +199,8 @@ __global__ void __launch_bounds__(NW * 32) k_px_upper_short(const uint8_t* __res
         in[r] = row >= 0 && row < N;
         p[r] = W + (size_t) (in[r] ? row : 0) * row_bytes;
     }
-    px_upper_rows<1, ROWS, NW, U>(p, act, K, part);
-    __syncthreads();
+    px_upper_rows<1, ROWS, NW, U>(p, act, part);
+    lanes::lds_barrier();
     const int e = threadIdx.x;
     if (e >= ROWS || slot0 + e >= n) return;
     float v = part[0][0][e];
@@ -242,7 +231,7 @@ __global__ void __launch_bounds__(1024) k_px_short_pick(const float* __restrict_
     }
     m = lanes::lane_fmax(m);
     if (lane == 0) s_max[wid] = m;
-    __syncthreads();
+    lanes::lds_barrier();
     m = lanes::lane_fmax(s_max[lane]);
     float sum = 0.0f;
     int best = kNone;
@@ -259,10 +248,9 @@ __global__ void __launch_bounds__(1024) k_px_short_pick(const float* __restrict_
         if (v + 3 < n) take(v + 3, x.w);
     }
     sum = lanes::lane_sum(sum);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, o));
+    best = (int) ((uint32_t) kNone - lanes::lane_umax((uint32_t) kNone - (uint32_t) best));   // the lowest
     if (lane == 0) { s_sum[wid] = sum; s_id[wid] = best; }
-    __syncthreads();
+    lanes::lds_barrier();
     if (tid != 0) return;
     float all = 0.0f;
     for (int w = 0; w < kWarps; ++w) { all += s_sum[w]; best = min(best, s_id[w]); }
@@ -272,11 +260,11 @@ __global__ void __launch_bounds__(1024) k_px_short_pick(const float* __restrict_
 
 // all N rows from all planes: the Q8_0 head's own bits
 template <int M, bool H16>
-__global__ void __launch_bounds__(128) k_px_all(const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, float* __restrict__ out, int K, int N) {
+__global__ void __launch_bounds__(128) k_px_all(const uint8_t* __restrict__ W, const uint16_t* __restrict__ A, float* __restrict__ out, int N) {
     constexpr int ROWS = 2, NW = 4, U = 2;
     __shared__ float part[NW][M][ROWS];
     const int row0 = (int) blockIdx.x * ROWS;
-    const size_t nblk = (size_t) (K >> 5);
+    constexpr size_t nblk = (size_t) (kPxK >> 5);
     const uint8_t *wr[ROWS], *wl[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
@@ -284,8 +272,8 @@ __global__ void __launch_bounds__(128) k_px_all(const uint8_t* __restrict__ W, c
         wr[r] = W + i * nblk * (kBlkA + kBlkD);
         wl[r] = W + (size_t) N * nblk * (kBlkA + kBlkD) + i * nblk * kBlkA;
     }
-    px_rows<M, ROWS, NW, U, H16>(wr, wl, A, K, part);
-    __syncthreads();
+    px_rows<M, ROWS, NW, U, H16>(wr, wl, A, part);
+    lanes::lds_barrier();
     const int e = threadIdx.x;
     if (e >= M * ROWS) return;
     const int m = e / ROWS, col = row0 + e % ROWS;
@@ -340,7 +328,7 @@ bool px_ok(const char* what) {
 }
 }  // namespace
 
-bool nano_planes_shape(int K, int N) { return K == 3072 && N > 0; }
+bool nano_planes_shape(int K, int N) { return K == kPxK && N > 0; }
 size_t nano_planes_act_bytes(int T) { return (size_t) T * sizeof(PlanesAct); }
 
 bool nano_planes_make(const void* Q, void* W, int K, int N, int row0, int rows, cudaStream_t st) {
@@ -355,8 +343,8 @@ bool nano_planes_full(const void* W, const uint16_t* A, float* out, int K, int N
     const bool h16 = nano_act_f16();
     const bool ok = nano_planes_shape(K, N) && px_by_t(T, [&](auto m) {
         constexpr int M = decltype(m)::value;
-        if (h16) k_px_all<M, true><<<(unsigned) ((N + 1) / 2), 128, 0, st>>>(w, A, out, K, N);
-        else k_px_all<M, false><<<(unsigned) ((N + 1) / 2), 128, 0, st>>>(w, A, out, K, N);
+        if (h16) k_px_all<M, true><<<(unsigned) ((N + 1) / 2), 128, 0, st>>>(w, A, out, N);
+        else k_px_all<M, false><<<(unsigned) ((N + 1) / 2), 128, 0, st>>>(w, A, out, N);
     });
     return ok && px_ok("read");
 }
@@ -367,7 +355,7 @@ bool nano_planes_upper(const void* W, const uint16_t* A, float* out, int K, int 
     const uint8_t* w = static_cast<const uint8_t*>(W);
     if (!act_ready) px_act_rows(A, K, T, z, st);
     (void) px_by_t(T, [&](auto m) {
-        k_px_upper<decltype(m)::value, kUpRows, kUpWarps, kUpAhead><<<(unsigned) ((N + kUpRows - 1) / kUpRows), kUpWarps * 32, 0, st>>>(w, z, out, K, N);
+        k_px_upper<decltype(m)::value, kUpRows, kUpWarps, kUpAhead><<<(unsigned) ((N + kUpRows - 1) / kUpRows), kUpWarps * 32, 0, st>>>(w, z, out, N);
     });
     return px_ok("upper half");
 }
@@ -383,7 +371,7 @@ bool nano_planes_upper_short(const void* W, const uint16_t* A, float* out, int K
     PlanesAct* z = static_cast<PlanesAct*>(act);
     if (!act_ready) px_act_rows(A, K, 1, z, st);
     k_px_upper_short<kUpRows, kUpWarps, kUpAhead><<<(unsigned) ((first + max_list + kUpRows - 1) / kUpRows), kUpWarps * 32, 0, st>>>(
-        static_cast<const uint8_t*>(W), z, out, K, N, first, list, count, max_list);
+        static_cast<const uint8_t*>(W), z, out, N, first, list, count, max_list);
     return px_ok("short head");
 }
 bool nano_planes_short_pick(const float* logits, int first, const int32_t* list, const int32_t* count, int max_list, int32_t* id, float* prob, cudaStream_t st) {

@@ -1,6 +1,7 @@
 // nano_planes.hpp - NemoChonk-Nano's output head in two halves (nano_planes.cu): the drafter's head is the upper half of the trunk's.
 #pragma once
 #include "nano_kernels.cuh"
+#include "../kernels/cuda/lane_ops.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -31,10 +32,18 @@ bool nano_planes_short_pick(const float* logits, int first, const int32_t* list,
 
 /// The activations of the drafter's head: blocks of 32 as scale * int8.
 struct PlanesAct { int8_t q[3072]; float s[96]; };
+/// the wave's largest mx (a NaN is never larger) and its sum of bad
+template <int O = 16>
+__device__ __forceinline__ void planes_act_reduce(float& mx, float& bad) {
+    const float y = strata::kernels::lanes::lane_xor<O>(mx);
+    mx = y > mx ? y : mx;
+    bad += strata::kernels::lanes::lane_xor<O>(bad);
+    if constexpr (O > 1) planes_act_reduce<O / 2>(mx, bad);
+}
 /// One block, v: this lane's value (a warp a block)
 __device__ __forceinline__ void planes_act_block(float v, int blk, int lane, PlanesAct& out) {
     float mx = fabsf(v), bad = v * 0.0f;        // (a NaN or an infinity makes the scale, and so every logit, a NaN)
-    for (int o = 16; o > 0; o >>= 1) { const float y = __shfl_xor_sync(0xFFFFFFFFu, mx, o); mx = y > mx ? y : mx; bad += __shfl_xor_sync(0xFFFFFFFFu, bad, o); }
+    planes_act_reduce(mx, bad);
     const float s = mx * (1.0f / 127.0f), q = mx > 0.0f ? rintf(fminf(fmaxf(v / s, -127.0f), 127.0f)) : 0.0f;
     out.q[blk * 32 + lane] = (int8_t) (int) q;
     if (lane == 0) out.s[blk] = s + bad;
