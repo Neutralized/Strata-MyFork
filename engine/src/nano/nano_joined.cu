@@ -503,19 +503,22 @@ struct PickRow {   // a row's part of argmax_rows' scratch: the counter at its p
 // block r: row r of h, two values a word; `expo`: the exponent bits of both
 __global__ void __launch_bounds__(256) k_nano_finite_rows16(const uint32_t* __restrict__ h, int words, uint32_t expo, uint32_t* flags) {
     constexpr int F = strata::kernels::kNonfiniteBlocks;
-    const int tid = (int) threadIdx.x;
-    __shared__ uint32_t s_bad;
-    if (tid == 0) s_bad = 0u;
-    __syncthreads();
+    const int tid = (int) threadIdx.x, lane = tid & 31;
+    __shared__ int s_bad[8];
     const uint32_t* r = h + (size_t) blockIdx.x * words;
     bool bad = false;
     for (int i = tid; i < words; i += 256) {
         const uint32_t e = r[i] & expo;
         bad = bad || (e & 0xffffu) == (expo & 0xffffu) || (e >> 16) == (expo >> 16);
     }
-    if (bad) atomicOr(&s_bad, 1u);
-    __syncthreads();
-    if (tid < F) *(volatile uint32_t*) (flags + (size_t) blockIdx.x * F + tid) = tid == 0 ? s_bad : 0u;
+    int all;
+    (void) lanes::lane_count(bad, lane, all);
+    if (lane == 0) s_bad[tid >> 5] = all;
+    lanes::lds_barrier();
+    uint32_t any = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) any |= (uint32_t) s_bad[w];
+    if (tid < F) *(volatile uint32_t*) (flags + (size_t) blockIdx.x * F + tid) = tid == 0 && any != 0u ? 1u : 0u;
     __threadfence_system();
 }
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row; the row's last block picks and writes the flags, each of
