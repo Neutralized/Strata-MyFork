@@ -1838,8 +1838,6 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 #if defined(STRATA_NANO)
 // ================================ NEMOCHONK-NANO PROMPT (WP5) - the state ================================
 // See "NEMOCHONK-NANO PROMPT (WP5)" at the end of this file for what runs.
-constexpr int kNanoMaxRounds = 64;
-constexpr size_t kNanoCountBytes = ((size_t) kNanoMaxRounds + 1) * 4;   // NanoPf::gcount
 struct Prefill::NanoPf {
     Prefill* self = nullptr;
     const strata::nano::ModelWeights* w = nullptr;
@@ -1877,7 +1875,7 @@ struct Prefill::NanoPf {
     unsigned long long *gptr_h = nullptr, *gptr_d = nullptr;   ///< [grp_cap]
     int32_t *gstart_h = nullptr, *gstart_d = nullptr;          ///< [grp_cap + 1]
     int32_t *etok_h = nullptr, *etok_d = nullptr, *edst_h = nullptr, *edst_d = nullptr;   ///< [ent_cap]
-    static constexpr int kMaxRounds = kNanoMaxRounds;
+    static constexpr int kMaxRounds = strata::nano::prompt::kPromptMaxRounds;
     int32_t *gcount_h = nullptr, *gcount_d = nullptr;          ///< [kMaxRounds + 1] groups of each round, then those that run before round 0
     // ---- the staging slots: streamed expert blobs [up | down] in VRAM, mapped per layer (a layer-major walk reads
     // each layer's streamed experts once per super-chunk: the map survives the sub-chunks of a layer)
@@ -10740,33 +10738,24 @@ bool nano_kv_prefetch_on() {
 /// What the region of prompt_layout.hpp holds for this stage and chunk.  A K/V prefetch writes the staging pool while other layers run, so
 /// that pool stays a buffer of its own.
 strata::nano::prompt::PromptNeed nano_prompt_need(const core::SessionState& ss, int64_t chunk) {
+    chunk = strata::nano::prompt::prompt_grid(chunk);
     return {chunk, nano_ctx_of(ss), nano_kv_prefetch_on() ? 0 : (size_t) nano_kv_stage_bytes(ss, chunk), ss.layer_lo == 0};
 }
 
-/// The device buffers of a stage's prompt path in front of its staging slots, in the loan's order: take(which, bytes) for each.  The price
-/// (nano_bytes), the first carve (nano_init) and a new one (nano_recarve) all read this one list.
-/// (With prompt_lean() the embedding rows, the experts' rows and the staged K/V take turns with the blocks' working memory in kNbScratch.)
-enum NanoBuf { kNbScratch, kNbStreams, kNbEmb, kNbH, kNbParts, kNbInter, kNbGptr, kNbGstart, kNbEtok, kNbEdst, kNbGcount, kNbLat, kNbIds, kNbWts, kNbKvStage, kNbCount };
+/// prompt_buffers' list for this stage and chunk (the rows of the announced read: nano_rows_for).
+using strata::nano::prompt::PromptBuf;
+using enum strata::nano::prompt::PromptBuf;
 template <typename F>
 void nano_buffers(const core::SessionState& ss, int64_t chunk, F&& take) {
-    using namespace strata::nano;
-    const size_t T = (size_t) std::max<int64_t>(chunk, 1), ent = T * kNK, grp = ent + kNExp + 1, R = (size_t) nano_rows_for((int64_t) T);
-    const bool lean = prompt_lean();
-    const prompt::PromptNeed need = nano_prompt_need(ss, (int64_t) T);
-    take(kNbScratch, lean ? prompt::prompt_layout(need).total : scratch_bytes((int) T, nano_ctx_of(ss)));
-    take(kNbStreams, R * kNRow * 4);                                       // a layer-major super-chunk's rows (or a chunk's)
-    if (need.first && !lean) take(kNbEmb, T * kHidden * 2);
-    if (ss.layer_hi >= kLayers || !lean) take(kNbH, R * kHidden * 2);   // the final h: the last stage (a walk of bf16 updates parks rows there)
-    if (!lean) { take(kNbParts, ent * kNIo * 4); take(kNbInter, ent * kExpertFF * 2); }
-    take(kNbGptr, grp * 8);
-    take(kNbGstart, (grp + 1) * 4);
-    take(kNbEtok, ent * 4);
-    take(kNbEdst, ent * 4);
-    take(kNbGcount, kNanoCountBytes);
-    take(kNbLat, R * kNIo * 2);                                            // the two-half walk: latents, routing
-    take(kNbIds, R * kNK * 4);
-    take(kNbWts, R * kNK * 4);
-    if (const uint64_t kv = nano_kv_stage_bytes(ss, (int64_t) T); kv > 0 && !(lean && need.stage_bytes > 0)) take(kNbKvStage, (size_t) kv);   // KV streaming: one DSA layer's staging pool (take_stage)
+    strata::nano::prompt::PromptLoan p;
+    p.T = std::max<int64_t>(chunk, 1);
+    p.need = nano_prompt_need(ss, p.T);
+    p.rows = nano_rows_for(p.T);
+    p.last = ss.layer_hi >= strata::nano::kLayers;
+    p.lean = strata::nano::prompt_lean();
+    if (!p.lean) p.scratch_bytes = strata::nano::scratch_bytes((int) p.T, nano_ctx_of(ss));
+    if (!p.lean || p.need.stage_bytes == 0) p.stage_bytes = (size_t) nano_kv_stage_bytes(ss, p.T);
+    strata::nano::prompt::prompt_buffers(p, take);
 }
 
 /// The list's pointers (0 where a buffer is not there) into the members, and the blocks' scratch; `rows`: the rows the walk's buffers hold.
@@ -10812,7 +10801,7 @@ bool Prefill::NanoPf::set_buffers(void* const* d, size_t scratch_bytes, int64_t 
 /// The buffers in front of the staging slots.
 static uint64_t nano_front_bytes(const core::SessionState& ss, int64_t chunk, uint64_t gran) {
     uint64_t b = 0;
-    nano_buffers(ss, chunk, [&](NanoBuf, size_t bytes) { b += (bytes + gran - 1) / gran * gran; });
+    nano_buffers(ss, chunk, [&](PromptBuf, size_t bytes) { b += (bytes + gran - 1) / gran * gran; });
     return b;
 }
 /// The least a loan must hold to be carved: with fewer staging slots than a layer needs its experts stream in rounds.
@@ -10820,8 +10809,13 @@ uint64_t Prefill::nano_least_bytes(const core::SessionState& ss, int64_t chunk) 
 
 /// The price of a loan: the buffers and the staging slots its stage needs with the experts its cache holds now (prompt_staging_slots).
 /// An exchange of the adaptive placement stays inside its layer and its slot, so the need stays the start's.
+/// Before a request's tokens are announced (the start's sizing: the loan and the RAM copies of what it lends) it is the price of the most any
+/// request can take: every chunk up to this one, the planned super-chunk's rows, nano_slots_most of the largest chunk.  All three only fall
+/// for a request, and with them the slots a layer misses, so no request lends a slot the start did not plan for.
 uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool owned_pages) {
-    const uint64_t gran = owned_pages ? (2ull << 20) : 256, front = nano_front_bytes(ss, chunk, gran);
+    const uint64_t gran = owned_pages ? (2ull << 20) : 256;
+    const auto front_of = [&](int64_t c) { return nano_front_bytes(ss, c, gran); };
+    const uint64_t front = g_nano_req_tokens.load(std::memory_order_relaxed) > 0 ? front_of(chunk) : strata::nano::prompt::prompt_start_front(chunk, front_of);
     const auto with = [&](int slots) { return front + ((uint64_t) slots * nano_slot_stride() + gran - 1) / gran * gran; };
     int slots = nano_slots_most(chunk);
     if (nano_slots_env() == 0)
@@ -10873,7 +10867,7 @@ bool Prefill::nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, s
     const int64_t rows = nano_rows_for(chunk);
     void* d[kNbCount] = {};
     size_t scratch_b = 0;
-    nano_buffers(ss, chunk, [&](NanoBuf b, size_t bytes) {
+    nano_buffers(ss, chunk, [&](PromptBuf b, size_t bytes) {
         d[b] = static_cast<uint8_t*>(borrow) + loan_at;
         if (b == kNbScratch) scratch_b = bytes;
         loan_at = (loan_at + bytes + 255) & ~uint64_t(255);
@@ -11087,7 +11081,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
     void* dbuf[kNbCount] = {};
     size_t scratch_b = 0;
     bool ok = true;
-    nano_buffers(ss, chunk, [&](NanoBuf b, size_t bytes) {
+    nano_buffers(ss, chunk, [&](PromptBuf b, size_t bytes) {
         if (b == kNbScratch) scratch_b = bytes;
         if (!carve_loan && (b == kNbStreams || b == kNbH)) return;   // without a loan nano_rows allocates a call's rows
         ok = ok && dev_alloc(bytes, &dbuf[b]);
@@ -11112,7 +11106,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
          host_alloc((size_t) p.y_cap * kNIo * 4, (void**) &p.y_h) &&
          host_alloc(grp * 8, (void**) &p.gptr_h) && host_alloc((grp + 1) * 4, (void**) &p.gstart_h) &&
          host_alloc(ent * 4, (void**) &p.etok_h) && host_alloc(ent * 4, (void**) &p.edst_h) &&
-         host_alloc(kNanoCountBytes, (void**) &p.gcount_h);
+         host_alloc(strata::nano::prompt::kPromptCountBytes, (void**) &p.gcount_h);
     if (ok && nano_kv_stage_wanted(ss, chunk)) {
         if (stage_own()) {   // STRATA_KV_STAGE_OWN: the staging pool is not in the list
             const size_t half = (size_t) ss.nano.cells * kDsaState.k_bf16_per_token * 2;
