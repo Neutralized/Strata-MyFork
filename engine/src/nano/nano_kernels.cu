@@ -6325,6 +6325,13 @@ bool nano_q8_linear(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat
         const bool h16 = nano_act_f16();
         if (h16) strata::kernels::dequant_f16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
         else strata::kernels::dequant_bf16(8, W.raw, n0, n, K, reinterpret_cast<uint16_t*>(b.deq), stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        if (Cf == nullptr && act > 0.0f && split == nullptr && h16) {
+            if (strata_wmma_gemm_relu2(reinterpret_cast<const uint16_t*>(A), reinterpret_cast<const uint16_t*>(b.deq),
+                                       {reinterpret_cast<uint16_t*>(C) + n0, N, act, 1.0f / act, false}, T, n, K, stream)) { first = false; continue; }
+            (void) cudaGetLastError();
+        }
+#endif
         if (Cf == nullptr && !(act > 0.0f) && nano_gemm_to_parts(A, b.deq, C, split, T, n, N, K, (int) n0, h16, stream)) { first = false; continue; }
         const auto gemm = h16 ? strata_wmma_gemm_f16 : strata_wmma_gemm_bf16;
         const int tile = Cf ? T : (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (b.f32_elems / (size_t) n)));

@@ -11,6 +11,7 @@
 #include "strata/nano/trunk_format.hpp"
 #include "strata/nano/weight_slice.hpp"
 #include "../prefill/wmma_gemm.h"
+#include "../kernels/cuda/fp8_inputs.cuh"
 #include "../kernels/cuda/lane_ops.cuh"   // (on HIP with hip_unsloth_wmma.hpp: GemmParts)
 
 #include <algorithm>
@@ -42,21 +43,6 @@ __device__ __forceinline__ uint32_t tk_to_half_raw(float x) {
     return r;
 }
 __device__ __forceinline__ uint32_t tk_to_half(float x) { return tk_to_half_raw(lanes::clamp_half(x)); }   // the largest finite value instead of an infinity
-__device__ __forceinline__ float tk_relu2(float s, float act, float inv_act) {
-    const float c = s > 0.0f ? act * tanhf(s * inv_act) : 0.0f;
-    return c * c;
-}
-/// 2^(the exponent of x), 0 for 0
-__device__ __forceinline__ float tk_pow2(float x) { return __uint_as_float(__float_as_uint(x) & 0x7F800000u); }
-
-/// the larger of two (of which a NaN is one)
-__device__ __forceinline__ float tk_max(float a, float b) {
-#if STRATA_LANE_OPS_AMD && defined(__GFX12__)
-    return __builtin_elementwise_maximum(a, b);
-#else
-    return fmaxf(a, b);
-#endif
-}
 /// trunk_fp8_pair of an FP8 word's bytes 0 and 1, and of its bytes 2 and 3
 __device__ __forceinline__ void tk_fp8_word(uint32_t q, uint32_t& lo, uint32_t& hi) {
     // each byte into the upper half of 16 bits, zeros below
@@ -68,27 +54,6 @@ __device__ __forceinline__ void tk_fp8_word(uint32_t q, uint32_t& lo, uint32_t& 
     lo = (a & 0x80008000u) | (a >> 1 & 0x3F803F80u);
     hi = (b & 0x80008000u) | (b >> 1 & 0x3F803F80u);
 }
-/// The reference's rounding of an FP8 matrix's inputs, in F32.  V values a lane, 32 / V neighbouring lanes hold a block's 32.  t + v - t with
-/// t = 1.5 * 2^k rounds v to F32's step at 2^k, ties to even: 8 bits of v for the bf16 the reference rounds from, then 4 bits, or the step
-/// of E4M3's denormals, which is that of the block's smallest normal number.  A zero may lose its sign; a NaN or an infinity gives a NaN.
-template <int V>
-__device__ __forceinline__ void tk_fp8_round(float* v) {
-    constexpr float C8 = 98304.0f, C4 = 1572864.0f;   // 1.5 * 2^16, 1.5 * 2^20
-    float a = fabsf(v[0]);
-#pragma unroll
-    for (int i = 1; i < V; ++i) a = tk_max(a, fabsf(v[i]));
-    a = __uint_as_float(lanes::lane_umax<16 / V>(__float_as_uint(a)));   // (none is negative: they compare as their bits)
-    const float ta = tk_pow2(a);
-    a = fmaf(ta, -C8, fmaf(ta, C8, a));                    // (the largest value rounded is the largest rounded value)
-    // 2^(s + 8): the exponent of `a`, one more above 1.75 = 448 / 256
-    const float top = __uint_as_float((__float_as_uint(a) + 0x1FFFFFu) & 0x7F800000u), low = top * 0x1p-14f;   // low = 2^(s - 6)
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        const float t = tk_pow2(v[i]), x = fmaf(t, -C8, fmaf(t, C8, v[i])), u = fmaxf(t, low);
-        v[i] = fmaf(u, -C4, fmaf(u, C4, x));
-    }
-}
-
 struct TkOut {
     float* f32;          ///< [T][N] or null
     uint16_t* h16;       ///< [T][N] fp16 or null
@@ -100,7 +65,7 @@ constexpr bool tk_act(TkTo to) { return to == kF32Act || to == kHalfAct; }
 
 template <TkTo TO>
 __device__ __forceinline__ void tk_store(const TkOut& o, int m, int N, int col, float s) {
-    if (tk_act(TO) || (TO == kAny && o.act > 0.0f)) s = tk_relu2(s, o.act, o.inv_act);
+    if (tk_act(TO) || (TO == kAny && o.act > 0.0f)) s = lanes::clamped_relu2(s, o.act, o.inv_act);
     if (TO == kF32 || TO == kF32Act || (TO == kAny && o.f32 != nullptr)) o.f32[(size_t) m * N + col] = s;
     else if (TO == kHalf || TO == kHalfAct || (TO == kAny && o.h16 != nullptr)) o.h16[(size_t) m * N + col] = (uint16_t) tk_to_half(s);
     else {
@@ -160,7 +125,7 @@ __device__ __forceinline__ void tk_fp8_rows(const uint8_t* __restrict__ W, const
             if (b + u * kFp8Waves < bundles) {
                 float a[M][4], h[ROWS][4], d[ROWS];
 #pragma unroll
-                for (int m = 0; m < M; ++m) { x[u][m].get(a[m]); tk_fp8_round<4>(a[m]); }
+                for (int m = 0; m < M; ++m) { x[u][m].get(a[m]); lanes::fp8_round<4>(a[m]); }
 #pragma unroll
                 for (int r = 0; r < ROWS; ++r) {
                     uint32_t lo, hi;
@@ -373,18 +338,9 @@ __global__ void __launch_bounds__(256) k_trunk_round16(const uint4* in, uint4* o
     const uint4 x = in[i];
     float v[8];
     tk_half2(x.x, v); tk_half2(x.y, v + 2); tk_half2(x.z, v + 4); tk_half2(x.w, v + 6);
-    tk_fp8_round<8>(v);
+    lanes::fp8_round<8>(v);
     const auto two = [&](int j) { return tk_to_half(v[j]) | tk_to_half(v[j + 1]) << 16; };
     out[i] = make_uint4(two(0), two(2), two(4), two(6));
-}
-// F32 sums of an up projection: its clamped ReLU^2, rounded as the down projection's inputs, stored as fp16.  Columns a multiple of 128
-__global__ void __launch_bounds__(256) k_trunk_act_round(const float4* __restrict__ in, uint2* __restrict__ out, int ldo4, int cols4, float act, float inv_act) {
-    const int c = (int) (blockIdx.x * 256 + threadIdx.x), r = (int) blockIdx.y;
-    if (c >= cols4) return;
-    const float4 x = in[(size_t) r * cols4 + c];
-    float v[4] = {tk_relu2(x.x, act, inv_act), tk_relu2(x.y, act, inv_act), tk_relu2(x.z, act, inv_act), tk_relu2(x.w, act, inv_act)};
-    tk_fp8_round<4>(v);
-    out[(size_t) r * ldo4 + c] = make_uint2(tk_to_half_raw(v[0]) | tk_to_half_raw(v[1]) << 16, tk_to_half_raw(v[2]) | tk_to_half_raw(v[3]) << 16);
 }
 bool tk_al16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 void tk_round_rows(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) {
@@ -412,10 +368,10 @@ bool nano_trunk_linear(bool fp8, const __nv_bfloat16* A, const void* W, int K, i
     const uint16_t* a = reinterpret_cast<const uint16_t*>(A);
     const int64_t rows_w = b.deq == nullptr ? 0 : slice_rows(N, K, b.deq_elems);
     if (!nano_prompt_wmma() || rows_w <= 0 || !tk_al16(A) || !tk_al16(b.deq) || !tk_al16(b.f32) || cudaPeekAtLastError() != cudaSuccess) return false;
-    if (with_act && (!fp8 || in == TrunkIn::keep || C == nullptr || Cf != nullptr || split != nullptr || N % 128 != 0 || !tk_al16(C) || b.f32_elems < (size_t) std::min<int64_t>(rows_w, N)))
+    if (with_act && (!fp8 || in == TrunkIn::keep || C == nullptr || Cf != nullptr || split != nullptr || N % 32 != 0 || rows_w % 32 != 0))
         return false;
     const bool copy = fp8 && in == TrunkIn::keep;   // the rounded inputs go to b.f32, as many rows at a time as it holds
-    int tile = copy ? (int) std::min<int64_t>(T, (int64_t) (b.f32_elems * 2 / (size_t) K)) : T;
+    const int tile = copy ? (int) std::min<int64_t>(T, (int64_t) (b.f32_elems * 2 / (size_t) K)) : T;
     if (tile < 1) return false;
     if (fp8 && in == TrunkIn::own) tk_round_rows(a, const_cast<uint16_t*>(a), (int64_t) T * K, st);
     if (copy && tile == T) tk_round_rows(a, reinterpret_cast<uint16_t*>(b.f32), (int64_t) T * K, st);
@@ -423,7 +379,6 @@ bool nano_trunk_linear(bool fp8, const __nv_bfloat16* A, const void* W, int K, i
     for (int64_t n0 = 0; n0 < N; n0 += rows_w) {
         const int n = (int) std::min<int64_t>(rows_w, N - n0);
         nano_trunk_widen(fp8, W, (int) n0, n, K, deq, st);
-        if (with_act) tile = (int) std::min<int64_t>(std::min(T, 65535), (int64_t) (b.f32_elems / (size_t) n));
         for (int t0 = 0; t0 < T; t0 += tile) {
             const int tt = std::min(tile, T - t0);
             const uint16_t* x = a + (int64_t) t0 * K;
@@ -431,15 +386,14 @@ bool nano_trunk_linear(bool fp8, const __nv_bfloat16* A, const void* W, int K, i
                 if (tile != T) tk_round_rows(x, reinterpret_cast<uint16_t*>(b.f32), (int64_t) tt * K, st);
                 x = reinterpret_cast<const uint16_t*>(b.f32);
             }
-            bool ok;
-            if (with_act) {
-                ok = strata_wmma_gemm_f16(x, deq, b.f32, tt, n, K, n, 0.0f, st);
-                if (ok) k_trunk_act_round<<<dim3((unsigned) ((n / 4 + 255) / 256), (unsigned) tt), 256, 0, st>>>(reinterpret_cast<const float4*>(b.f32),
-                    reinterpret_cast<uint2*>(C + (int64_t) t0 * N + n0), N / 4, n / 4, act, 1.0f / act);
-            } else if (Cf != nullptr) {
+            bool ok = false;
+            if (Cf != nullptr) {
                 ok = strata_wmma_gemm_f16(x, deq, Cf + (int64_t) t0 * N + n0, tt, n, K, N, 0.0f, st);
-            } else {
+            }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            else if (with_act) {   // (tt = T: only a copy of the inputs has tiles)
+                ok = strata_wmma_gemm_relu2(x, deq, {reinterpret_cast<uint16_t*>(C) + n0, N, act, 1.0f / act, true}, T, n, K, st);
+            } else {
                 strata::kernels::hip_unsloth::GemmParts y{{C + (split ? 0 : (int64_t) t0 * N)}, {N}, 1u, 0u, (int) n0};
                 if (split != nullptr) {
                     for (int i = 0; i < 6; ++i) {
@@ -451,10 +405,8 @@ bool nano_trunk_linear(bool fp8, const __nv_bfloat16* A, const void* W, int K, i
                     y.wide = split->wide;
                 }
                 ok = strata_wmma_gemm_parts(true, x, deq, y, tt, n, K, st);
-#else
-                ok = false;
-#endif
             }
+#endif
             if (!ok) {
                 std::fprintf(stderr, "[nano] the matrix cores refused a trunk product (N %d K %d T %d, last error %d)\n", N, K, T, (int) cudaPeekAtLastError());
                 return false;

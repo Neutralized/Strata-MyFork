@@ -282,6 +282,18 @@ struct GemmParts {
 bool hip_unsloth_wmma_gemm_parts(bool f16, const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, const GemmParts& Y,
                                  int64_t T, int64_t N, int64_t K, void* stream);
 
+/// An FFN's up projection stored as the inputs of its down projection: fp16 rows o [T][d] of (act * tanh(max(sum, 0) / act))^2.  fp8: rounded
+/// to the values an FP8 matrix takes, in blocks of 32 columns.
+struct GemmRelu2 {
+    uint16_t* o;
+    int d;
+    float act, inv_act;
+    bool fp8;
+};
+/// The fp16 product stored so, with the bits of an F32 product converted afterwards.  N a multiple of 32.  false: not taken, nothing written.
+bool hip_unsloth_wmma_gemm_relu2(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, const GemmRelu2& Y,
+                                 int64_t T, int64_t N, int64_t K, void* stream);
+
 /// Wave32 INT8 WMMA verify GEMM for Q8_0 weights x Q8_1 activations (T = 1..16, best for T = 8..16).
 /// Supports BOTH RDNA3 (gfx11*) and RDNA4 (gfx12*).
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
