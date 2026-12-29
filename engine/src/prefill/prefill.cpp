@@ -10594,6 +10594,7 @@ size_t nano_slot_stride() { return (size_t) ((kNBlob + 255) / 256 * 256); }
 bool nano_one_pass(int64_t tokens, int64_t chunk);
 int64_t nano_one_pass_min();
 std::atomic<int64_t> g_nano_req_tokens{0};   // the tokens the next loan is for (Prefill::set_nano_request_rows, from the lend; 0: not known)
+std::atomic<int64_t> g_nano_req_rows{0};     // the wide rows the request's reads need at least (as above)
 std::atomic<int> g_nano_start_slots{kNExp};   // the start-up layout's staging slots: a loan's experts have copies in RAM up to there
 int nano_slots_wanted(int64_t chunk) {
     static const int v = [] {
@@ -10623,12 +10624,13 @@ bool nano_lm_on(int stages) {
     if (lm_env_explicit()) return strata::prefill_layer_major_resolve(lm_env_text(), true, stages, strata::qwen_defaults_026());
     return true;
 }
+int64_t nano_lm_target() { return lm_tokens_env() > 0 ? lm_tokens_env() : kNanoLmDefaultTokens; }
 /// The wide rows a stage keeps for one walk step: a layer-major super-chunk (STRATA_PREFILL_LM_TOKENS, default 32768),
 /// whole sub-chunks, or one chunk with the walk off.  Priced in nano_bytes and carved from the prompt path's loan.
 int64_t nano_rows_planned(int64_t chunk, int stages) {
     chunk = std::max<int64_t>(chunk, 1);
     if (!nano_lm_on(stages)) return chunk;
-    const int64_t S = lm_tokens_env() > 0 ? lm_tokens_env() : kNanoLmDefaultTokens;
+    const int64_t S = nano_lm_target();
     return std::max<int64_t>(S + S / 4, chunk);   // + a quarter: nano_run rounds the count of super-chunks to the nearest
 }
 /// FIX A (STRATA_NANO_LOAN_FIT=0 turns it off): the request's tokens (Prefill::set_nano_request_rows, from the lend).  A read of
@@ -10655,16 +10657,20 @@ bool nano_one_pass(int64_t tokens, int64_t chunk) {
     return nano_one_pass_min() > 0 && nano_lm_on(2) && tokens > chunk && tokens >= nano_one_pass_min() && tokens < 2 * chunk &&
            tokens <= nano_rows_planned(chunk, 2);
 }
-/// The wide rows of the announced read's loan.  A walk of one super-chunk holds the read's own rows (on nano_run's 256-token grid),
-/// a longer one the planned super-chunk's.  Never fewer for more tokens, so a loan priced for a request's longest part covers all.
-int64_t nano_rows_for(int64_t chunk) {
+/// The wide rows a read of `t` tokens needs (<= 0: not known, the planned super-chunk's): those of the super-chunks nano_run reads it in
+/// (prompt_super_chunk, one formula for both), on its 256-token grid, or one chunk's without the walk.
+int64_t nano_rows_of(int64_t t, int64_t chunk) {
     const int64_t planned = nano_rows_planned(chunk, 2);
-    const int64_t t = g_nano_req_tokens.load(std::memory_order_relaxed);
     chunk = std::max<int64_t>(chunk, 1);
     if (!nano_loan_fit_on() || t <= 0 || lm_force_env()) return planned;
     const bool walks = t >= 2 * chunk || nano_one_pass(t, chunk);
     if (walks && nano_one_pass_min() <= 0) return planned;
-    return walks ? std::min(planned, std::max((t + 255) / 256 * 256, chunk)) : std::min(planned, chunk);
+    const int64_t S = walks ? strata::nano::prompt::prompt_super_chunk(t, planned, nano_lm_target(), lm_even_env()) : chunk;
+    return std::min(planned, std::max((S + 255) / 256 * 256, chunk));
+}
+/// The wide rows of the next loan: the announced read's, and at least the rows announced with it.
+int64_t nano_rows_for(int64_t chunk) {
+    return std::max(nano_rows_of(g_nano_req_tokens.load(std::memory_order_relaxed), chunk), g_nano_req_rows.load(std::memory_order_relaxed));
 }
 /// STRATA_NANO_PF_DUMP=<prefix>: after each layer in STRATA_NANO_PF_DUMP_LAYERS (default 0,3,13,14,39) the streams row of
 /// the run's last position goes to <prefix>.L<layer>.f32 (9216 floats, F32 [3][3072]) - the per-layer check against
@@ -10805,7 +10811,11 @@ uint64_t Prefill::nano_bytes(const core::SessionState& ss, int64_t chunk, bool o
     return b + (slots + gran - 1) / gran * gran;
 }
 
-void Prefill::set_nano_request_rows(int64_t tokens) { g_nano_req_tokens.store(std::max<int64_t>(tokens, 0), std::memory_order_relaxed); }
+void Prefill::set_nano_request_rows(int64_t tokens, int64_t rows) {
+    g_nano_req_tokens.store(std::max<int64_t>(tokens, 0), std::memory_order_relaxed);
+    g_nano_req_rows.store(std::max<int64_t>(rows, 0), std::memory_order_relaxed);
+}
+int64_t Prefill::nano_read_rows(int64_t tokens, int64_t chunk) { return nano_rows_of(tokens, chunk); }
 bool Prefill::nano_loan_rows_ok() const { return !nano_ || nano_->rows_cap >= nano_rows_for(nano_->chunk); }
 
 /// FIX B: nano_init's device part again, in its order, from a new loan (Prefill::relayout); the rest of the path stays.
@@ -12357,15 +12367,8 @@ bool Prefill::nano_run(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t cap = nano_rows_planned(p.chunk, stage_count());
         for (const Prefill* q = this; q != nullptr; q = q->next_)   // every stage's own loan holds the rows
             if (q->nano_->rows_cap > 0) cap = std::min(cap, std::max(q->nano_->rows_cap, p.chunk));
-        int64_t S = cap;
-        if (lm_even_env() && n > S) {   // even super-chunks in 256-token steps, their count rounded to the nearest (a tail
-            // of a few hundred rows streams every expert again: 16.6K as 8192 + 8192 + 215 cost +2.7 s, as 3 x 5.6K +1.4 s)
-            const int64_t target = lm_tokens_env() > 0 ? lm_tokens_env() : kNanoLmDefaultTokens;
-            // (as many as the rows' cap needs, so a super-chunk never outgrows the loan's rows)
-            const int64_t k = std::max<int64_t>({1, (n + target / 2) / target, (n + cap - 1) / cap});
-            S = std::min(cap, ((n + k - 1) / k + 255) / 256 * 256);
-        }
-        S = std::min(S, n);
+        // (a loan of nano_rows_of's rows for this read gives the super-chunks of the planned cap)
+        const int64_t S = strata::nano::prompt::prompt_super_chunk(n, cap, nano_lm_target(), lm_even_env());
         // the rows of every stage must fit (the walk declines to chunk-major otherwise, as on the Qwen path)
         std::string why;
         for (Prefill* q = this; q != nullptr && lm; q = q->next_) {

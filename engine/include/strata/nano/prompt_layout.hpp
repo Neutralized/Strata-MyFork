@@ -177,4 +177,16 @@ constexpr bool dsa_blocks_are_moe() {
 static_assert(dsa_blocks_are_moe(), "prompt_layout: a DSA block without experts needs steps of its own");
 static_assert(kPromptSteps < 63);
 
+/// The rows of a layer-major super-chunk for a read of `n` tokens with room for `cap` rows: the whole read where it fits, else even
+/// super-chunks in 256-token steps, their count rounded to the nearest of n / target (a tail of a few hundred rows streams every expert
+/// again: 16.6K as 8192 + 8192 + 215 cost +2.7 s, as 3 x 5.6K +1.4 s) and as many as the cap needs.  Not monotone in n: 15,361 tokens are
+/// read in shorter super-chunks than 15,360, so a loan for several reads holds the most of them, not those of the longest.
+/// Given room for exactly the rows it answers for a cap, it answers the same rows again.
+constexpr int64_t prompt_super_chunk(int64_t n, int64_t cap, int64_t target, bool even) {
+    if (n <= cap) return n;
+    if (!even) return cap;
+    const int64_t k = std::max<int64_t>({1, (n + target / 2) / target, (n + cap - 1) / cap});
+    return std::min(cap, ((n + k - 1) / k + 255) / 256 * 256);
+}
+
 }  // namespace strata::nano::prompt

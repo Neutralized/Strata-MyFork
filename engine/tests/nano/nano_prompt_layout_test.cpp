@@ -213,6 +213,18 @@ int main() {
                                     l.total / 1048576.0, most / 1048576.0, sum / 1048576.0, l.bytes[p::kSScores] / 1048576.0);
                 }
         }
+    // a walk's super-chunks: they fit, there is no small tail, and room for just those rows (or for more) cuts the read the same way
+    for (const int64_t target : {4096, 12288, 32768})
+        for (int64_t t = 256; t <= 70000; t += t < 20000 ? 1 : 37) {
+            const int64_t cap = target + target / 4, S = p::prompt_super_chunk(t, cap, target, true);
+            CHECK(S > 0 && S <= cap && S <= t && (S == t || S % 256 == 0), "read of %lld: super-chunks of %lld", (long long) t, (long long) S);
+            const int64_t steps = (t + S - 1) / S, tail = t - (steps - 1) * S;
+            CHECK(steps == 1 || S - tail <= 256 * steps, "read of %lld: a last super-chunk of %lld behind ones of %lld", (long long) t, (long long) tail, (long long) S);
+            const int64_t room = std::min(cap, (S + 255) / 256 * 256);
+            for (const int64_t r : {room, (room + cap) / 2, cap})
+                CHECK(p::prompt_super_chunk(t, r, target, true) == S, "read of %lld: %lld rows of room change its super-chunks", (long long) t, (long long) r);
+        }
+    CHECK(p::prompt_super_chunk(16640, 15360, 12288, true) < p::prompt_super_chunk(12000, 15360, 12288, true), "a longer read may need fewer rows");
     // the check itself: buffers of steps that follow each other, laid on one place, must be found
     const p::PromptNeed need{4096, 327680, (size_t) 327680 * 1024, true};
     const int wrong[][2] = {{p::kIShared, p::kIInter}, {p::kIStage, p::kSTopk}, {p::kIRouted, p::kSNormed}, {p::kIRouted, p::kIStage}, {p::kGGate, p::kGWy}, {p::kIMix, p::kSShortcut}};

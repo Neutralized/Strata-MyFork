@@ -21931,6 +21931,7 @@ int main(int argc, char** argv) {
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
 #if defined(STRATA_NANO)
             int64_t seg_ahead = 0;  // NANO: the longest part of this request still to read after the one being lent for
+            int64_t seg_ahead_rows = 0;   // ... and the most wide rows any of them needs (not always the longest one's)
 #endif
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
@@ -21995,8 +21996,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_NANO)
                 // a longer part of this request follows, and this loan already has the largest chunk: that part reuses the loan, so
                 // the loan's wide rows are priced for it now instead of being lent a second time
-                if (seg_ahead > tokens && want >= o.prefill_chunk)
-                    strata::prefill::Prefill::set_nano_request_rows(seg_ahead);
+                if (seg_ahead > 0 && want >= o.prefill_chunk)
+                    strata::prefill::Prefill::set_nano_request_rows(std::max(tokens, seg_ahead),
+                                                                    std::max(seg_ahead_rows, strata::prefill::Prefill::nano_read_rows(tokens, o.prefill_chunk)));
 #endif
                 bool any = false;
                 namespace lr = strata::prefill::loan_rules;
@@ -22974,9 +22976,13 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
 #if defined(STRATA_NANO)
-                seg_ahead = 0;
+                seg_ahead = seg_ahead_rows = 0;
                 for (int64_t a0 = to; const int64_t c : cuts)
-                    if (c > a0) { seg_ahead = std::max(seg_ahead, c - a0); a0 = c; }
+                    if (c > a0) {
+                        seg_ahead = std::max(seg_ahead, c - a0);
+                        seg_ahead_rows = std::max(seg_ahead_rows, strata::prefill::Prefill::nano_read_rows(c - a0, o.prefill_chunk));
+                        a0 = c;
+                    }
 #endif
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {

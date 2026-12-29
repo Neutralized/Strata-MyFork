@@ -95,8 +95,11 @@ public:
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
 #if defined(STRATA_NANO)
     /// NANO (STRATA_NANO_LOAN_FIT, default on): the tokens the request's next lend reads (0: none known).  A read shorter than two
-    /// chunks never takes the layer-major walk, so its loan prices one chunk of wide rows instead of a super-chunk's.
-    static void set_nano_request_rows(int64_t tokens);
+    /// chunks never takes the layer-major walk, so its loan prices one chunk of wide rows instead of a super-chunk's.  `rows`: at
+    /// least so many wide rows, for the request's other reads in the same loan (nano_read_rows of each).
+    static void set_nano_request_rows(int64_t tokens, int64_t rows = 0);
+    /// NANO: the wide rows a read of `tokens` tokens in chunks of `chunk` needs.
+    static int64_t nano_read_rows(int64_t tokens, int64_t chunk);
     /// NANO: the layout's wide rows cover the read set_nano_request_rows() announced (a loan can fit its chunk but not its super-chunk).
     bool nano_loan_rows_ok() const;
     /// NANO (STRATA_NANO_REFILL_FAST, default on): gives the lent slots their experts back through this path's own copy machinery
