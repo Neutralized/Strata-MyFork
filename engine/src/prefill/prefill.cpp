@@ -11087,7 +11087,7 @@ bool Prefill::nano_init(core::SessionState& ss, core::ExpertSource* src, const c
         ok = ok && dev_alloc(bytes, &dbuf[b]);
     });
     if (ok && !p.set_buffers(dbuf, scratch_b, chunk, rows_planned, nullptr, err)) {
-        err = "prefill (nano): block scratch for a chunk of " + std::to_string(chunk) + " tokens: " + err;
+        err = "prefill (nano): device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit (block scratch: " + err + ")";
         nano_free();
         return false;
     }

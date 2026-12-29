@@ -60,7 +60,7 @@ int main() {
             check(give_back_bytes(free_mib * M, want) == 0, "an ordinary start with " + std::to_string(free_mib) + " MiB gives nothing back");
         for (int64_t drop : {int64_t(0), int64_t(765), int64_t(859), int64_t(1002), int64_t(1103)})
             check(give_back_bytes(kept - drop * M, want) == 0, "nor does a drop of " + std::to_string(drop) + " MiB");
-        // the start that ended with 77 MiB: 283 to 408 MiB are taken after the write
+        // a start as short as the one that ended with 77 MiB may have been before the write (that one left no trace): 283 to 408 MiB are taken after it
         for (int64_t free_mib : {int64_t(77 + 283), int64_t(77 + 408)}) {
             const int64_t give = give_back_bytes(free_mib * M, want);
             check(give > 0 && free_mib * M + give >= want, "a start that is really short gives the shortage back");
