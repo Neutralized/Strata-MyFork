@@ -65,9 +65,9 @@ constexpr size_t prompt_f32_floats(int64_t T) { return std::max((size_t) std::mi
 inline constexpr size_t kPromptGdpWeight = (size_t) kGdpFusedRows * kHidden;
 inline constexpr size_t kPromptDsaWeight = (size_t) std::max<int>(kDsaFusedRows, kSharedFF) * kHidden;
 constexpr size_t prompt_wy_bytes(int64_t T) { return std::max(kPromptGdpWeight * 2, (size_t) T * 4 * (kDenseFF + kHidden)); }
-/// The indexer's scores of 16 rows must fit (one launch's least); more rows a launch are faster up to about this size, and the layout
-/// gives them whatever else is idle then
-inline constexpr size_t kPromptScoreBytes = (size_t) 64 << 20;
+/// The least room of the indexer's scores where a call has so many (and always 16 rows, one launch's least): the region grows for it.
+/// Above it they get what is free in the region while they are alive (prompt_layout): more rows a launch are fewer launches
+inline constexpr size_t kPromptScoreBytes = (size_t) 128 << 20;
 constexpr size_t prompt_score_row(int64_t cells) { return (size_t) ((cells + 63) / 64 * 64) * 4; }
 
 constexpr std::array<PromptBuffer, kPromptItems> prompt_items(const PromptNeed& n) {
@@ -131,8 +131,7 @@ struct PromptLayout {
 };
 
 /// The biggest first, each at the lowest place that is free during all of its steps.  Then the scores take the whole gap they lie in.
-constexpr PromptLayout prompt_layout(const PromptNeed& n) {
-    const std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
+constexpr PromptLayout prompt_place(const std::array<PromptBuffer, kPromptItems>& item) {
     PromptLayout l;
     std::array<int, kPromptItems> order{};
     for (int i = 0; i < kPromptItems; ++i) {
@@ -141,7 +140,6 @@ constexpr PromptLayout prompt_layout(const PromptNeed& n) {
         for (; k > 0 && l.bytes[(size_t) order[(size_t) k - 1]] < l.bytes[(size_t) i]; --k) order[(size_t) k] = order[(size_t) k - 1];
         order[(size_t) k] = i;
     }
-    // the first gap of `need` bytes from `at` on beside the first `placed` buffers of `order` that live in one of `live`'s steps
     const auto shares = [&](int a, int b) { return a != b && l.bytes[(size_t) a] != 0 && (item[(size_t) a].live & item[(size_t) b].live) != 0; };
     for (int o = 0; o < kPromptItems; ++o) {
         const int i = order[(size_t) o];
@@ -168,6 +166,28 @@ constexpr PromptLayout prompt_layout(const PromptNeed& n) {
     l.at[kSScores] = lo;
     l.bytes[kSScores] = hi - lo;
     return l;
+}
+
+/// The region's bytes: with the scores' least.
+constexpr size_t prompt_region_bytes(const PromptNeed& n) { return prompt_place(prompt_items(n)).total; }
+
+/// The layout: a region of prompt_region_bytes, in which the scores are as large as the buffers alive beside them allow (the total less those,
+/// at most the whole call's scores, in 1 MiB steps: the biggest that still finds a place).
+constexpr PromptLayout prompt_layout(const PromptNeed& n) {
+    std::array<PromptBuffer, kPromptItems> item = prompt_items(n);
+    const PromptLayout least = prompt_place(item);
+    size_t beside = 0;
+    for (int i = 0; i < kPromptItems; ++i)
+        if (i != kSScores && (item[(size_t) i].live & item[kSScores].live) != 0) beside += least.bytes[(size_t) i];
+    for (size_t want = std::min(least.total - beside, (size_t) n.T * prompt_score_row(n.cells)); want > least.bytes[kSScores];
+         want -= std::min(want, (size_t) 1 << 20)) {
+        item[kSScores].bytes = want;
+        PromptLayout l = prompt_place(item);
+        if (l.total > least.total) continue;
+        l.total = least.total;
+        return l;
+    }
+    return least;
 }
 
 /// The staging slots a stage's prompt path needs, at most `cap` and at least 16: the most experts any of its layers [lo, hi) misses once the
