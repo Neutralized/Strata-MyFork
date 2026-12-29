@@ -12875,8 +12875,8 @@ int main(int argc, char** argv) {
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
         // STRATA_SPLIT_PIN_LAST_GIB=N (opt-in, default off): a layer split with the pageable RAM copy registers at most N GiB
         // (8 at most: two cards ran clean with ~11 GiB page-locked in all, a 33 GiB copy mapped into both blue-screened Windows) of
-        // the copy for the LAST stage's card: the hottest experts of its layers that no GPU holds, so its prompt path DMAs them
-        // and its decode PCIe share reads them.  STRATA_SPLIT_PIN_LAST_DECODE=0 keeps the decode share off (prompts only).
+        // the copy for the LAST stage's card, so its prompt path DMAs them: with STRATA_SPLIT_PIN_LAST_DECODE=0 (prompts only) its lent
+        // slots' experts, then the hottest of its layers that no GPU holds; else only the latter, which its decode PCIe share reads too.
         // Unset on Windows: 12 GiB, the decode share off (user, 2026-12-21: the amount two cards run with; the whole copy
         // page-locked blue-screened Windows, 0x119).  A set value is taken as before.
         const char* pin_last = std::getenv("STRATA_SPLIT_PIN_LAST_GIB");

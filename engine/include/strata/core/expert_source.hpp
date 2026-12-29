@@ -839,8 +839,9 @@ public:
     /// The budget passed to `pin_cache_complement` is the automatic RAM copy's (the engine chose it because the expert
     /// arena did not fit), not --resident-budget-gib: the line printed when it is cut names no flag.  Set BEFORE it.
     void budget_is_automatic(bool automatic) { budget_automatic_ = automatic; }
-    /// STRATA_SPLIT_PIN_LAST_GIB (opt-in; a layer split with the pageable RAM copy): the experts of layers [lb, le) that no GPU
-    /// holds go first in the copy, hottest first by `rank`, and at most `cap_bytes` of them are registered with the driver in
+    /// STRATA_SPLIT_PIN_LAST_GIB (opt-in; a layer split with the pageable RAM copy): the experts of layers [lb, le) go first in the
+    /// copy, those of the stage's lend region (without `decode`), then those no GPU holds, hottest first by `rank` (split_pin_order),
+    /// and at most `cap_bytes` of them are registered with the driver in
     /// slices, with device `dev` (the last stage's card) current: its prompt path DMAs them, and with `decode` its decode PCIe
     /// share reads them.  A slice the driver refuses ends the registration; with none the copy is pageable as before.  Set
     /// BEFORE `pin_cache_complement`; ignored when the copy is page-locked whole (`pin`).
