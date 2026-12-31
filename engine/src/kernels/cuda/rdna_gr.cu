@@ -611,6 +611,10 @@ void rdna_gr_mark_bad(int dev) {
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* sb, int si) {
+    if (a[0].q8_mixed != nullptr && a[0].q8_cnt == nullptr) {   // q8_tail would add to address 0: a GPU page fault, which can end in a Windows bugcheck
+        std::fprintf(stderr, "rdna_gr_read_multi: a q8_1 image without its counter\n");
+        std::exit(1);
+    }
     RdnaGr m;
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.part = scratch;

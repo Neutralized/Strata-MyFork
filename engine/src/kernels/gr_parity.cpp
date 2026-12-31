@@ -529,6 +529,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         // and must return false without writing when STRATA_QFUSE_HC_LOCAL=0 and q8_cnt == nullptr.
         if (!v3) {
             int cf_bad = 0;
+            const char* rdna_env = std::getenv("STRATA_GR_RDNA");
+            const bool rdna_read = rdna_env != nullptr && rdna_env[0] == '1';
             const char* prev_loc = std::getenv("STRATA_QFUSE_HC_LOCAL");
             const std::string saved_loc = prev_loc ? prev_loc : "";
 #if defined(_WIN32)
@@ -562,6 +564,12 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     if (qx) { cudaGraphExecDestroy(qx); cudaGraphDestroy(qg); }
                     check(cudaMemcpy(hq.data(), d_q, (size_t) tt * (N / 32) * 36, cudaMemcpyDeviceToHost), "cf read");
                     check(cudaMemcpy(hr.data(), d_ref, (size_t) tt * (N / 32) * 36, cudaMemcpyDeviceToHost), "cf ref");
+                    if (rdna_read) {   // it needs the counter: it must say `false` and leave the image alone
+                        const uint8_t poison = rep == 0 ? 0xff : 0x5a;
+                        bool untouched = true;
+                        for (size_t i = 0; i < (size_t) tt * (N / 32) * 36; ++i) untouched = untouched && hq[i] == poison;
+                        if (wrote || !untouched) ++cf_bad;
+                    } else
                     if (!wrote || std::memcmp(hq.data(), hr.data(), (size_t) tt * (N / 32) * 36) != 0) ++cf_bad;
                 }
             }
