@@ -1483,6 +1483,34 @@ constexpr int QTH = QCB * 4;                    // threads per block: 4 lanes pe
 constexpr int QRS = 36;                         // staged row-group stride (32 rows + 4 pad: the 4 groups' reads
                                                 // land in different LDS banks)
 constexpr int QPF = HT * 2 * S / 4 / QTH;       // float4 of q/k each thread prefetches per chunk (2)
+/// chunk c's inputs into registers: q/k (float4 i of the chunk's [token][q|k][S/4] block), the v of the lane's N columns (lanes of group 0) and
+/// gate (threads 0..HT-1) / beta (HT..2HT-1) of token `tid % HT`.  A function, no lambda: called twice, a lambda's list of captured variables
+/// keeps all of them in scratch memory with some compilers.
+template <int N>
+__device__ __forceinline__ void gdn_fetch(float4 (&pf)[QPF], float (&pv)[N][HT], float& pgb, const float* h, const float* gate, const float* beta,
+                                          int64_t T, int64_t c, int tid, int head, bool v_lane, const int (&col)[N]) {
+    const int64_t t0 = c * HT;
+#pragma unroll
+    for (int u = 0; u < QPF; ++u) {
+        const int i = tid + u * QTH;
+        const int tt = i / (2 * S / 4), rem = i % (2 * S / 4), part = rem / (S / 4), r4 = rem % (S / 4);
+        const int64_t t = t0 + tt;
+        pf[u] = t < T ? *reinterpret_cast<const float4*>(h + t * C + part * HK * S + (head % HK) * S + r4 * 4)
+                      : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if (v_lane) {
+#pragma unroll
+        for (int tt = 0; tt < HT; ++tt) {
+            const int64_t t = t0 + tt;
+#pragma unroll
+            for (int n = 0; n < N; ++n) pv[n][tt] = t < T ? h[t * C + 2 * HK * S + head * S + col[n]] : 0.0f;
+        }
+    }
+    if (tid < 2 * HT) {
+        const int64_t t = t0 + (tid % HT);
+        pgb = t < T ? (tid < HT ? gate : beta)[t * HV + head] : 0.0f;
+    }
+}
 __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                            const float* __restrict__ gate, const float* __restrict__ beta,
                                                            float* __restrict__ oc_out, int64_t T) {
@@ -1492,7 +1520,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * QCB + cl;   // row group, column in block / head
-    const int qh = head % HK;
     float s[32];
     {
         const float* base = state + ((size_t) (g * 32) * HV + head) * S + col;
@@ -1500,40 +1527,17 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
         for (int r = 0; r < 32; ++r) s[r] = base[(size_t) r * HV * S];
     }
     float4 pf[QPF];
-    float pv[HT], pgb = 0.0f;
-    // chunk c's inputs into registers: q/k (float4 i of the chunk's [token][q|k][S/4] block), the column's v (lanes of
-    // group 0) and gate (threads 0..HT-1) / beta (HT..2HT-1) of token `tid % HT`
-    auto fetch = [&](int64_t c) {
-        const int64_t t0 = c * HT;
-#pragma unroll
-        for (int u = 0; u < QPF; ++u) {
-            const int i = tid + u * QTH;
-            const int tt = i / (2 * S / 4), rem = i % (2 * S / 4), part = rem / (S / 4), r4 = rem % (S / 4);
-            const int64_t t = t0 + tt;
-            pf[u] = t < T ? *reinterpret_cast<const float4*>(h + t * C + part * HK * S + qh * S + r4 * 4)
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        if (g == 0) {
-#pragma unroll
-            for (int tt = 0; tt < HT; ++tt) {
-                const int64_t t = t0 + tt;
-                pv[tt] = t < T ? h[t * C + 2 * HK * S + head * S + col] : 0.0f;
-            }
-        }
-        if (tid < 2 * HT) {
-            const int64_t t = t0 + (tid % HT);
-            pgb = t < T ? (tid < HT ? gate : beta)[t * HV + head] : 0.0f;
-        }
-    };
+    float pv[1][HT], pgb = 0.0f;
+    const int cols[1] = {col};
     const float rs_s = rsqrtf((float) S);
     const int src0 = lane & 7;                       // lane of group 0 for this column; group j is src0 + 8 j
     const int64_t nch = (T + HT - 1) / HT;
-    if (nch > 0) fetch(0);
+    if (nch > 0) gdn_fetch(pf, pv, pgb, h, gate, beta, T, 0, tid, head, g == 0, cols);
     for (int64_t c = 0; c < nch; ++c) {
         const int b = (int) (c & 1);
         if (g == 0) {
 #pragma unroll
-            for (int tt = 0; tt < HT; ++tt) sv[b][tt][cl] = pv[tt];
+            for (int tt = 0; tt < HT; ++tt) sv[b][tt][cl] = pv[0][tt];
         }
 #pragma unroll
         for (int u = 0; u < QPF; ++u) {
@@ -1544,7 +1548,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
         }
         if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
         __syncthreads();                               // chunk c staged (buffer b was last read two chunks ago)
-        if (c + 1 < nch) fetch(c + 1);
+        if (c + 1 < nch) gdn_fetch(pf, pv, pgb, h, gate, beta, T, c + 1, tid, head, g == 0, cols);
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
         for (int tt = 0; tt < nt; ++tt) {
@@ -1600,7 +1604,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * QCB + cl;   // row group, column in block / head
-    const int qh = head % HK;
     float s[32];
     {
         const float* sb = state + (size_t) head * S;
@@ -1609,40 +1612,17 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
         for (int r = 0; r < 32; ++r) s[r] = sb[(size_t) r * HV * S + voff];
     }
     float4 pf[QPF];
-    float pv[HT], pgb = 0.0f;
-    // chunk c's inputs into registers: q/k (float4 i of the chunk's [token][q|k][S/4] block), the column's v (lanes of
-    // group 0) and gate (threads 0..HT-1) / beta (HT..2HT-1) of token `tid % HT`
-    auto fetch = [&](int64_t c) {
-        const int64_t t0 = c * HT;
-#pragma unroll
-        for (int u = 0; u < QPF; ++u) {
-            const int i = tid + u * QTH;
-            const int tt = i / (2 * S / 4), rem = i % (2 * S / 4), part = rem / (S / 4), r4 = rem % (S / 4);
-            const int64_t t = t0 + tt;
-            pf[u] = t < T ? *reinterpret_cast<const float4*>(h + t * C + part * HK * S + qh * S + r4 * 4)
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        if (g == 0) {
-#pragma unroll
-            for (int tt = 0; tt < HT; ++tt) {
-                const int64_t t = t0 + tt;
-                pv[tt] = t < T ? h[t * C + 2 * HK * S + head * S + col] : 0.0f;
-            }
-        }
-        if (tid < 2 * HT) {
-            const int64_t t = t0 + (tid % HT);
-            pgb = t < T ? (tid < HT ? gate : beta)[t * HV + head] : 0.0f;
-        }
-    };
+    float pv[1][HT], pgb = 0.0f;
+    const int cols[1] = {col};
     const float rs_s = rsqrtf((float) S);
     const int src0 = lane & 7;                       // lane of group 0 for this column; group j is src0 + 8 j
     const int64_t nch = (T + HT - 1) / HT;
-    if (nch > 0) fetch(0);
+    if (nch > 0) gdn_fetch(pf, pv, pgb, h, gate, beta, T, 0, tid, head, g == 0, cols);
     for (int64_t c = 0; c < nch; ++c) {
         const int b = (int) (c & 1);
         if (g == 0) {
 #pragma unroll
-            for (int tt = 0; tt < HT; ++tt) sv[b][tt][cl] = pv[tt];
+            for (int tt = 0; tt < HT; ++tt) sv[b][tt][cl] = pv[0][tt];
         }
 #pragma unroll
         for (int u = 0; u < QPF; ++u) {
@@ -1653,7 +1633,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
         }
         if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
         __syncthreads();                               // chunk c staged (buffer b was last read two chunks ago)
-        if (c + 1 < nch) fetch(c + 1);
+        if (c + 1 < nch) gdn_fetch(pf, pv, pgb, h, gate, beta, T, c + 1, tid, head, g == 0, cols);
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
         auto token = [&](int tt, float (&sin)[32], float (&sout)[32]) {
@@ -1733,7 +1713,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl0 = wave * 16 + (lane & 7), cl1 = cl0 + 8;   // the lane's two columns in the block
     const int col0 = cb * C2CB + cl0, col1 = cb * C2CB + cl1;
-    const int qh = head % HK;
     float s0[32], s1[32];
     {
         const float* sb = state + (size_t) head * S;
@@ -1743,33 +1722,11 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
     }
     float4 pf[C2PF];
     float pv[2][HT], pgb = 0.0f;
-    auto fetch = [&](int64_t c) {
-        const int64_t t0 = c * HT;
-#pragma unroll
-        for (int u = 0; u < C2PF; ++u) {
-            const int i = tid + u * QTH;
-            const int tt = i / (2 * S / 4), rem = i % (2 * S / 4), part = rem / (S / 4), r4 = rem % (S / 4);
-            const int64_t t = t0 + tt;
-            pf[u] = t < T ? *reinterpret_cast<const float4*>(h + t * C + part * HK * S + qh * S + r4 * 4)
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        if (g == 0) {
-#pragma unroll
-            for (int tt = 0; tt < HT; ++tt) {
-                const int64_t t = t0 + tt;
-                pv[0][tt] = t < T ? h[t * C + 2 * HK * S + head * S + col0] : 0.0f;
-                pv[1][tt] = t < T ? h[t * C + 2 * HK * S + head * S + col1] : 0.0f;
-            }
-        }
-        if (tid < 2 * HT) {
-            const int64_t t = t0 + (tid % HT);
-            pgb = t < T ? (tid < HT ? gate : beta)[t * HV + head] : 0.0f;
-        }
-    };
+    const int cols[2] = {col0, col1};
     const float rs_s = rsqrtf((float) S);
     const int src0 = lane & 7;
     const int64_t nch = (T + HT - 1) / HT;
-    if (nch > 0) fetch(0);
+    if (nch > 0) gdn_fetch(pf, pv, pgb, h, gate, beta, T, 0, tid, head, g == 0, cols);
     for (int64_t c = 0; c < nch; ++c) {
         const int b = (int) (c & 1);
         if (g == 0) {
@@ -1785,7 +1742,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
         }
         if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
         __syncthreads();
-        if (c + 1 < nch) fetch(c + 1);
+        if (c + 1 < nch) gdn_fetch(pf, pv, pgb, h, gate, beta, T, c + 1, tid, head, g == 0, cols);
         const int64_t t0 = c * HT;
         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
         for (int tt = 0; tt < nt; ++tt) {

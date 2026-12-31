@@ -191,22 +191,19 @@ __global__ void history_batch_kernel(float* history, const float* normalized, in
 __global__ void history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
-    float h0[HISTORY];
+    float h[HISTORY];      // the rows after t advances: indexed by constants only, so they stay in registers
 #pragma unroll
-    for (int r = 0; r < HISTORY; ++r) h0[r] = history[size_t(c) * HISTORY + r];
+    for (int r = 0; r < HISTORY; ++r) h[r] = history[size_t(c) * HISTORY + r];
     for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int r = 0; r + 1 < HISTORY; ++r) h[r] = h[r + 1];
+        h[HISTORY - 1] = normalized[size_t(t) * D + c];
         float* out = snap + size_t(t) * HISTORY * D + size_t(c) * HISTORY;
 #pragma unroll
-        for (int r = 0; r < HISTORY; ++r) {
-            const int p = r + t + 1 - HISTORY;      // after t + 1 advances row r holds token p, or an older row
-            out[r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + t + 1];
-        }
+        for (int r = 0; r < HISTORY; ++r) out[r] = h[r];
     }
 #pragma unroll
-    for (int r = 0; r < HISTORY; ++r) {
-        const int p = r + T - HISTORY;
-        history[size_t(c) * HISTORY + r] = p >= 0 ? normalized[size_t(p) * D + c] : h0[r + T];
-    }
+    for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = h[r];
 }
 
 struct Span { const void* p; size_t bytes; size_t alignment; };

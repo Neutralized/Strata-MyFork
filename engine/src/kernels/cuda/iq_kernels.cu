@@ -5930,13 +5930,16 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = 2 * (int) L.n_ff;
-    auto wrow = [&](int row) -> const uint8_t* {
-        const bool is_up = row >= L.n_ff;
-        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+    // by value: a list of captured addresses keeps the variables, L too, in scratch memory with some compilers
+    const int64_t n_ff = L.n_ff;
+    const size_t up_off = L.up_off, gu_row = L.gu_row;
+    auto wrow = [=](int row) -> const uint8_t* {
+        const bool is_up = row >= n_ff;
+        return blob + (is_up ? up_off : 0) + (size_t) (is_up ? row - (int) n_ff : row) * gu_row;
     };
-    auto put = [&](int row, int e, float v) {
-        const bool is_up = row >= L.n_ff;
-        (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
+    auto put = [=](int row, int e, float v) {
+        const bool is_up = row >= n_ff;
+        (is_up ? up : gate)[(size_t) e * n_ff + (is_up ? row - (int) n_ff : row)] = v;
     };
     if constexpr (MODE == 1) {
         const int lane = threadIdx.x & 63, row = blockIdx.x * 4 + (threadIdx.x >> 6);
@@ -6245,13 +6248,16 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = 2 * (int) L.n_ff;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
-    auto wrow = [&](int row) -> const uint8_t* {
-        const bool is_up = row >= L.n_ff;
-        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+    // by value: a list of captured addresses keeps the variables, L too, in scratch memory with some compilers
+    const int64_t n_ff = L.n_ff;
+    const size_t up_off = L.up_off, gu_row = L.gu_row;
+    auto wrow = [=](int row) -> const uint8_t* {
+        const bool is_up = row >= n_ff;
+        return blob + (is_up ? up_off : 0) + (size_t) (is_up ? row - (int) n_ff : row) * gu_row;
     };
-    auto put = [&](int row, int e, float v) {
-        const bool is_up = row >= L.n_ff;
-        (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
+    auto put = [=](int row, int e, float v) {
+        const bool is_up = row >= n_ff;
+        (is_up ? up : gate)[(size_t) e * n_ff + (is_up ? row - (int) n_ff : row)] = v;
     };
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);

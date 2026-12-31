@@ -3,7 +3,7 @@
 // Scores: a wave takes one key block (512 bytes, 16 a lane) at a time and keeps the window's query heads in registers; the next block is
 // loaded before the present one is multiplied.  The up to 32 products of a block are reduced together (tsum), a head's sum has the bits of a
 // shuffle reduction of its own.
-// Top-k: a block of 1,024 threads holds a query's keys, a thread 4 .. 68 consecutive ones (in scratch memory).  The threshold is found by histograms
+// Top-k: a block of 1,024 threads holds a query's keys, a thread 4 .. 68 consecutive ones in registers.  The threshold is found by histograms
 // over the range the candidates still span: the first one spreads over the scores' own range, each next one divides the chosen bin by 256.
 #include "strata/kernels/dec_select.hpp"
 #include "strata/core/geometry.hpp"
@@ -109,7 +109,9 @@ __global__ void __launch_bounds__(TT) dec_block_topk_kernel(const float* scores,
     const int fours = (nb + TT * 4 - 1) / (TT * 4), b0 = t * fours * 4;
     const int cnt = nb - b0 < 0 ? 0 : nb - b0 < fours * 4 ? nb - b0 : fours * 4;
     const auto sc = lanes::global_mem(scores) + query * max_blocks + b0;
-    uint32_t key[FOURS * 4];
+    uint32_t key[FOURS * 4];   // indexed by constants only (every loop over it is unrolled), so it stays in registers
+    // f(j) for the thread's keys, four at a time: it ends with the last ones.  No lambda: its captures would keep the keys in scratch memory
+#define STRATA_EACH_KEY(j) _Pragma("unroll") for (int q_ = 0; q_ < FOURS; ++q_) if (q_ * 4 >= cnt) break; else _Pragma("unroll") for (int j = q_ * 4; j < q_ * 4 + 4; ++j) if (j < cnt)
 #pragma unroll
     for (int f = 0; f < FOURS; ++f) {
         F32x4 v = {};
@@ -123,12 +125,11 @@ __global__ void __launch_bounds__(TT) dec_block_topk_kernel(const float* scores,
     }
     // cells of key j of this thread
     const bool has_last = cnt > 0 && b0 + cnt == nb;
-    auto cells = [&](int j) -> int { return has_last && j == cnt - 1 ? last_w : R; };
+    const int short_at = has_last ? cnt - 1 : -1;
+#define STRATA_CELLS(j) ((j) == short_at ? last_w : R)
     uint32_t big = 0, small_inv = 0;   // the largest key, and the largest complement: the smallest key
-#pragma unroll
-    for (int j = 0; j < FOURS * 4; ++j) {
-        if (j >= cnt) break;
-        if (cells(j) == 0) continue;
+    STRATA_EACH_KEY(j) {
+        if (STRATA_CELLS(j) == 0) continue;
         big = key[j] > big ? key[j] : big;
         small_inv = ~key[j] > small_inv ? ~key[j] : small_inv;
     }
@@ -142,11 +143,9 @@ __global__ void __launch_bounds__(TT) dec_block_topk_kernel(const float* scores,
     for (int pass = 0; pass < 4; ++pass) {   // 32 bits, 8 at least a pass
         const uint32_t range = hi - lo;
         const int shift = range > 255u ? 24 - __clz(range) : 0;
-#pragma unroll
-        for (int j = 0; j < FOURS * 4; ++j) {
-            if (j >= cnt) break;
+        STRATA_EACH_KEY(j) {
             const uint32_t off = key[j] - lo;
-            if (off <= range) atomicAdd(&hist[pass][off >> shift], (uint32_t) cells(j));   // a key below lo wraps past the range
+            if (off <= range) atomicAdd(&hist[pass][off >> shift], (uint32_t) STRATA_CELLS(j));   // a key below lo wraps past the range
         }
         lanes::lds_barrier();
         uint32_t mine = 0, upto = 0;
@@ -170,11 +169,9 @@ __global__ void __launch_bounds__(TT) dec_block_topk_kernel(const float* scores,
     const uint32_t thr = lo;
     const int budget = width - (int) above;   // cells at the threshold that fit, the lowest index first
     uint32_t gt = 0, eq = 0;
-#pragma unroll
-    for (int j = 0; j < FOURS * 4; ++j) {
-        if (j >= cnt) break;
-        if (key[j] > thr) gt += cells(j);
-        else if (key[j] == thr) eq += cells(j);
+    STRATA_EACH_KEY(j) {
+        if (key[j] > thr) gt += STRATA_CELLS(j);
+        else if (key[j] == thr) eq += STRATA_CELLS(j);
     }
     const uint32_t gt_to = lanes::lane_scan(gt, lane), eq_to = lanes::lane_scan(eq, lane);
     if (lane == 31) { s_a[wave] = gt_to; s_b[wave] = eq_to; }
@@ -184,14 +181,17 @@ __global__ void __launch_bounds__(TT) dec_block_topk_kernel(const float* scores,
     int left = budget - eq_before;
     if (left < 0) left = 0;
     int at = gt_before + (eq_before < budget ? eq_before : budget);
-#pragma unroll
-    for (int j = 0; j < FOURS * 4; ++j) {
-        if (j >= cnt) break;
+    STRATA_EACH_KEY(j) {
         if (key[j] < thr) continue;
-        int n = cells(j);
+        int n = STRATA_CELLS(j);
         if (key[j] == thr) { n = n < left ? n : left; left -= n; }
-        for (int c = 0; c < n; ++c) out[at++] = (b0 + j) * R + c;
+#pragma unroll
+        for (int c = 0; c < R; ++c)
+            if (c < n) out[at + c] = (b0 + j) * R + c;
+        at += n;
     }
+#undef STRATA_EACH_KEY
+#undef STRATA_CELLS
 }
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
