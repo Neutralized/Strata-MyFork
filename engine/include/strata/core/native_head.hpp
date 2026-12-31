@@ -36,6 +36,8 @@ public:
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
     int type() const { return type_; }
+    /// The head's products take the F32 rows themselves (q8_products.hpp), not their q8_1 image: Q8_0 weights in one piece, on RDNA.
+    bool f32_rows() const;
     /// The device whose memory holds the weights (the one current when `load` ran; -1 before).
     int device() const { return device_; }
     /// Bytes of one vocabulary row.

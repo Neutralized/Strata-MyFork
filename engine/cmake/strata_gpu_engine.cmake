@@ -76,7 +76,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dec_attention.cu
                           src/kernels/cuda/dec_select.cu
                           src/kernels/cuda/dec_hc.cu
-                          src/kernels/cuda/dec_head.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/native_gdn.cu
