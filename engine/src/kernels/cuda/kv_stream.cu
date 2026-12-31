@@ -204,6 +204,39 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
+#if defined(STRATA_NANO)
+constexpr int kCopyThreads = 128;
+#else
+// A missed block's runs taken as one list of 16-byte pieces.  A thread asks for two pieces before it stores the first, so a block of
+// fp16 rows (8 KB, 256 threads x 2) and every smaller format waits for the bus once, where a run after the other waited once each pass.
+constexpr int kCopyThreads = 256;
+struct Piece {
+    const STRATA_GLOBAL_MEM uint4* src;
+    STRATA_GLOBAL_MEM uint4* dst;
+};
+__device__ __forceinline__ Piece piece_of(const Runs& r, int i, long long b, long long sl) {
+    for (int a = 0; a < r.n; ++a) {
+        const int n = r.len[a] / 16;
+        if (i < n) return {(const STRATA_GLOBAL_MEM uint4*) (r.src[a] + b * r.len[a]) + i, (STRATA_GLOBAL_MEM uint4*) (r.dst[a] + sl * r.len[a]) + i};
+        i -= n;
+    }
+    return {nullptr, nullptr};
+}
+__device__ __forceinline__ void copy_block(const Runs& r, long long b, long long sl) {
+    int n = 0;
+    for (int a = 0; a < r.n; ++a) n += r.len[a] / 16;
+    for (int i = threadIdx.x; i < n; i += 2 * kCopyThreads) {
+        const Piece p = piece_of(r, i, b, sl), q = piece_of(r, i + kCopyThreads, b, sl);
+        const uint4 x = *p.src;
+        if (q.src != nullptr) {
+            const uint4 y = *q.src;
+            *q.dst = y;
+        }
+        *p.dst = x;
+    }
+}
+#endif
+
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
 __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
@@ -215,24 +248,32 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const Runs r = cg.runs[g];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
+#if defined(STRATA_NANO)
         for (int a = 0; a < r.n; ++a) {
             const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
+#else
+        copy_block(r, b, sl);
+#endif
     }
 }
 
-// One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
+// One block per missed block (grid-stride): copy its runs from the host copy into its slot.
 __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
+#if defined(STRATA_NANO)
         for (int a = 0; a < r.n; ++a) {
             const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
+#else
+        copy_block(r, b, sl);
+#endif
     }
 }
 
@@ -357,7 +398,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<96, kCopyThreads, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
@@ -400,7 +441,7 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
+    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), kCopyThreads, 0, cs>>>(cg);
     check("copy groups");
 }
 
