@@ -609,7 +609,7 @@ bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapsho
     static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
-// STRATA_CKPT_POOL: unset = the engine's default (on in a single-stage serve with a conversation cache: park_pool_plan), 0 = off, any
+// STRATA_CKPT_POOL: unset = the engine's default (on in a serve with a conversation cache: park_pool_plan), 0 = off, any
 // other value = on.  -1 unset, 0 off, 1 on (read once)
 int ckpt_pool_env_state() {
     static const int state = [] {
@@ -651,13 +651,17 @@ long long park_segpool_env_mib() {
     }();
     return mib;
 }
-// STRATA_CKPT_THREADS=1 (read once; off by default): a layer split's checkpoint saves every stage's part at once, the
-// first on the calling thread and each later stage's on a thread of its own device (kept for the process: the copies'
-// private streams are per thread), instead of one stage after the other.  Each part is the same copy of the same state
+// STRATA_CKPT_THREADS=0 (read once): a layer split's checkpoint saves its stages' parts one after the other.  Else all at once, the
+// first on the calling thread and each later stage's on a sleeping thread of its own device (kept for the process: the copies'
+// private streams are per thread).  Each part is the same copy of the same state
 bool ckpt_threads_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_CKPT_THREADS");
+#if defined(STRATA_NANO)
         return v && v[0] != '0';
+#else
+        return v == nullptr || v[0] != '0';
+#endif
     }();
     return on;
 }
@@ -2861,6 +2865,9 @@ public:
 private:
     static void clear_marks(ConvCheckpoint& c) {
         c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
+#if !defined(STRATA_NANO)
+        c.plan = {};
+#endif
         for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
     }
     bool on_;
@@ -15326,8 +15333,14 @@ int main(int argc, char** argv) {
 #else
         constexpr bool ckpt_default_build = true;
 #endif
+        // A layer split keeps the dropped checkpoints only (at most two): its parts' pages are in when they are written again.
+#if defined(STRATA_NANO)
         const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
+#else
+        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && park_ckpt_bytes > 0;
+        if (ckpt_default_on && stages.empty()) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
+#endif
         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
         auto segpool_kick = [&] {
             if (segpool == nullptr || !segpool_filler) return;
@@ -16057,6 +16070,9 @@ int main(int argc, char** argv) {
             return false;
         };
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
+        // Set while a card's lent experts go back: they start behind the read's last work on that card, so its state is complete, and a
+        // wait for the whole card would wait for the experts.  One entry a stage; the serve thread writes it.
+        std::vector<char> refill_runs(stages.size() + 1, 0);
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
             if (o.prompt_cache <= 0 || L < 1) return true;
@@ -16095,7 +16111,7 @@ int main(int argc, char** argv) {
                     try {
                         const Clock::time_point p0 = Clock::now();
                         const strata::core::OnDevice on(k == 0 ? -1 : stages[k - 1]->dev);
-                        const cudaError_t e = cudaDeviceSynchronize();
+                        const cudaError_t e = refill_runs[k] ? cudaSuccess : cudaDeviceSynchronize();
                         if (e != cudaSuccess) {
                             why[k] = std::string(": the GPU stopped responding before it (") + cudaGetErrorString(e) +
                                      ") - a GPU hang; on Windows the driver is then reset";
@@ -22458,6 +22474,7 @@ int main(int argc, char** argv) {
             struct EarlyRefill { std::string err; double ms = 0; std::future<bool> job; };
             std::vector<EarlyRefill> early(pf_parts.size());   // (after what its jobs use: it joins them first)
             auto refill_settle = [&](std::string& e) -> bool {
+                std::fill(refill_runs.begin(), refill_runs.end(), 0);   // (every job is joined below)
                 bool ok = true, any = false;
                 for (size_t k = 0; k < early.size(); ++k) {
                     if (!early[k].job.valid()) continue;
@@ -22469,6 +22486,31 @@ int main(int argc, char** argv) {
             };
             // Sets the stages' end-of-call hook for one part of the request, read up to `end`; taken away when it leaves scope.  Not armed
             // when a later part may still use the loan.
+            // Every part that still lends gives its experts back from now on, beside what follows (the checkpoint).  The caller knows that no
+            // later part of the request uses the loans, and that the read has ended.
+            auto refill_begin = [&](std::string& e) -> bool {
+#if defined(STRATA_NANO)
+                (void) e;
+#else
+                if (!refill_early || !refill_fast_ok()) return true;
+                for (size_t k = 0; k < pf_parts.size(); ++k) {
+                    if (pf_parts[k].lent.empty()) continue;
+                    if (!early[k].job.valid()) {
+                        const strata::core::OnDevice on(pf_parts[k].dev >= 0 ? pf_parts[k].dev : home_dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess) { e = "the GPU stopped responding before its lent slots were refilled"; return false; }
+                        early[k].err.clear();
+                        early[k].job = std::async(std::launch::async, [&, k]() -> bool {
+                            const auto t = Clock::now();
+                            const bool ok = refill_copy(pf_parts[k], early[k].err);
+                            early[k].ms = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+                            return ok;
+                        });
+                    }
+                    refill_runs[k] = 1;
+                }
+#endif
+                return true;
+            };
             struct EarlyArm {
                 std::vector<strata::prefill::Prefill*> sps;
                 ~EarlyArm() { for (auto* s : sps) s->on_stage_done = nullptr; }
@@ -22492,6 +22534,7 @@ int main(int argc, char** argv) {
                 }
             };
             auto refill = [&](std::string& e) -> bool {
+                struct Ended { std::vector<char>& r; ~Ended() { std::fill(r.begin(), r.end(), 0); } } ended{refill_runs};
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -23675,8 +23718,8 @@ int main(int argc, char** argv) {
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 EarlyArm early_arm;
+                bool last_use = !win;
                 if (!win) {   // the loan's last use is this part when every later one goes through the windows
-                    bool last_use = true;
                     for (int64_t a0 = to; const int64_t c : cuts)
                         if (c > a0) { last_use = last_use && windows_ok(a0, c); a0 = c; }
                     if (last_use) arm_early(early_arm, to);
@@ -23720,6 +23763,10 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+                if (last_use && !refill_begin(err)) {
+                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    return 1;
+                }
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
