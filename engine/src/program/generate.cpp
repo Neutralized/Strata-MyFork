@@ -24336,7 +24336,6 @@ int main(int argc, char** argv) {
                                     outp[(size_t) i] = (*fol)[(size_t) fi];
                                     valid = valid && i + 1 < A.T && A.tok[i + 1] == outp[(size_t) i];
                                 }
-#if defined(STRATA_NANO)
                                 if (fol_lp != nullptr) {   // STRATA_FOLLOW_LOGPOS (measurement only): rows 0..a of A as the serial loop writes them
                                     int a = 0;
                                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
@@ -24346,10 +24345,13 @@ int main(int argc, char** argv) {
                                         fol_tg[(size_t) i] = fi < (int64_t) fol->size() ? (*fol)[(size_t) fi] : -1;
                                     }
                                     std::string fe;
+#if defined(STRATA_NANO)
                                     if (!v.window_logprobs(fol_tg.data(), a + 1, A.p, 2, fol_lp, fe))   // NemoChonk-Nano: </s>
+#else
+                                    if (!v.window_logprobs(fol_tg.data(), a + 1, A.p, 248046, fol_lp, fe))
+#endif
                                         std::fprintf(stderr, "strata serve: STRATA_FOLLOW_LOGPOS (pipelined): %s\n", fe.c_str());
                                 }
-#endif
                             }
                             A.s1_done = true;
                             tre("F1", A.seq, A.T);
