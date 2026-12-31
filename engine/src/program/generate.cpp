@@ -11057,19 +11057,10 @@ int main(int argc, char** argv) {
                              herr.empty() ? "type or build not movable" : herr.c_str());
             }
         }
-#if defined(STRATA_NANO)
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
         std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
                      st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
-#else
-        {
-            size_t fb = 0, tb = 0;
-            cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
-                         st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
-        }
-#endif
         std::vector<int64_t> sized;
         int64_t used = 0;
         for (const auto& pr : st.profile) {
@@ -11082,17 +11073,18 @@ int main(int argc, char** argv) {
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.
-#if !defined(STRATA_NANO)
-        bool stage_open = false;
-#endif
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
         if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
             st.cache.set_segment_bytes(o.vram_segment_mib << 20);
 #if defined(STRATA_NANO)
+        const int64_t cache_rows = n_xrows;
+#else
+        const int64_t cache_rows = g.n_layers;
+#endif
         auto open_stage = [&] {
             for (int attempt = 0; !sized.empty(); ++attempt) {
-                if (native_pack ? st.cache.open_sized(sized, n_xrows, g.n_expert, err)
-                                : st.cache.open((int64_t) sized.size(), n_xrows, g.n_expert, (int64_t) lay.max_blob, err)) return true;
+                if (native_pack ? st.cache.open_sized(sized, cache_rows, g.n_expert, err)
+                                : st.cache.open((int64_t) sized.size(), cache_rows, g.n_expert, (int64_t) lay.max_blob, err)) return true;
                 if (attempt >= 3) break;
                 (void) cudaGetLastError();
                 const size_t keep = sized.size() * 9 / 10;
@@ -11102,24 +11094,8 @@ int main(int argc, char** argv) {
                 st.cache.close();
                 sized.resize(keep);
             }
-#else
-        for (int attempt = 0; !sized.empty(); ++attempt) {
-            stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
-                                     : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
-            if (stage_open || attempt >= 3) break;
-            (void) cudaGetLastError();
-            const size_t keep = sized.size() * 9 / 10;
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
-                                 "(try %d of 3)\n", st.dev, err.c_str(), keep, sized.size(), attempt + 1);
-            if (keep == 0) break;
-            st.cache.close();
-            sized.resize(keep);
-        }
-        if (!stage_open) {
-#endif
             std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
                          sized.empty() ? "no room" : err.c_str());
-#if defined(STRATA_NANO)
             return false;
         };
         if (!open_stage()) return 1;
@@ -11141,9 +11117,6 @@ int main(int argc, char** argv) {
             st.cache.close();
             sized.resize(keep);
             if (!open_stage()) return 1;
-#else
-            return 1;
-#endif
         }
         int64_t filled = 0;
         NibbleCache& nib_c = nib_st.emplace_back();   // STRATA_EXPERT_NIBBLE: this stage's converted slots
