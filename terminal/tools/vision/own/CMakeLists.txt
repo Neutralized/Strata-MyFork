@@ -131,8 +131,8 @@ if(_vit_cuda)
 endif()
 
 if(_vit_hip)
-  set_source_files_properties(vit_gpu.cu PROPERTIES LANGUAGE HIP)
-  target_sources(strata_vit_own PRIVATE vit_gpu.cu)
+  set_source_files_properties(vit_gpu.cu pixtral_gpu.cu PROPERTIES LANGUAGE HIP)
+  target_sources(strata_vit_own PRIVATE vit_gpu.cu pixtral_gpu.cu)   # pixtral_gpu.cu: NemoChonk-Nano's projector, streamed
   target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_GPU STRATA_VIT_HIP)
   target_link_libraries(strata_vit_own PUBLIC hip::host roc::hipblas)
   # hipBLASLt (optional, as for the engine): the products through it with STRATA_VIT_LT / STRATA_VIT_LT_ATT (vit_gpu.cu); off by default

@@ -19,11 +19,13 @@ enum class ModelFamily {
     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
     Ling32Air,    ///< inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 x 512-expert ALF-LB MoE with FWHT-128 slabs, .strata v1.1)
+    Nano,         ///< NemoChonk-Nano-95B-A7B (`nemochonk`): 32 GDP + 8 DSA blocks, 3 wide-residual streams, latent MXFP4 MoE (Nano build only)
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "qwen4exp") return ModelFamily::Qwen4Exp;
     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
+    if (arch == "nemochonk") return ModelFamily::Nano;
     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
     // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3
@@ -44,6 +46,8 @@ inline const char* model_family_arch(ModelFamily f) {
         return "inkling2_loop";
     case ModelFamily::Ling32Air:
         return "bailing_moe_v3";
+    case ModelFamily::Nano:
+        return "nemochonk";
     default:
         return "";
     }
@@ -62,18 +66,31 @@ inline const char* model_family_title(ModelFamily f) {
         return "Thinking Machines Inkling 2 Mini";
     case ModelFamily::Ling32Air:
         return "Ling-3.2-Air";
+    case ModelFamily::Nano:
+        return "NemoChonk-Nano";
     default:
         return "an unknown model";
     }
 }
 
-/// Qwen3.6 and hy4-flash use separate engines from Flash-Next.
+/// Qwen3.6 and hy4-flash use separate engines from Flash-Next.  The Nano build (-DSTRATA_ARCH_NANO=ON, STRATA_NANO=1)
+/// runs NemoChonk-Nano and nothing else.
+#if defined(STRATA_NANO)
+inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Nano; }
+#else
 inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp; }
+#endif
 
 /// The refusal for a recognised family the engine does not run (empty when it runs it).
 inline std::string model_family_not_supported(ModelFamily f) {
     if (model_family_runs(f)) return {};
     if (f == ModelFamily::Unknown) return "this is not a model family Strata knows";
+#if defined(STRATA_NANO)
+    return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
+           "') does not run in the Nano build (strata-nano.exe runs NemoChonk-Nano only)";
+#else
+    if (f == ModelFamily::Nano)
+        return "NemoChonk-Nano (architecture 'nemochonk') runs only in the Nano build (strata-nano.exe, -DSTRATA_ARCH_NANO=ON)";
     if (f == ModelFamily::Hy4Flash)
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
                "') needs a build made with -DSTRATA_BUILD_HY4_FLASH=ON; this build does not run it yet. "
@@ -81,6 +98,7 @@ inline std::string model_family_not_supported(ModelFamily f) {
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
            "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";
+#endif
 }
 
 }  // namespace strata

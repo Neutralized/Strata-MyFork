@@ -23,6 +23,8 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
@@ -91,6 +93,26 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+#if defined(STRATA_NANO)
+    /// NANO (STRATA_NANO_LOAN_FIT, default on): the tokens the request's next lend reads (0: none known).  A read shorter than two
+    /// chunks never takes the layer-major walk, so its loan prices one chunk of wide rows instead of a super-chunk's.  `rows`: at
+    /// least so many wide rows, for the request's other reads in the same loan (nano_read_rows of each).
+    static void set_nano_request_rows(int64_t tokens, int64_t rows = 0);
+    /// NANO: the position the request's prompt ends at (0: not known): the staged K/V of its loans holds the cells up to there.
+    static void set_nano_request_end(int64_t end);
+    /// NANO: stage `ss` borrows from `cache`; `host_res` is the live table of the cache slot of every (layer, expert).  From then on
+    /// bytes_needed prices the staging slots by the experts its layers really miss.  At the start, before a loan or the RAM copies of the
+    /// lent experts are sized; calls before it (the caches' own sizing) count the most staging slots there can be.
+    static void set_nano_lender(const core::SessionState& ss, const core::ExpertCache& cache, const int32_t* host_res);
+    /// NANO: the wide rows a read of `tokens` tokens in chunks of `chunk` needs.
+    static int64_t nano_read_rows(int64_t tokens, int64_t chunk);
+    /// NANO: the layout's wide rows and staged cells cover the read set_nano_request_rows() / _end() announced (a loan can fit its chunk but not its super-chunk).
+    bool nano_loan_rows_ok() const;
+    /// NANO (STRATA_NANO_REFILL_FAST, default on): gives the lent slots their experts back through this path's own copy machinery
+    /// (pinned blobs by DMA, the others through the Stager's threads and pinned ring) on its copy stream; returns once they landed.
+    /// `lent`: (layer * n_expert + expert, slot) of `cache`, this stage's own cache.
+    bool nano_refill(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent, int64_t n_expert, std::string& err);
+#endif
     int64_t chunk() const;
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
@@ -242,6 +264,11 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+    /// FIX D2 (NemoChonk-Nano, STRATA_NANO_DRAFT_ASYNC): the stream (on this stage's card) the MTP drafter's prompt pass
+    /// runs on.  Set: on_chunk may leave that pass running when on_chunk_async() is true (MtpDrafter::prefill sync false);
+    /// this stage orders its next write of the rows on it (GPU-side) and drain_pipeline waits for it.
+    void* nano_draft_stream = nullptr;
+    bool on_chunk_async() const { return on_chunk_async_; }
     /// DFlash2 prompt taps (CUDA / HIP, single stage): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
@@ -257,6 +284,12 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+#if defined(STRATA_NANO)
+    /// NANO: called at the very end of a stage call by every stage but the last, with the position reached: its rows are with
+    /// the next stage and nothing of the call uses this stage's device buffers any more.  At the end of a read the loan can so
+    /// go back to the cache while the later stages still compute.  Runs on that stage's thread, with its device current.
+    std::function<void(int64_t done)> on_stage_done;
+#endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
@@ -384,6 +417,10 @@ private:
     bool lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err);
     void lm_release();
     bool lm_mid_ = false;
+    bool on_chunk_async_ = false;      ///< FIX D2: on_chunk may return with the drafter's pass in flight
+    bool draft_pending_ = false;       ///< FIX D2: a drafter pass may still read this stage's final rows (h_d)
+    void* draft_ev_ = nullptr;         ///< FIX D2: cudaEvent_t on this stage's card, recorded on nano_draft_stream
+    bool draft_fence(void* st, bool host);   ///< FIX D2: st waits for the pending pass (host: the host waits); clears the flag
     bool lm_force_ = false;        ///< run_multi: the walk even for a short total
     bool lm_by_default_ = false;   ///< the walk is on because nothing was set (a wider VRAM margin, the measured super-chunk size)
     int ring_room_ = 0;                              ///< set_ring_room (this instance's, and it survives `reset`)
@@ -437,6 +474,27 @@ private:
 
 #endif
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano (WP5): the Qwen layer body of the prompt path is replaced by nano::block; the machinery around it
+    // (chunks, the layer-major walk, the layer split's pipelined hand-off, the expert tiers: VRAM cache, staged blobs,
+    // CPU share) is this path's.  The hand-off between stages is the 3 F32 streams (nano::kHandoffFloatsPerToken a
+    // row).  `on_chunk`'s R_rows on Nano: the last stage's DEVICE rows F32 [T][3][3072] (the streams after block 39).
+    struct NanoPf;
+    std::unique_ptr<NanoPf> nano_;
+    std::function<void()> nano_hand_read_cb_;   ///< FIX C (STRATA_NANO_HAND_SINGLE): called once this stage holds the hand-off on its card
+    int64_t nano_dump_pos_ = -1;   ///< STRATA_NANO_PF_DUMP: the run's last position (set on every stage of the chain)
+    const int64_t* nano_lp_tokens_ = nullptr;   ///< STRATA_LOGPOS: this run's tokens (targets), their first position and count
+    int64_t nano_lp_pos0_ = 0, nano_lp_n_ = 0;
+    bool nano_init(core::SessionState& ss, core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res,
+                   int64_t chunk, void* stream, std::string& err, void* borrow, uint64_t borrow_bytes);
+    bool nano_run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool nano_stage(const int64_t* tokens, const float* hand_in, int64_t n, int64_t pos0, std::string& err);
+    bool nano_rows(int64_t rows, std::string& err);
+    bool nano_recarve(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
+    void nano_free();
+    static uint64_t nano_bytes(const core::SessionState& ss, int64_t chunk, bool owned_pages);
+    static uint64_t nano_least_bytes(const core::SessionState& ss, int64_t chunk);
+#endif
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;

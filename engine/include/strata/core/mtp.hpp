@@ -17,6 +17,16 @@
 //     below 2,051 cells - so speculative cells (draft steps, rejected window rows) never touch indexer state and
 //     are simply overwritten when their positions are processed again;
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
+//
+// NemoChonk-Nano build (STRATA_NANO, branch nano-on-qwen4): the Qwen head above is REPLACED by the Nano MTP block
+// (`nano::mtp_block`, UP nc_engine.cu run_mtp_batch:3009-3051) and the machinery around it stays: the round/step
+// graphs, spec depth, min_p / chain_rule window sizing, the pipelined chain (chain_launch / force tokens), the
+// drafter's own high-priority stream and the device token feed.  Cell i pairs the trunk's FINAL NORMED h at position
+// i (what the LM head reads, bf16 [3072]) with the token at i+1 and predicts the token at i+2; a draft step feeds the
+// block's own normed output h back in.  So every "R" row in this API (window_R, set_source_R, prefill's R_rows,
+// draft_first's R_row) is on Nano a bf16 [3072] h row (6144 bytes), passed as `const float*`.  The block's 512 routed
+// experts (expert-table row 40) are resident in VRAM and run on the WP3a GPU runner; its DSA K/V + idx-K cache is
+// the drafter's own; drafts come from the full Q8_0 output head (Tekken ids, no subset, no id filtered).
 #pragma once
 
 #include "strata/core/layer.hpp"
@@ -49,9 +59,15 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// NemoChonk-Nano, before `load`: the rows of the longest decode window (nano::window_rows) and of the longest prompt chunk this
+    /// start can run.  The rounds' buffers hold the first; the K/V-only pass of prefill() takes at most the second in one piece.
+    void set_nano_rows(int window, int64_t chunk) { nano_window_ = window; nano_chunk_ = chunk; }
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: returns `base_mib` (1000 MiB)
     /// for legacy Q2_0 packs and scales up by the extra expert bytes for larger native packs (e.g. ~1675 MiB for Q4_0 / IQ4_NL).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+#if defined(STRATA_NANO)
+    static bool nano_shares_head();   ///< Nano: the drafts read the upper half of the trunk's output head, not a copy (LoadOptions::head_planes)
+#endif
     bool native_experts() const { return native_experts_; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
@@ -119,6 +135,18 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
               const MtpDrafter* shared = nullptr);
     void set_window_R(const float* window_R) { window_R_ = window_R; }
+#if defined(STRATA_NANO)
+    /// The request's picture rows (Prefill::embd_rows: one pointer per prompt position, null at a text token; float32
+    /// [n_embd]) for prefill(): a cell whose next position is a picture's takes that row in place of the token's own.
+    /// `n` positions; nullptr: no pictures.  The rows stay valid until the next call.
+    void set_embd_rows(const float* const* rows, int64_t n) { embd_rows_ = rows; embd_rows_n_ = rows ? n : 0; }
+    /// A request's whole prompt, whatever of it is resumed or restored: the ids its rounds' first drafts choose from, with those of the
+    /// accepted tokens (draft_ids.hpp).  Before the prompt is read, nothing in flight.  Without it the rounds read the whole head.
+    void begin_request(const int64_t* ids, int64_t n);
+    /// Test only (STRATA_NANO_MTP_KV_HASH): FNV-1a of the draft layer's DSA K, V and indexer keys over cells [0, cells), its
+    /// stream synchronized first (FIX D2's check that the prompt pass on its own stream writes the same cells).  0: failed.
+    uint64_t nano_kv_hash(int64_t cells);
+#endif
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
@@ -207,11 +235,12 @@ public:
     bool prepare_chain(std::string& err);
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
-    /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
+    /// `n_early`: the first `n_early` outputs can be read as each lands (chain_outputs_ready; an event after each, on Nano the
+    /// mapped words themselves).
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
                       int n_early, std::string& err);
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
-    /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
+    /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event (Nano: none).  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched
     /// with n_early == n_out.  The pipelined decode asks for a step only once the outputs before it say it can be
     /// used: a chain that always ran to its last step spent more of the drafter's card than the windows it fed.
@@ -314,6 +343,8 @@ private:
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
     int max_t_ = 0;
+    int nano_window_ = 0;      ///< set_nano_rows; 0: max_t
+    int64_t nano_chunk_ = 0;   ///< 0: not known, prefill() takes the widest pieces
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;
@@ -336,8 +367,9 @@ private:
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
-    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
+    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs (not Nano)
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
+    double chain_query_ms_ = 0;                         ///< Nano: when the driver was last asked about the chain (or the chain launched)
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
@@ -436,6 +468,23 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano (mtp.cpp, "NEMOCHONK-NANO MTP"): the Nano block's weights, cache, buffers and expert runner
+    struct NanoMtp;
+    NanoMtp* nano_ = nullptr;
+    const float* const* embd_rows_ = nullptr;   ///< set_embd_rows
+    int64_t embd_rows_n_ = 0;
+    bool nano_head(bool act_ready, std::string& err);                   ///< HQ: the drafts' head (copy or Q8_0) on hout row 0
+    bool nano_enqueue_round(int T, bool short_head, std::string& err);   ///< catch-up over T rows + draft 0
+    cudaGraphExec_t nano_round_graph(int T, bool short_head);            ///< captured at its first use; null: eager
+    void nano_note(const int32_t* tokens, int64_t n);                    ///< accepted tokens, for the short head's list
+    bool nano_enqueue_step(int j, std::string& err);                     ///< draft step j (1..max_t-2)
+    bool nano_launch_round(int T, std::string& err);                     ///< the graph if captured, else eager
+    bool nano_launch_step(int j, std::string& err);
+    bool nano_stage_rows(const float* src, int T, std::string& err);     ///< T h rows -> the round's input buffer
+    void nano_free();
+#endif
 };
 
 }  // namespace strata::core

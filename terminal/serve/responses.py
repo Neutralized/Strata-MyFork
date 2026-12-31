@@ -321,10 +321,12 @@ def input_messages(req: dict) -> list[dict]:
             m["content"] = _found_declarations(*found, searched)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
+    # (NemoChonk-Nano's format writes each system turn as its own block where it stands, serve/nano_dialect.py: kept apart)
+    from serve import frontend
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
-    if lead > 1:
+    if lead > 1 and frontend._FAMILY != "nano":
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
     return _late_system_to_user(messages)
 
@@ -334,8 +336,12 @@ def _order_tool_results(messages):
     the assistant turn before it (a client may send the results in the order they finished), then the private call
     ids are dropped (Inkling: after each result has been given the name of its call, #7051)."""
     _name_tool_results(messages)
+    from serve import frontend
+    if frontend._FAMILY == "nano":              # NemoChonk-Nano: Mistral's own order of results (serve/nano_dialect.py)
+        from serve import nano_dialect
+        nano_dialect.sort_tool_results(messages, "_call_id", "_call_id")
     i = 0
-    while i < len(messages):
+    while i < len(messages) and frontend._FAMILY != "nano":
         if messages[i]["role"] != "tool":
             i += 1
             continue
@@ -366,6 +372,9 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
         description = ns_description + ("\n\n" + description if description else "")
     if kind in ("function", "tool_search"):
         params = tool.get("parameters") or {"type": "object", "properties": {}}
+        from serve import frontend
+        if frontend._FAMILY == "nano":           # NemoChonk-Nano: a tool without parameters has {}, as mistral_common writes it
+            params = tool["parameters"] if isinstance(tool.get("parameters"), dict) else {}
     else:                                            # custom: free-form text, maybe in a grammar the model reads
         fmt = tool.get("format") or {}
         if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):

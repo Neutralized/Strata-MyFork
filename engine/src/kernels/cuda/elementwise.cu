@@ -4,6 +4,7 @@
 
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -519,10 +520,19 @@ static int doorbell_fence_after() {
 #endif
 }
 
+// n values of a doorbell's x by the block's threads, four a load and store where both sides and n are whole 16 bytes
+__device__ __forceinline__ void publish_x(const float* __restrict__ x, float* __restrict__ x_out, int n) {
+    if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15) == 0) {
+        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((float4*) x_out)[i] = ((const float4*) x)[i];
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    }
+}
+
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq, int fence_after) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    publish_x(x, x_out, n);
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
@@ -530,7 +540,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        *lanes::global_mem((volatile uint32_t*) seq) = *lanes::global_mem((volatile uint32_t*) seq) + 1u;
         if (fence_after) __threadfence_system();   // after the ring: HIP always (#697), CUDA only for STRATA_PEER_AUTONOMOUS
     }
 }
@@ -545,7 +555,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+        publish_x(x, x_out, n);
         __threadfence_system();
     } else if ((int) threadIdx.x < k) {
         __threadfence_system();
@@ -562,13 +572,16 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
 __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                               float* w_out, uint32_t* seq, uint32_t value) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
+    publish_x(x, x_out, n);
+    if ((int) threadIdx.x < k) {
+        ids_out[threadIdx.x] = ids[threadIdx.x];
+        if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        *(volatile uint32_t*) seq = value;
+        *lanes::global_mem((volatile uint32_t*) seq) = value;
         __threadfence_system();
     }
 }
@@ -579,6 +592,7 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
     doorbell_publish_value_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out,
                                                                           ids_out, weights_out, d_seq, value);
+    check_launch("doorbell_publish_value");
 }
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
@@ -597,10 +611,19 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     check_launch("doorbell_publish_res");
 }
 
+#if STRATA_LANE_OPS_AMD
+// the same copy, 16 bytes a (volatile) load: n of whole 16 bytes, both sides aligned
+typedef int32_t MappedI32x4 __attribute__((ext_vector_type(4)));
+__global__ void copy_i32x4_from_mapped_kernel(MappedI32x4* __restrict__ dst, const volatile MappedI32x4* src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = lanes::global_mem(src)[i];
+}
+#endif
+
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (int64_t) gridDim.x * blockDim.x)
-        dst[i] = src[i];
+        dst[i] = lanes::global_mem(src)[i];
 }
 
 struct MappedCopies {
@@ -613,14 +636,31 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < c.words / 4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
+#if STRATA_LANE_OPS_AMD
+    } else if ((((uintptr_t) c.dst | (uintptr_t) c.src) & 15) == 0) {   // whole 16 bytes, then the last words
+        const int64_t w4 = c.words / 4, end = w4 * 4 + i0;
+        const auto d4 = lanes::global_mem((MappedI32x4*) c.dst);
+        const auto s4 = lanes::global_mem((const volatile MappedI32x4*) c.src);
+        for (int64_t i = i0; i < w4; i += st) d4[i] = s4[i];
+        if (end < c.words) lanes::global_mem((int32_t*) c.dst)[end] = lanes::global_mem((const volatile int32_t*) c.src)[end];
+#endif
     } else {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
-        for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
+        for (int64_t i = i0; i < c.words; i += st) lanes::global_mem((int32_t*) c.dst)[i] = lanes::global_mem(s)[i];
     }
 }
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
+#if STRATA_LANE_OPS_AMD
+    if ((n & 3) == 0 && (((uintptr_t) dst | (uintptr_t) src) & 15) == 0) {
+        const int64_t n4 = n / 4;
+        copy_i32x4_from_mapped_kernel<<<(unsigned) ((n4 + 127) / 128 < 64 ? (n4 + 127) / 128 : 64), 128, 0, (cudaStream_t) stream>>>(
+            (MappedI32x4*) dst, (const volatile MappedI32x4*) src, n4);
+        check_launch("copy_i32_from_mapped");
+        return;
+    }
+#endif
     const unsigned bx = (unsigned) ((n + 127) / 128 < 64 ? (n + 127) / 128 : 64);
     copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
         dst, (const volatile int32_t*) src, n);

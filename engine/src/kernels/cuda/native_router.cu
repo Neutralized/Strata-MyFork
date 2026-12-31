@@ -268,9 +268,17 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 }
+#if defined(STRATA_NANO)
+// NemoChonk-Nano: the softmax fast router never turns on (it would pick by softmax for 512 / 10)
+void native_router_set_enabled(bool) { enabled.store(false, std::memory_order_relaxed); }
+#else
 void native_router_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
+#endif
 bool native_router_enabled() { return enabled.load(std::memory_order_relaxed); }
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
+#if defined(STRATA_NANO)
+    throw std::logic_error("native_router_top10: softmax router in a NemoChonk-Nano build (Nano routes by sigmoid + bias)");
+#endif
     if (!stream || !valid(logits, 512 * 4) || !valid(ids, 10 * 4) || !valid(weights, 10 * 4)
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
@@ -280,6 +288,9 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
+#if defined(STRATA_NANO)
+    throw std::logic_error("native_router_top10_multi: softmax router in a NemoChonk-Nano build (Nano routes by sigmoid + bias)");
+#endif
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
@@ -287,8 +298,16 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
+bool native_router_topk_supported(int n_expert, int k) {
+#if defined(STRATA_NANO)
+    (void) n_expert; (void) k;
+    return false;
+#endif
+    return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
+#if defined(STRATA_NANO)
+    throw std::logic_error("native_router_topk: softmax router in a NemoChonk-Nano build (Nano routes by sigmoid + bias)");
+#endif
     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
@@ -385,6 +404,9 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
 }
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
+#if defined(STRATA_NANO)
+    throw std::logic_error("native_route_resident: softmax router in a NemoChonk-Nano build (Nano routes by sigmoid + bias)");
+#endif
     if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_route_resident: bad arguments");
     route_resident_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);

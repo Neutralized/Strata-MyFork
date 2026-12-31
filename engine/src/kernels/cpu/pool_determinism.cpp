@@ -27,11 +27,16 @@
 
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_quant.hpp"
+#include "strata/kernels/mxfp4_by_neuron.hpp"
 
 namespace kc = strata::kernels::cpu;
 
 namespace {
+#if defined(STRATA_NANO)
+constexpr int kH = 768, kFF = 4096;   // the one shape and format of a Nano build
+#else
 constexpr int kH = 2048, kFF = 512;   // whole blocks of every format (256-value super-blocks, 64-value Q2_0 / NVFP4 blocks)
+#endif
 constexpr int kMaxNt = 8;
 int g_fail = 0;
 long g_checks = 0;
@@ -168,13 +173,19 @@ std::vector<int> split(int n, int chunks, std::mt19937_64& rng, bool random) {
     return cuts;
 }
 
-void test_pair(int gt, int dt, int reps, uint64_t seed) {
+void test_pair(int gt, int dt, int reps, uint64_t seed, bool by_neuron = false) {
     Case c;
     std::string err;
     if (!kc::native_fmt(gt, dt, kH, kFF, c.f, err)) return;   // a pair the pool does not take
     std::mt19937_64 rng(seed + (uint64_t) gt * 131 + (uint64_t) dt);
     c.blob.assign(c.f.bytes, 0);
     fill_blob(c.blob, c.f, rng);
+    if (gt == kc::kMxfp4Type) {   // its scale is one byte; the down rows as in the GGUF and by neuron
+        for (size_t o = 0; o < c.f.bytes; o += kc::kMxfp4BlockBytes) c.blob[o] = (uint8_t) (rng() % 40 ? 118 + rng() % 8 : 0);
+        c.f.down_by_neuron = by_neuron;
+        const std::vector<uint8_t> rows(c.blob.begin() + (std::ptrdiff_t) c.f.down_off, c.blob.end());
+        if (by_neuron) strata::kernels::mxfp4_to_neuron(rows.data(), c.blob.data() + c.f.down_off, kH, kFF);
+    }
     c.x.assign(kMaxNt, std::vector<float>(kH));
     c.h.assign(kMaxNt, std::vector<float>(kFF));
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -185,7 +196,7 @@ void test_pair(int gt, int dt, int reps, uint64_t seed) {
         if (t == 6) std::fill(c.h[t].begin(), c.h[t].begin() + 300, 0.f);
     }
     char tag[64];
-    std::snprintf(tag, sizeof tag, "gu %d down %d", gt, dt);
+    std::snprintf(tag, sizeof tag, "gu %d down %d%s", gt, dt, by_neuron ? " by neuron" : "");
     struct Mode {
         const char* name;
         GuFn gu;
@@ -241,14 +252,15 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = (uint64_t) std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--type") && i + 1 < argc) std::sscanf(argv[++i], "%d,%d", &only_g, &only_d);
     }
-    static const int kGu[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42};
-    static const int kDn[] = {2, 6, 7, 8, 10, 11, 12, 13, 14, 20, 21, 23, 40, 42};
+    static const int kGu[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42};
+    static const int kDn[] = {2, 6, 7, 8, 10, 11, 12, 13, 14, 20, 21, 23, 39, 40, 42};
     int pairs = 0;
     for (int g : kGu)
         for (int d : kDn) {
             if (only_g >= 0 && (g != only_g || d != only_d)) continue;
             const long before = g_checks;
             test_pair(g, d, reps, seed);
+            if (g == kc::kMxfp4Type) test_pair(g, d, reps, seed, true);
             if (g_checks != before) ++pairs;
         }
     for (const auto& k : g_kinds) std::printf("  %6d x %s\n", k.second, k.first.c_str());

@@ -57,6 +57,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
                           src/kernels/cuda/router_top10.cu
+                          src/kernels/cuda/nano_experts.cu
                           src/kernels/cuda/quantize_act.cu
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
@@ -551,8 +552,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
-  add_executable(strata src/program/generate.cpp)
-  strata_utf8_manifest(strata)
+  if(STRATA_SHAPE)   # one part of the common strata.exe (cmake/strata_shape.cmake): one/CMakeLists.txt links it
+    add_library(strata STATIC src/program/generate.cpp)
+    set_source_files_properties(src/program/generate.cpp PROPERTIES COMPILE_DEFINITIONS "main=strata_main_${STRATA_SHAPE}")
+  else()
+    add_executable(strata src/program/generate.cpp)
+    strata_utf8_manifest(strata)
+  endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   if(WIN32 AND STRATA_ENABLE_HIP)
@@ -561,6 +567,50 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
+  endif()
+  if(STRATA_ARCH_NANO)
+    # NemoChonk-Nano: its blocks, MTP head and program entry (src/nano), and the executable's name
+    file(GLOB _strata_nano_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/nano/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/nano/*.cu")
+    target_sources(strata PRIVATE ${_strata_nano_sources})
+    # UP's HIP math flags (src-nemochonk-base src/nemochonk/CMakeLists.txt:168) on the ported Nano kernels, so denormals/errno match UP
+    set(_strata_nano_hip_sources ${_strata_nano_sources} "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/nano_experts.cu")
+    list(FILTER _strata_nano_hip_sources INCLUDE REGEX "\\.cu$")
+    list(APPEND _strata_nano_hip_sources "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_experts_before.cu" "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3_before.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3b_kernels_before.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_step3b_probe_nano.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_pass2_gdp.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_drafter_before.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_deckern_before.cu"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/nano/nano_select_before.cu")
+    set_source_files_properties(${_strata_nano_hip_sources} PROPERTIES COMPILE_OPTIONS "-freciprocal-math;-ffp-contract=fast;-fno-math-errno;-fgpu-flush-denormals-to-zero")
+    if(NOT STRATA_SHAPE)
+      set_target_properties(strata PROPERTIES OUTPUT_NAME strata-nano)
+    endif()
+    # WP3a: the routed experts + sigmoid router against UP's kernels (tests/nano/nano_experts_parity.cu), built on request
+    add_executable(nano_experts_parity EXCLUDE_FROM_ALL tests/nano/nano_experts_parity.cu)
+    target_include_directories(nano_experts_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(nano_experts_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # the decode's Q8_0 linears: bf16 against int8 activations, error and time per shape (tests/nano/nano_q8x_bench.cu), on request
+    add_executable(nano_q8x_bench EXCLUDE_FROM_ALL tests/nano/nano_q8x_bench.cu src/nano/nano_q8x.cu)
+    target_include_directories(nano_q8x_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nano ${_strata_gpu_include_directories})
+    target_link_libraries(nano_q8x_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # the kernels that must give the same bits as the ones they replace (tests/nano/nano_bits_parity.cu), on request
+    add_executable(nano_bits_parity EXCLUDE_FROM_ALL tests/nano/nano_bits_parity.cu tests/nano/nano_experts_before.cu tests/nano/nano_step3_parity.cu tests/nano/nano_step3_before.cu tests/nano/nano_step3_before_std.cu tests/nano/nano_upload_parity.cu src/nano/nano_rows.cu src/nano/nano_kernels.cu src/nano/nano_q8x.cu src/nano/nano_trunk.cu src/nano/nano_planes.cu src/nano/nano_dsa.cu tests/nano/nano_step3b_launches.cu src/nano/nano_joined.cu tests/nano/nano_step3b_kernels.cu tests/nano/nano_step3b_kernels_before.cu tests/nano/nano_step3b_kernels_before_std.cu tests/nano/nano_step3b_probe_nano.cu tests/nano/nano_step3b_probe_std.cu tests/nano/nano_pass2_topk.cu tests/nano/nano_pass2_sampler.cu tests/nano/nano_pass2_gdp.cu tests/nano/nano_borders_parity.cu src/nano/nano_block.cu tests/nano/nano_moe_parity.cu tests/nano/nano_drafter_parity.cu tests/nano/nano_drafter_before.cu tests/nano/nano_short_head_parity.cu tests/nano/nano_byneuron_parity.cu tests/nano/nano_q2_parity.cu tests/nano/nano_deckern_parity.cu tests/nano/nano_trunk_parity.cu tests/nano/nano_deckern_before.cu tests/nano/nano_decsig_before.cu tests/nano/nano_select_parity.cu tests/nano/nano_flow_parity.cu tests/nano/nano_select_before.cu)
+    target_include_directories(nano_bits_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nano ${_strata_gpu_include_directories})
+    target_link_libraries(nano_bits_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    # WP3c: the VRAM tier's slot plan over Nano's expert table (no GPU; tests/nano/nano_expert_slots_test.cpp), built on request
+    add_executable(nano_expert_slots_test EXCLUDE_FROM_ALL tests/nano/nano_expert_slots_test.cpp)
+    target_include_directories(nano_expert_slots_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # where a prompt's buffers lie and when they hold something (no GPU; tests/nano/nano_prompt_layout_test.cpp), built on request
+    add_executable(nano_prompt_layout_test EXCLUDE_FROM_ALL tests/nano/nano_prompt_layout_test.cpp)
+    target_include_directories(nano_prompt_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # the order and the cap of STRATA_SPLIT_PIN_LAST_GIB's page-locked experts (no GPU), built on request
+    add_executable(nano_split_pin_test EXCLUDE_FROM_ALL tests/nano/nano_split_pin_test.cpp)
+    target_include_directories(nano_split_pin_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # the sizes the start's parameters give its buffers (no GPU; tests/nano/nano_sizes_test.cpp), built on request
+    add_executable(nano_sizes_test EXCLUDE_FROM_ALL tests/nano/nano_sizes_test.cpp)
+    target_include_directories(nano_sizes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    message(STATUS "strata: NemoChonk-Nano build (strata-nano), ${CMAKE_CURRENT_SOURCE_DIR}/src/nano")
   endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
@@ -573,7 +623,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
-  if(NOT STRATA_HIP_GFX906)
+  if(NOT STRATA_HIP_GFX906 AND NOT STRATA_ARCH_NANO AND NOT STRATA_SHAPE)   # the Nano build runs NemoChonk-Nano only; the common strata.exe has its own three shapes
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})

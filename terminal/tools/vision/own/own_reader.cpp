@@ -7,6 +7,9 @@
 #ifdef STRATA_VIT_GPU
 #include "vit_gpu.h"
 #endif
+#ifdef STRATA_VIT_HIP
+#include "pixtral_gpu.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +35,52 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return !img.empty() && !out.empty();
 }
 
+#ifdef STRATA_VIT_HIP
+// The Pixtral tower (NemoChonk-Nano): the same lines and the same file, n = nx * ny + ny - 1 rows (a break row between two picture rows).  READY comes
+// at once: the weights are read for each picture and leave the card with it.
+int pixtral_reader_run(const Gguf& gg, const OwnReaderOptions& o) {
+    // rocBLAS on its own kernels, not hipBLASLt's: this program runs for one request's pictures, and loading that library takes 5 s of each start (a small
+    // picture 6.8 -> 1.5 s, a 1080p one 9.3 -> 5.0 s on the RX 9070 XT; warm, 4.1 s).  Read when hipblas.dll loads, at the first picture; a value that is set stays.
+    if (std::getenv("ROCBLAS_USE_HIPBLASLT") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("ROCBLAS_USE_HIPBLASLT", "0");
+#else
+        setenv("ROCBLAS_USE_HIPBLASLT", "0", 1);
+#endif
+    }
+    PixtralGpu tower;
+    std::string err;
+    if (!tower.open(gg, err)) { std::printf("ERR cannot load the vision encoder %s (%s)\n", o.mmproj.c_str(), err.c_str()); std::fflush(stdout); return 1; }
+    std::printf("READY %d own\n", tower.out_dim());
+    std::fflush(stdout);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line == "QUIT") break;
+        std::string img, out;
+        ImageU8 src;
+        std::vector<float> rows;
+        int n = 0, nx = 0, ny = 0;
+        PixtralTimes t;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        if (!image_load_file(img, src, err)) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
+        if (!tower.encode(src, o.max_tokens, rows, n, nx, ny, t, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        std::fprintf(stderr, "strata-vision: picture %d x %d -> %d x %d tokens in %.0f ms (prepare %.0f, waiting for weights %.0f, compute %.0f; weight thread: "
+                             "file %.0f, upload %.0f), %.0f MiB of GPU memory, freed\n", src.w, src.h, nx, ny, t.total, t.prepare, t.wait, t.compute, t.read,
+                     t.upload, t.peak_mib);
+        FILE* f = std::fopen(out.c_str(), "wb");
+        const int32_t hdr[5] = {0x31455653, n, nx, ny, tower.out_dim()};
+        const bool ok = f && std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), f) == rows.size();
+        if (f) std::fclose(f);
+        if (!ok) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); continue; }
+        std::printf("OK %d %d %d %.0f\n", n, nx, ny, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        std::fflush(stdout);
+    }
+    return 0;
+}
+#endif
+
 }  // namespace
 
 bool own_reader_inject_failure(const char* point) {
@@ -55,6 +104,10 @@ int own_reader_run(const OwnReaderOptions& o) {
     Gguf gg;
     VitGeometry geo;
     std::string err;
+#ifdef STRATA_VIT_HIP
+    if (o.gpu && gg.open(o.mmproj, err) && gguf_is_pixtral(gg)) return pixtral_reader_run(gg, o);
+    err.clear();
+#endif
     if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     int threads = o.threads;

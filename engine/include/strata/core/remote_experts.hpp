@@ -128,6 +128,7 @@ public:
     uint64_t helper_bytes() const { return helper_bytes_.load(std::memory_order_relaxed); }
 
     const uint8_t* blob(int64_t layer, int64_t expert) override { return fallback_.blob(layer, expert); }
+    bool down_by_neuron() const override { return fallback_.down_by_neuron(); }   // (the helpers' slots were filled from a source, too)
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override {
         return fallback_.blob_stable(layer, expert);
     }

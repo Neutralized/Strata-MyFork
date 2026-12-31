@@ -58,14 +58,14 @@ int main() {
     const size_t entry = cache.bytes() / 3;
     const size_t before = rss_bytes();
     const auto t0 = std::chrono::steady_clock::now();
-    const bool evicted = cache.evict_oldest();
+    const bool evicted = cache.evict_cheapest();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const size_t after = rss_bytes();
     const size_t returned = before > after ? before - after : 0;
     std::printf("conversation_heap_test: parked 3 x %zu MiB, RSS %zu MiB -> %zu MiB after evicting the oldest "
                 "(%zu MiB returned to the system), eviction took %.2f ms\n",
                 entry / MiB, before / MiB, after / MiB, returned / MiB, ms);
-    if (!evicted || cache.size() != 2) { std::fprintf(stderr, "FAIL: evict_oldest\n"); return 1; }
+    if (!evicted || cache.size() != 2) { std::fprintf(stderr, "FAIL: evict_cheapest\n"); return 1; }
     if (returned < entry * 8 / 10) {
         std::fprintf(stderr, "FAIL: the evicted conversation's RAM stayed with the process (%zu of %zu MiB returned)\n",
                      returned / MiB, entry / MiB);
@@ -73,7 +73,7 @@ int main() {
     }
     // the second eviction: the heap holds the third conversation above it, nothing else freed
     const auto t1 = std::chrono::steady_clock::now();
-    cache.evict_oldest();
+    cache.evict_cheapest();
     std::printf("conversation_heap_test: the second eviction took %.2f ms, RSS now %zu MiB\n",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(), rss_bytes() / MiB);
     std::printf("conversation_heap_test: ok\n");

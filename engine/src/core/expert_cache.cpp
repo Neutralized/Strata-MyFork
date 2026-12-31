@@ -1,6 +1,9 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#if defined(STRATA_NANO)
+#include "strata/core/profile_rank.hpp"
+#endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -228,16 +231,36 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         return false;
     }
     std::fclose(f);
+#if defined(STRATA_NANO)
+    // every pair checked and widened in one pass; the first one out of range is looked for only when there is one
+    const uint16_t* const pairs = raw.data();
+    std::pair<int32_t, int32_t>* const to = ranked.data();
+    const uint32_t top_l = (uint32_t) std::clamp<int64_t>(n_layers, 0, 65536), top_e = (uint32_t) std::clamp<int64_t>(n_expert, 0, 65536);
+    uint32_t outside = 0;
+#endif
     for (uint32_t i = 0; i < n_ranked; ++i) {
+#if defined(STRATA_NANO)
+        const uint32_t l = pairs[(size_t) i * 2], e = pairs[(size_t) i * 2 + 1];
+        outside |= (uint32_t) (l >= top_l) | (uint32_t) (e >= top_e);
+        to[i].first = (int32_t) l;
+        to[i].second = (int32_t) e;
+    }
+    for (uint32_t i = 0; outside != 0 && i < n_ranked; ++i) {
+        const int32_t l = ranked[(size_t) i].first, e = ranked[(size_t) i].second;
+        if (l >= n_layers || e >= n_expert) {
+#else
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
+#endif
             char buf[256];
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range",
                           i, l, e);
             err = buf;
             return false;
         }
+#if !defined(STRATA_NANO)
         ranked[(size_t) i] = {l, e};
+#endif
     }
     slots = (int64_t) want;
     return true;
@@ -247,6 +270,9 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior) {
+#if defined(STRATA_NANO)
+    return rank_profile(n_layers, n_expert, resident, heat, prior);
+#else
     const size_t n = (size_t) (n_layers * n_expert);
     std::vector<int64_t> prior_rank(n, INT64_MAX);
     for (size_t r = 0; r < prior.size(); ++r) {
@@ -270,6 +296,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     for (size_t r = 0; r < n; ++r)
         ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
     return ranked;
+#endif
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
@@ -766,15 +793,21 @@ void ExpertCache::close() {
     layer_next_.clear();
 }
 
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+/// R4.2g.  Expert row `l` owns `[k*q, (k+1)*q)` with k its ordinal among the rows holding experts and
+/// `q = slots_ / that count`; the LAST expert row takes whatever is left over, so the ranges always cover `0..slots_`
+/// exactly and no slot is orphaned by the division.  NemoChonk-Nano: the dense and no-FFN rows own nothing
+/// (per_row_slot_range), so the slots go to the 28 MoE rows (+ the MTP row) only.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
+#if defined(STRATA_NANO)
+    per_row_slot_range(slots_, n_layers_, layer, lo, hi);
+#else
     lo = 0;
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
     const int64_t q = slots_ / n_layers_;
     lo = layer * q;
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+#endif
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -785,6 +818,9 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
+#if defined(STRATA_NANO)
+    if (!expert_row(layer)) return kNotResident;   // NemoChonk-Nano: a dense / no-FFN row has no experts to hold
+#endif
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather

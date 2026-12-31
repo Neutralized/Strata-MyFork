@@ -848,6 +848,39 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
 // and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
 // shape is refused with the key that differs rather than silently mis-run.
 
+/// NemoChonk-Nano (`nemochonk`, the Nano build's only family): `g` = the compiled geometry (geometries/nano.hpp), and
+/// the file's machinery keys must equal it.  The trunk has block_count 40; the MTP file 41 with nextn_predict_layers 1
+/// (then g.n_mtp_layers = 1).  The full shape check (every GDP / DSA / MoE key, the per-layer pattern) is
+/// strata::nano::read_nano_shape / read_layer_table, which core::geometry_from_gguf runs after this.
+inline std::string read_geometry_nano(const GgufFile& f, core::ModelGeometry& g) {
+    g = core::kCompiledGeometry;
+    if (g.family != ModelFamily::Nano) return "a NemoChonk-Nano model (nemochonk) runs only in the Nano build (strata-nano)";
+    const std::string p = "nemochonk.";
+    auto key = [&](const char* k, int64_t& out) -> std::string {
+        const MetaValue* v = f.get(p + k);
+        if (!v || !v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64) return "missing or non-integer " + p + k;
+        out = (int64_t) v->u;
+        return {};
+    };
+    int64_t nextn = 0, blocks = 0, embd = 0, vocab = 0, experts = 0, used = 0;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) nextn = (int64_t) v->u;
+    if (nextn < 0 || nextn > 1) return p + "nextn_predict_layers must be 0 or 1";
+    std::string err;
+    if (!(err = key("block_count", blocks)).empty() || !(err = key("embedding_length", embd)).empty() ||
+        !(err = key("vocab_size", vocab)).empty() || !(err = key("expert_count", experts)).empty() ||
+        !(err = key("expert_used_count", used)).empty())
+        return err;
+    struct Pin { const char* what; int64_t got, want; };
+    const Pin pins[] = {{"block_count", blocks, g.n_layers + nextn}, {"embedding_length", embd, g.n_embd},
+                        {"vocab_size", vocab, g.n_vocab},           {"expert_count", experts, g.n_expert},
+                        {"expert_used_count", used, g.n_expert_used}};
+    for (const Pin& q : pins)
+        if (q.got != q.want)
+            return p + q.what + " is " + std::to_string(q.got) + ", the Nano build is compiled for " + std::to_string(q.want);
+    g.n_mtp_layers = nextn;
+    return {};
+}
+
 /// Fills `g` from the metadata shard `f`.  Returns "" or the first problem.  Another architecture is refused by
 /// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
 /// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
@@ -857,6 +890,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     g = core::kCompiledGeometry;
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
+    if (arch->s == "nemochonk") return read_geometry_nano(f, g);
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
     const std::string p = "qwen4exp.";
     std::string err;
@@ -1058,6 +1092,10 @@ inline std::string check_architecture(const GgufFile& f) {
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::Nano) {   // the compiled geometry is Nano's; read_geometry_nano pinned every machinery key
+        core::ModelGeometry g;
+        return read_geometry_nano(f, g);
+    }
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

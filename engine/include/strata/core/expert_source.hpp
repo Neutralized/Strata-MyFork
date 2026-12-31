@@ -21,6 +21,9 @@
 //      the end into the next expert's bytes without faulting.
 #pragma once
 
+#if defined(STRATA_NANO)
+#include "strata/core/window_groups.hpp"
+#endif
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
@@ -215,6 +218,13 @@ public:
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
+    /// The form of the down half of every blob this source hands out or copies (ExpertLayout::down_by_neuron as it was at
+    /// `open`).  Who gives blobs to a kernel compares it with the form the kernel is told.
+    virtual bool down_by_neuron() const { return false; }
+    /// `blob` for an expert the source holds in RAM, uncounted (null: ask `blob`); the caller reports how many it took this
+    /// way with `note_ram_reads`, once a layer instead of a locked addition per expert.
+    virtual const uint8_t* ram_blob(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    virtual void note_ram_reads(int64_t n) { (void) n; }
     /// A blob pointer that stays valid (not recycled) for as long as the source is open: for a copy that runs
     /// asynchronously long after the call (the adaptive tier's swap-ins).  Defaults to `blob`.
     virtual const uint8_t* blob_stable(int64_t layer, int64_t expert) { return blob(layer, expert); }
@@ -427,6 +437,14 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+#if defined(STRATA_NANO)
+    /// The window's activation rows as the card published them (fp16 [T][H], mapped), for a dispatch called with no F32 rows
+    /// (x_f null): it widens the rows its CPU experts read once the plan is out.  The card writes the next layer's rows here as
+    /// soon as it needs nothing more of this one, so they are read only while the layer still owes it a CPU row.
+    /// `lat32`: room for the F32 rows, for a consumer that takes them before the plan.
+    const uint16_t* lat16 = nullptr;
+    float* lat32 = nullptr;
+#endif
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -532,6 +550,8 @@ struct ExpertDispatch {
     int64_t n_expert = strata::kernels::cpu::NE;
 
     /// Counters, for the driver to report rather than for control flow.
+    /// `layers` is also the expert-table row the next call computes.  NemoChonk-Nano: the dispatch steps it over the
+    /// rows without experts (next_expert_row), so a pass reset to 0 starts at row 3 and visits the 28 MoE rows only.
     int64_t layers = 0;
     int64_t experts = 0;
     int64_t missing = 0;
@@ -570,6 +590,8 @@ struct ExpertDispatch {
     const uint64_t* cache_slot_off = nullptr;   ///< plan v0.3 P6: per-slot offsets when the slots differ in size
     void* hit_scratch = nullptr;           ///< `moe_hit_grouped_scratch_bytes(K, ...)`
     float* parts_out = nullptr;            ///< the graph's `parts` buffer, on the device
+    /// NemoChonk-Nano: every expert io width below (hit_out, parts, x_q8_0_hit, the pool's x and out rows) is the
+    /// 768-wide latent (kExpertIo), not n_embd.
     /// Where the GPU's hits land, `K x n_embd`, DEVICE and separate from `parts_out` on purpose: see
     /// `HitPhase`.  Zeroed by the hit path each layer before the kernel writes it.
     float* hit_out = nullptr;
@@ -638,6 +660,10 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+#if defined(STRATA_NANO)
+    SeenExperts seen;       ///< the layer's distinct experts
+    bool x_first = false;   ///< the caller reads the F32 activations after the dispatch (GpuPlanSink::lat32)
+#endif
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
@@ -780,6 +806,9 @@ public:
     void set_extra_drop_files(std::vector<std::string> paths) { extra_drop_files_ = std::move(paths); }
     /// Whether the experts are read from the GGUF shards in place (no experts.bin).
     bool gguf_mode() const { return !role_ptr_.empty(); }
+#if defined(STRATA_NANO)
+    bool down_by_neuron() const override { return by_neuron_; }
+#endif
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open
     /// as a fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -818,8 +847,9 @@ public:
     /// The budget passed to `pin_cache_complement` is the automatic RAM copy's (the engine chose it because the expert
     /// arena did not fit), not --resident-budget-gib: the line printed when it is cut names no flag.  Set BEFORE it.
     void budget_is_automatic(bool automatic) { budget_automatic_ = automatic; }
-    /// STRATA_SPLIT_PIN_LAST_GIB (opt-in; a layer split with the pageable RAM copy): the experts of layers [lb, le) that no GPU
-    /// holds go first in the copy, hottest first by `rank`, and at most `cap_bytes` of them are registered with the driver in
+    /// STRATA_SPLIT_PIN_LAST_GIB (opt-in; a layer split with the pageable RAM copy): the experts of layers [lb, le) go first in the
+    /// copy, those of the stage's lend region (without `decode`), then those no GPU holds, hottest first by `rank` (split_pin_order),
+    /// and at most `cap_bytes` of them are registered with the driver in
     /// slices, with device `dev` (the last stage's card) current: its prompt path DMAs them, and with `decode` its decode PCIe
     /// share reads them.  A slice the driver refuses ends the registration; with none the copy is pageable as before.  Set
     /// BEFORE `pin_cache_complement`; ignored when the copy is page-locked whole (`pin`).
@@ -868,6 +898,9 @@ public:
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
     /// After the GPU copies of every staged swap have landed.  Returns how many exchanges were applied.
     int64_t commit_exchanges();
+#if defined(STRATA_NANO)
+    bool exchanges_staged() const { return !staged_.empty(); }
+#endif
     /// 0.1.43 (STRATA_ADAPT_OVERLAP): BEFORE the GPU copies of the staged swaps have landed, make each staged `out` look to the
     /// planner as it will after `commit_exchanges` (pinned, with a device alias into its exchange buffer, so the PCIe share
     /// treats it exactly as a committed one) without touching `in`'s place, which the copy still reads.  `commit_exchanges`
@@ -922,6 +955,10 @@ public:
     int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
     /// CS-T per-tier counters: blobs served from the RAM copy, and the bytes read from the mapped files (the blobs
     /// `file_reads` counts, plus the prompt path's copies of them).
+#if defined(STRATA_NANO)
+    const uint8_t* ram_blob(int64_t layer, int64_t expert) const override;
+    void note_ram_reads(int64_t n) override;
+#endif
     int64_t ram_reads() const { return ram_reads_.load(std::memory_order_relaxed); }
     uint64_t file_read_bytes() const { return file_read_bytes_.load(std::memory_order_relaxed); }
     /// Of those, the bytes `blob` read (decode windows, adaptive swaps; the rest are the prompt path's copies), and
@@ -1191,6 +1228,9 @@ private:
     std::vector<Map> maps_;
     std::vector<const uint8_t*> role_ptr_;    ///< 3 x n_layers: gate / up / down of the layer's expert 0
     std::vector<uint64_t> role_bytes_;        ///< 3 x n_layers: bytes per expert of that role
+#if defined(STRATA_NANO)
+    bool by_neuron_ = false;                  ///< down_by_neuron: the reads permute the down role (role_to_blob)
+#endif
     // the blobs assembled for `blob()`: a small pool of buffers, one per recent (layer, expert).  A buffer is
     // reused only once `kStageAge` layer changes have passed since its blob was last asked for, so a pointer holds
     // through the layer it was asked in and the next ones (the pool computes a layer's misses before the next).
@@ -1326,6 +1366,10 @@ private:
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
     std::vector<Exchange> staged_;
+#if defined(STRATA_NANO)
+    std::vector<uint8_t> staged_in_, staged_q_;   ///< an expert / a buffer that is part of `staged_` (stage_exchange, clear_staged)
+    void clear_staged();
+#endif
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     void fs_hold_staged(bool hold);
     std::vector<size_t> soft_in_;             ///< soft_commit_exchanges: per `out` index, the `in` whose place it will take (SIZE_MAX: none)
@@ -1383,6 +1427,9 @@ public:
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
+#if defined(STRATA_NANO)
+    bool down_by_neuron() const override { return by_neuron_; }
+#endif
     /// `blob` without the read counter: a pure pointer into the arena, safe from another thread (the async adaptive
     /// tier's job thread)
     const uint8_t* blob_at(int64_t layer, int64_t expert) const;
@@ -1446,10 +1493,16 @@ private:
     void* map_ = nullptr;            ///< STRATA_ARENA_MMAP: the arena file, mapped read-only (not the PinnedArena)
     uint64_t map_bytes_ = 0;
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
+#if defined(STRATA_NANO)
+    std::vector<uint64_t> slice_off_;         ///< arena offset of each registered slice (dev_slice_[i] aliases it)
+#endif
     uint64_t slice_bytes_ = 0;
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;
     int64_t n_expert_ = 0;
+#if defined(STRATA_NANO)
+    bool by_neuron_ = false;
+#endif
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)
     std::string note_;
     std::string ram_warning_;
@@ -1482,6 +1535,14 @@ private:
 /// gate/up/down at its recorded (file, offset) must be that tensor (`blk.L.ffn_<role>_exps.weight`), of the
 /// layout's type and dimensions, and inside the file.  `native` is the --native shard (see set_gguf).
 bool check_experts_gguf(const std::string& native, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
+#if defined(STRATA_NANO)
+/// One role's bytes from a file (`src`, the GGUF's) to their place in a blob, in the form `f` names: the down role is permuted when
+/// `f.down_by_neuron`, all else copied.  Not in place.  False: a weight of a permuted matrix is not finite, which that form cannot
+/// compute as the GGUF's rows do (mxfp4_scales_finite); said once on stderr with its layer and expert, and the blob must not be used.
+bool role_to_blob(const strata::kernels::cpu::NativeFmt& f, int64_t expert, int role, uint8_t* dst, const uint8_t* src, uint64_t n);
+/// That has happened, so a start must end instead of trying another way to load the experts.
+bool expert_refused();
+#endif
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
 /// *ready > l + 1 (an arena that is still being registered).

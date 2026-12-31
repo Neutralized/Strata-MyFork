@@ -500,12 +500,45 @@ int main() {
         check(cache.size() == 1 && cache.best(b, {}, true).tokens == 3, "B remains parked");
         check(cache.bytes() == image({9,8,7}).bytes(), "byte accounting after take");
         check(cache.put(std::move(restored)), "park returned A as newest");
-        check(cache.put(image({5, 6})), "evict oldest by slot limit");
+        check(cache.put(image({5, 6, 4})), "evict the oldest of equals by slot limit");
         check(cache.best(b, {}, true).tokens == 0 && cache.best(a, {}, true).tokens == 3, "B evicted before A");
         check(cache.evictions() == 1, "eviction counter");
     }
     {
-        // evict_oldest(): the physical-RAM admission gate in generate.cpp frees parked conversations
+        // what leaves is what is cheapest to read again: an agent's web pages, sent as conversations of their own while the long
+        // one waits, used to push it out after `slots` pages (oldest first)
+        auto run = [](int32_t tag, int n) { SavedConversation c = image({}); c.live.ids.assign((size_t) n, tag); return c; };
+        const std::vector<int64_t> main_ids(101, 7);
+        ConversationCache cache(1 << 20, 4);
+        check(cache.put((run(7, 100))), "park the long conversation");
+        for (int32_t page = 0; page < 6; ++page) check(cache.put((run(1000 + page, 10))), "park a page");
+        check(cache.best(main_ids, {}, true).tokens == 100 && cache.size() == 4 && cache.evictions() == 3, "the pages leave, the long one stays");
+        check(cache.best(std::vector<int64_t>(11, 1005), {}, true).tokens == 10 && cache.best(std::vector<int64_t>(11, 1000), {}, true).tokens == 0,
+              "of equal pages the oldest leaves");
+        // the byte budget holds the long one or a page, not both: the page is not parked, until enough of them asked
+        ConversationCache tight((run(7, 100)).bytes() + 16, 4);
+        check(tight.put((run(7, 100))), "park the long conversation");
+        int refused = 0;
+        while (refused < 50 && !tight.put((run(2000 + refused, 10)))) {
+            ++refused;
+            check(tight.size() == 1 && tight.evictions() == 0, "a refusal evicts nothing");
+        }
+        check(refused == 6 && tight.size() == 1 && tight.evictions() == 1, "nobody came back to it for as long as it was: it leaves");
+        // a shorter conversation in use replaces a long one left behind at once
+        ConversationCache left(image({}).bytes() + 100 * sizeof(int32_t) + 16, 4);
+        check(left.put((run(1, 100))) && left.put((run(2, 35))) && left.size() == 1 && left.evictions() == 1, "a third as long: it takes the place");
+        // a longer one takes the room of the cheaper ones first
+        ConversationCache mixed(1 << 20, 3);
+        check(mixed.put((run(1, 50))) && mixed.put((run(2, 10))) && mixed.put((run(3, 30))) && mixed.put((run(4, 60))), "park four in three slots");
+        check(mixed.best(std::vector<int64_t>(51, 1), {}, true).tokens == 50 && mixed.best(std::vector<int64_t>(11, 2), {}, true).tokens == 0,
+              "the shortest left, not the oldest");
+        // the RAM gate's side: only those worth no more than the incoming one count and leave
+        const uint64_t worth = mixed.worth_of(8);   // (age 10 since the eviction, so 42: the one of 30 only)
+        check(mixed.evictable_bytes(worth) == (run(3, 30)).bytes() && mixed.cheapest_evictable_bytes(worth) == (run(3, 30)).bytes(), "what may leave for 8 tokens");
+        check(mixed.evict_cheapest(worth) && !mixed.evict_cheapest(worth) && mixed.size() == 2, "and no more leaves");
+    }
+    {
+        // evict_cheapest(): the physical-RAM admission gate in generate.cpp frees parked conversations
         // one at a time and re-checks the host's free memory, so this has to be exactly the oldest-first
         // step make_room() takes - same accounting, same counters - and it has to stop at empty.
         ConversationCache cache(4096, 4);
@@ -513,15 +546,15 @@ int main() {
         cache.put(image({9, 8, 7}));
         check(cache.size() == 2 && cache.slots() == 4, "slots() reports the configured limit");
         const size_t both = cache.bytes();
-        check(cache.evict_oldest(), "evict_oldest reports an eviction");
-        check(cache.size() == 1 && cache.evictions() == 1, "evict_oldest drops exactly one, oldest first");
+        check(cache.evict_cheapest(), "evict_cheapest reports an eviction");
+        check(cache.size() == 1 && cache.evictions() == 1, "evict_cheapest drops exactly one, the oldest of equals");
         check(cache.best(a, {}, true).tokens == 0 && cache.best(b, {}, true).tokens == 3,
               "the oldest conversation went, the newest stayed");
-        check(cache.bytes() == both - image({1, 2, 3}).bytes(), "evict_oldest releases the entry's bytes");
-        cache.evict_oldest();
+        check(cache.bytes() == both - image({1, 2, 3}).bytes(), "evict_cheapest releases the entry's bytes");
+        cache.evict_cheapest();
         check(cache.size() == 0 && cache.bytes() == 0, "evicting the last parked conversation empties the cache");
-        check(!cache.evict_oldest(), "the gate's loop can reach an empty cache: false");
-        check(cache.size() == 0 && cache.evictions() == 2, "evict_oldest on an empty cache is a no-op");
+        check(!cache.evict_cheapest(), "the gate's loop can reach an empty cache: false");
+        check(cache.size() == 0 && cache.evictions() == 2, "evict_cheapest on an empty cache is a no-op");
     }
     {   // the RAM gate's eviction skips a conversation that holds a pinned shared prefix, and says so (false)
         ConversationCache cache(1 << 20, 4);
@@ -536,9 +569,9 @@ int main() {
         // #2253: what the RAM gate may count on: everything parked but the pinned conversation
         check(cache.evictable_bytes() == cache.bytes() - pinned_bytes && cache.evictable_bytes() == image({9, 8, 7}).bytes(),
               "#2253: evictable_bytes leaves out the conversation that holds a pinned prefix");
-        check(cache.evict_oldest() && cache.size() == 1, "the oldest unpinned conversation went (the pinned one is older)");
+        check(cache.evict_cheapest() && cache.size() == 1, "the oldest unpinned conversation went (the pinned one is older)");
         check(cache.evictable_bytes() == 0, "#2253: only a pinned one is left: nothing may go");
-        check(!cache.evict_oldest() && cache.size() == 1, "only a pinned one is left: nothing more can go");
+        check(!cache.evict_cheapest() && cache.size() == 1, "only a pinned one is left: nothing more can go");
         // #879: after non-finite logits every parked conversation goes, the pinned one too
         cache.put(image({4, 5, 6}));
         std::vector<ConversationKv> kv(1);
@@ -1156,7 +1189,7 @@ int main() {
         check(c.put(image({1,2,3})) && c.put(image({4,5,6})), "two parked");
         check(c.put(image({7,8,9})) && sunk.size() == 1 && sunk[0].live.ids == std::vector<int32_t>({1,2,3}) &&
               sunk[0].live.gdn == std::vector<uint8_t>(64, 7), "the budget's eviction hands the oldest over whole");
-        check(c.evict_oldest() && sunk.size() == 2 && sunk[1].live.ids == std::vector<int32_t>({4,5,6}),
+        check(c.evict_cheapest() && sunk.size() == 2 && sunk[1].live.ids == std::vector<int32_t>({4,5,6}),
               "the RAM gate's eviction too");
         check(c.size() == 1 && c.evictions() == 2, "the cache keeps its own count as before");
         auto chained = image({7,8,9,10});

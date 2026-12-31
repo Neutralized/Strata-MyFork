@@ -1,4 +1,7 @@
 #include "strata/core/remote_experts.hpp"
+#if defined(STRATA_NANO)
+#include "strata/core/expert_cache.hpp"   // expert_row
+#endif
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 
@@ -159,6 +162,9 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     std::vector<uint8_t> picked(claimed.size(), 0);
     for (const auto& pair : ranked) {
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
+#if defined(STRATA_NANO)
+        if (!strata::core::expert_row(pair.first)) continue;   // NemoChonk-Nano: a dense / no-FFN block has no experts
+#endif
         const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
         if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
             const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
@@ -338,6 +344,9 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         }
         strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+#if defined(STRATA_NANO)
+        L.down_by_neuron = fmt.down_by_neuron;
+#endif
         if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);

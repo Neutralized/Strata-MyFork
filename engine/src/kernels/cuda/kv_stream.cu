@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -61,35 +62,38 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     return r;
 }
 
-// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
-__device__ int block_scan(int v, int* warp_sums, int& total) {
+// How many threads before this one have v set, over the block (RT threads); `total`: how many of all.
+__device__ int block_scan(bool v, int* warp_sums, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    int x = v;
-    for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
-        if (lane >= o) x += y;
-    }
-    if (lane == 31) warp_sums[w] = x;
-    __syncthreads();
-    if (w == 0) {
-        int t = warp_sums[lane];
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
-            if (lane >= o) t += y;
-        }
-        warp_sums[lane] = t;
-    }
-    __syncthreads();
-    total = warp_sums[31];
-    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
-    __syncthreads();
-    return excl;
+    int all;
+    const int before = lanes::lane_count(v, lane, all);
+    if (lane == 0) warp_sums[w] = all;
+    lanes::lds_barrier();
+    const uint32_t t = lanes::lane_scan((uint32_t) warp_sums[lane], lane);   // (the caller's next barrier comes before the next scan)
+    total = (int) lanes::lane_read(t, 31);
+    return before + (w > 0 ? (int) lanes::lane_read(t, w - 1) : 0);
 }
+
+// Step 1 of a resolve for one block id `b`: a hit takes this epoch and its reference bit; a missing block is claimed
+// exactly once (-1 -> -2) into the miss list.  (NemoChonk-Nano: shared by the QSA front end below and the DSA one,
+// resolve_nano_kernel, which differ only in where the block ids come from.)
+__device__ __forceinline__ void resolve_lookup(const KvStreamMap& m, int b, int epoch, int* s_nmiss) {
+    const int sl = m.page_table[b];
+    if (sl >= 0) {
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+        m.miss_block[atomicAdd(s_nmiss, 1)] = b;
+    }
+}
+
+// Steps 2 and 3 of a resolve (after every lookup of the call and a __syncthreads): victims by the clock sweep, the
+// page table re-pointed, the control words.  `s_nmiss` / `s_lookups`: the shared counters step 1 filled.
+__device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const int* s_nmiss, const int* s_lookups);
 
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
-    __shared__ int s_nmiss, s_lookups, s_cut;
-    __shared__ int warp_sums[32];
+    __shared__ int s_nmiss, s_lookups;
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
@@ -102,32 +106,32 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
-            const int sl = m.page_table[b];
-            if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
-            }
+            resolve_lookup(m, b, epoch, &s_nmiss);
         }
     }
     if (lookups > 0) atomicAdd(&s_lookups, lookups);   // (#783, stuchapin909) most threads see none: skip the shared atomic
     __syncthreads();
+    resolve_place(m, epoch, &s_nmiss, &s_lookups);
+}
+
+__device__ __forceinline__ void resolve_place(KvStreamMap m, int epoch, const int* s_nmiss, const int* s_lookups) {
+    __shared__ int s_cut;
+    __shared__ int warp_sums[32];
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = *s_nmiss, n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        int j = hand + (int) threadIdx.x;   // hand < n, and RT <= n (checked by the callers)
+        if (j >= n) j -= n;
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
-        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        if (threadIdx.x == 0) s_cut = RT;   // (read in the step before, in front of its last barrier)
+        const int rank = block_scan(cand, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
-        __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
-        __syncthreads();
+        lanes::lds_barrier();
         const int cut = s_cut;
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
@@ -136,7 +140,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        hand += cut;
+        if (hand >= n) hand -= n;
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
@@ -159,7 +164,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         if (placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
-        c[1] += (unsigned long long) s_lookups;
+        c[1] += (unsigned long long) *s_lookups;
         c[2] += 1ull;
     }
 }
@@ -229,6 +234,75 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
     }
+}
+
+// NemoChonk-Nano DSA (kv_stream_resolve_nano): the same resolve with the DSA attention's ids as the front end.  A page
+// is one cell (the DSA selects single tokens, so a 4-cell page would bring three unselected cells per selected one).
+// Row t of the window reads what k_mqa_attn_mqa16 reads: the ordered top-k row `ids + t * topk` (entries < 0 skipped)
+// when pos + T > topk, else the dense prefix [0, pos + t].  The position comes from pos_d[0] when given (captured
+// windows), else `pos` - the same rule as the attention kernel, so the resolve names exactly the cells it reads.
+// No ascending-id dedupe: with one cell a page every id of a row is its own block; the rows of a window share many,
+// which step 1's -1 -> -2 claim already handles (as for the QSA rows of a verify window).
+__global__ void __launch_bounds__(RT) resolve_nano_kernel(KvStreamMap m, const int32_t* __restrict__ ids, int topk,
+                                                          const int32_t* __restrict__ pos_d, int pos, int T) {
+    __shared__ int s_nmiss, s_lookups;
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
+    lanes::lds_barrier();
+    if (pos_d) pos = pos_d[0];
+    const bool sparse = ids != nullptr && pos + T > topk;
+    int lookups = 0;
+    for (int q = 0; q < T; ++q) {
+        const int width = sparse ? topk : min(pos + q + 1, (int) m.n_blocks);
+        const int32_t* qi = sparse ? ids + (long long) q * topk : nullptr;
+        for (int i = threadIdx.x; i < width; i += RT) {
+            const int b = qi ? qi[i] : i;
+            if (b < 0 || b >= (int) m.n_blocks) continue;   // an empty top-k entry (the attention skips it too)
+            ++lookups;
+            resolve_lookup(m, b, epoch, &s_nmiss);
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+    resolve_place(m, epoch, &s_nmiss, &s_lookups);
+}
+
+// copy_kernel for that resolve, a cell a block: its K and its V row (`n` uint4 each) are requested together, so a block waits for the bus once.
+// 32 threads: a cell's run is 512 B = 32 lanes x 16 B (a QSA block's 4,224 B fill 128 threads), and more blocks keep more PCIe reads in
+// flight for a cold window's thousands of cells.
+__global__ void __launch_bounds__(32) copy_cells_kernel(KvStreamMap m, const uint4* __restrict__ host_k, const uint4* __restrict__ host_v,
+                                                        uint4* __restrict__ slot_k, uint4* __restrict__ slot_v, int n) {
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        for (int i = threadIdx.x; i < n; i += 32) {
+            const uint4 kv = host_k[b * n + i], vv = host_v[b * n + i];
+            slot_k[sl * n + i] = kv;
+            slot_v[sl * n + i] = vv;
+        }
+    }
+}
+
+// kv_stream_warm_nano: (1) every slot evicted (its cell's table entry -1, the slot free), (2) slot i <- cell c0 + i.  Two
+// launches so no cell's new entry is cleared by (1).  The control words stay (epoch, counters); the hand goes to slot w: the
+// free slots past the warmed ones are taken first, then (wrapping) slot 0, the oldest warmed cell.
+__global__ void warm_evict_kernel(KvStreamMap m) {
+    const unsigned n = (unsigned) m.n_slots, st = gridDim.x * blockDim.x;   // (a slot is an int32)
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += st) {
+        const int b = m.slot_block[i];
+        if (b >= 0) m.page_table[b] = -1;
+        m.slot_block[i] = -1;
+        m.slot_stamp[i] = -1;
+        m.slot_ref[i] = 0;
+    }
+}
+__global__ void warm_place_kernel(KvStreamMap m, long long c0, long long w) {
+    const unsigned n = (unsigned) w, st = gridDim.x * blockDim.x;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += st) {
+        m.page_table[c0 + i] = (int32_t) i;
+        m.slot_block[i] = (int32_t) (c0 + i);
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) m.ctl[1] = (int32_t) (w % m.n_slots);   // the free slots first, then the oldest warmed
 }
 
 __global__ void reset_kernel(KvStreamMap m) {
@@ -328,6 +402,44 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
+}
+
+void kv_stream_resolve_nano(const KvStreamMap& m, uint16_t* slot_k, uint16_t* slot_v, const uint16_t* host_k,
+                            const uint16_t* host_v, int row_bf16, const int32_t* ids, int topk, const int32_t* pos_d, int pos,
+                            int T, void* stream) {
+    if (T <= 0) return;
+    // (QSA's check that a block's int8 scale run is a multiple of 16 bytes does not apply: bf16 K and V only)
+    // the distinct cells one call can name: T rows of topk, and never more than the pos + T cells that exist (pos_d calls
+    // are bounded by T x topk only: the host does not know the position)
+    const int64_t most = pos_d ? (int64_t) T * topk : std::min<int64_t>((int64_t) T * topk, (int64_t) pos + T);
+    if (m.n_slots < RT || m.n_slots < most) {
+        std::fprintf(stderr, "kv_stream: %lld DSA slots cannot hold the %lld cells one call can name (and must be >= %d)\n",
+                     (long long) m.n_slots, (long long) most, RT);
+        std::exit(1);
+    }
+    resolve_nano_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, topk, pos_d, pos, T);
+    check("resolve nano");
+    // K and V rows of `row_bf16` values (Nano: 256, 512 B)
+    copy_cells_kernel<<<512, 32, 0, (cudaStream_t) stream>>>(m, reinterpret_cast<const uint4*>(host_k), reinterpret_cast<const uint4*>(host_v),
+                                                             reinterpret_cast<uint4*>(slot_k), reinterpret_cast<uint4*>(slot_v), row_bf16 / 8);
+    check("copy nano");
+}
+
+int64_t kv_stream_warm_nano(const KvStreamMap& m, uint16_t* slot_k, uint16_t* slot_v, const uint16_t* stage_k,
+                            const uint16_t* stage_v, int row_bf16, int64_t end, void* stream) {
+    const int64_t w = std::min<int64_t>(m.n_slots, std::max<int64_t>(end, 0));
+    const cudaStream_t cs = (cudaStream_t) stream;
+    warm_evict_kernel<<<64, 256, 0, cs>>>(m);
+    check("warm evict");
+    if (w <= 0) return 0;
+    const int64_t c0 = end - w;
+    warm_place_kernel<<<64, 256, 0, cs>>>(m, (long long) c0, (long long) w);
+    check("warm place");
+    const size_t row = (size_t) row_bf16 * 2;
+    if (cudaMemcpyAsync(slot_k, stage_k + c0 * row_bf16, (size_t) w * row, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+        cudaMemcpyAsync(slot_v, stage_v + c0 * row_bf16, (size_t) w * row, cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
+        check("warm copy");
+    return w;
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

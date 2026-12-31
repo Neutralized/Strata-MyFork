@@ -57,6 +57,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -421,6 +422,12 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano routes by sigmoid + selection bias (router_sigmoid_bias_topk); a softmax pick here is a wiring bug
+    (void) logits; (void) n_tokens; (void) n_expert; (void) k; (void) ids; (void) weights; (void) stream;
+    std::fprintf(stderr, "router_top10 (softmax) called in a NemoChonk-Nano build: use router_sigmoid_bias_topk\n");
+    std::abort();
+#endif
 #if defined(__HIPCC__)
     {
 #if defined(STRATA_HIP_GFX906)
@@ -491,6 +498,117 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
             std::fprintf(stderr, "router_top10: %s\n", cudaGetErrorString(s));
             std::exit(1);
         }
+    }
+}
+
+// ---- NemoChonk-Nano: sigmoid + selection bias (UP nc_kernels.cu k_moe_router_topk_par:3634-3709, no PDL) ----------
+namespace {
+__device__ __forceinline__ bool nr_isnan(float x) { return (__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u; }
+__device__ __forceinline__ bool nr_isfinite(float x) { return (__float_as_uint(x) & 0x7F800000u) != 0x7F800000u; }
+__device__ __forceinline__ float nr_key(float v) {
+    if (nr_isnan(v)) return -3.402823466e+38f;
+    if (!nr_isfinite(v)) return (__float_as_uint(v) & 0x80000000u) ? -3.402823466e+38f : 3.402823466e+38f;
+    return v;
+}
+__device__ __forceinline__ float nr_sigmoid(float lg) {
+    if (nr_isnan(lg)) return 0.0f;
+    if (!nr_isfinite(lg)) return (__float_as_uint(lg) & 0x80000000u) ? 0.0f : 1.0f;
+    if (lg <= -88.0f) return 0.0f;
+    if (lg >= 88.0f) return 1.0f;
+    const float s = 1.0f / (1.0f + expf(-lg));
+    return nr_isfinite(s) ? s : 0.0f;
+}
+__device__ __forceinline__ bool nr_better(float v_a, int i_a, float v_b, int i_b) {
+    const bool va = (i_a != 0x7FFFFFFF), vb = (i_b != 0x7FFFFFFF);
+    if (va != vb) return va;
+    if (!va) return false;
+    return (v_a > v_b) || (v_a == v_b && i_a < i_b);
+}
+// one 256-thread block per token, 2 experts per thread (E <= 512), 8 warps of 32
+__global__ void __launch_bounds__(256) router_sigmoid_bias_kernel(const float* __restrict__ logits,
+                                                                   const float* __restrict__ biases, int* __restrict__ topk_ids,
+                                                                   float* __restrict__ topk_weights, int E, int K,
+                                                                   float routed_scale, bool bias_in_score_space) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int e0 = tid, e1 = tid + 256;
+    float b0 = (biases && e0 < E) ? biases[e0] : 0.0f;
+    float b1 = (biases && e1 < E) ? biases[e1] : 0.0f;
+    if (nr_isnan(b0)) b0 = 0.0f;
+    if (nr_isnan(b1)) b1 = 0.0f;
+    const float* l_row = logits + (int64_t) t * E;
+    int id0 = (e0 < E) ? e0 : 0x7FFFFFFF;
+    int id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
+    float ky0 = -3.402823466e+38f, sc0 = 0.0f, ky1 = -3.402823466e+38f, sc1 = 0.0f;
+    if (e0 < E) {
+        const float lg = l_row[e0];
+        sc0 = nr_sigmoid(lg);
+        ky0 = nr_key(bias_in_score_space ? (sc0 + b0) : (lg + b0));
+    }
+    if (e1 < E) {
+        const float lg = l_row[e1];
+        sc1 = nr_sigmoid(lg);
+        ky1 = nr_key(bias_in_score_space ? (sc1 + b1) : (lg + b1));
+    }
+    __shared__ float s_val[2][8];
+    __shared__ int s_idx[2][8];
+    __shared__ float s_sc[2][8];
+    __shared__ float s_out_w[16];
+    float sum_w = 0.0f;
+    int* ids = topk_ids + (int64_t) t * K;
+    float* wts = topk_weights + (int64_t) t * K;
+    for (int k = 0; k < K; ++k) {
+        float bv = ky0, bs = sc0;
+        int bi = id0;
+        if (nr_better(ky1, id1, bv, bi)) { bv = ky1; bi = id1; bs = sc1; }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+            if (nr_better(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
+        }
+        const int buf = k & 1;
+        if (lane == 0) { s_val[buf][wid] = bv; s_idx[buf][wid] = bi; s_sc[buf][wid] = bs; }
+        __syncthreads();
+        float wv = s_val[buf][0], ws = s_sc[buf][0];
+        int wi = s_idx[buf][0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float ov = s_val[buf][w];
+            const int oi = s_idx[buf][w];
+            if (nr_better(ov, oi, wv, wi)) { wv = ov; wi = oi; ws = s_sc[buf][w]; }
+        }
+        if (tid == 0) {
+            const bool valid_win = (wi >= 0 && wi < E);
+            ids[k] = valid_win ? wi : 0;
+            const float safe_ws = valid_win ? ws : 0.0f;
+            s_out_w[k] = safe_ws;
+            sum_w += safe_ws;
+        }
+        if (id0 == wi) { id0 = 0x7FFFFFFF; ky0 = -3.402823466e+38f; sc0 = 0.0f; }
+        if (id1 == wi) { id1 = 0x7FFFFFFF; ky1 = -3.402823466e+38f; sc1 = 0.0f; }
+    }
+    if (tid == 0) {
+        const float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+        for (int k = 0; k < K; ++k) wts[k] = s_out_w[k] * inv;
+    }
+}
+}  // namespace
+
+void router_sigmoid_bias_topk(const float* logits, const float* bias, int n_tokens, int n_expert, int k,
+                              float routed_scale, bool bias_in_score_space, int* ids, float* weights, void* stream) {
+    if (n_tokens <= 0) return;
+    if (n_expert < 1 || n_expert > 512 || k < 1 || k > 16 || k > n_expert) {
+        std::fprintf(stderr, "router_sigmoid_bias_topk: %d experts, top %d (512 / 16 at most)\n", n_expert, k);
+        std::exit(1);
+    }
+    router_sigmoid_bias_kernel<<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, bias, ids, weights, n_expert, k,
+                                                                                      routed_scale, bias_in_score_space);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "router_sigmoid_bias_topk launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
     }
 }
 

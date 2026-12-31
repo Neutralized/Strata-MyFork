@@ -1,5 +1,1167 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#if defined(STRATA_NANO)
+// ================================ NEMOCHONK-NANO MTP (WP6) ================================
+//
+// The Nano build keeps MtpDrafter's API and machinery and swaps the draft layer: the Qwen hyper-connection / QSA /
+// fc_embedding head is replaced by the Nano MTP block (nano::mtp_block, bit-exact vs UP run_mtp_batch).
+//
+//   round (graph per T):  inputs from mapped memory (tokens, {a, 0, p + a}, row 0's position) -> token_embd rows (Q8_0 ->
+//                         bf16) -> mtp_block over the T window rows (DSA K/V at p..p+T-1) -> row a's normed h to row 0
+//                         -> Q8_0 output head (the rows below an id and those of the conversation's ids, draft_ids.hpp; else
+//                         the full Tekken vocab, as the steps) -> argmax + its probability -> draft 0 to the mapped
+//                         outputs, its h and token kept on the device for step 1 (mtp_select) -> force token 0
+//   step j (graph per j): its cell from mapped memory -> embedding of the device token -> mtp_block (T = 1) on the
+//                         previous step's h -> head -> draft j (device token feed, no host round trip)
+//   prefill:              the prompt's / an accepted window's cells in chunks (host positions, no head)
+//
+// The routed experts (expert-table row 40) are uploaded whole from the MTP GGUF and run on the WP3a GPU runner (no host
+// sync, graph-capturable), as the Qwen4 drafter kept its 512 experts in VRAM.  The drafter's stream has the highest
+// priority (gfx12 default, STRATA_MTP_HIP_PRIO), the window sizing (min_p / chain_rule / max_drafts) is the Qwen
+// drafter's, and the drafts are greedy (the verify window decides every emitted token: spec output == no-spec output).
+// Not on Nano: --mtp-q4, a draft-vocabulary subset, coupled / probabilistic draft sampling, --batch-mtp fused slots
+// (draft_slots: each slot drafts on its own), the KVA cell floor, KV streaming of the drafter's cache.
+#include "strata/core/draft_ids.hpp"
+#include "strata/core/on_device.hpp"
+#include "strata/core/per_device_flag.hpp"
+#include "strata/core/progress.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/nano/act16.hpp"
+#include "strata/nano/embed_head.hpp"
+#include "strata/kernels/nano_experts.hpp"
+#include "strata/nano/expert_runner_gpu.hpp"
+#include "strata/nano/layer_api.hpp"
+#include "strata/nano/program_hooks.hpp"
+#include "strata/nano/scratch.hpp"
+#include "strata/nano/weights.hpp"
+#include "../nano/nano_joined.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/platform/cpu_relax.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string>
+#include <vector>
+
+namespace strata::core {
+namespace {
+using NClock = std::chrono::steady_clock;
+double nms_since(NClock::time_point t) { return std::chrono::duration<double, std::milli>(NClock::now() - t).count(); }
+double nms_now() { return std::chrono::duration<double, std::milli>(NClock::now().time_since_epoch()).count(); }
+
+// rows per prompt chunk of the drafter's own prefill (STRATA_NANO_MTP_PF_T, 8..2048; its scratch is sized at load, before
+// the expert cache plan, so a larger value takes cache slots, not the reserve)
+int nano_pf_t() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_NANO_MTP_PF_T");
+        const int x = e != nullptr ? std::atoi(e) : 256;
+        return std::clamp(x, 8, 2048);
+    }();
+    return v;
+}
+constexpr int64_t kNanoH = strata::nano::kHidden;  // 3072
+constexpr size_t kNanoRowBytes = (size_t) kNanoH * 2;   // one bf16 h row
+constexpr int kNanoMaxSteps = 16;                  // mapped position slots (>= kVerifyNarrowT)
+
+// STRATA_MTP_CATCHUP_ALL=1: the round catches up every window row (rejected rows included), as the Qwen drafter's #783
+bool nano_catchup_all() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_NANO_MTP_GRAPHS=0: run the round and the steps eagerly instead of as captured graphs (same kernels, same order)
+bool nano_graphs_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NANO_MTP_GRAPHS");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+// HQ: STRATA_NANO_DRAFT_HEAD=q4_0 (default, unset) | q5_0 - the drafts read a Q4_0 / Q5_0 copy of the output head made at
+// load from its Q8_0 rows (VRAM taken before the expert cache is sized); 0 / q8_0: the trunk's Q8_0 head (e1 behaviour)
+int nano_draft_head_type() {
+    static const int t = [] {
+        const char* v = std::getenv("STRATA_NANO_DRAFT_HEAD");
+        if (v == nullptr || v[0] == 0) return 2;
+        const std::string s(v);
+        if (s == "q4_0" || s == "Q4_0" || s == "4") return 2;
+        if (s == "q5_0" || s == "Q5_0" || s == "5") return 6;
+        if (s != "0" && s != "q8_0" && s != "Q8_0") {
+            std::fprintf(stderr, "strata mtp (nano): STRATA_NANO_DRAFT_HEAD=%s unknown (q4_0, q5_0, q8_0): the default Q4_0 copy\n", v);
+            return 2;
+        }
+        return 0;
+    }();
+    return t;
+}
+
+uint16_t nano_f32_to_bf16(float f) {   // round to nearest even (as __float2bfloat16)
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((b >> 16) | 0x40u);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (uint16_t) (b >> 16);
+}
+
+bool nano_mapped(size_t bytes, void** h, void** d) {
+    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { *h = nullptr; (void) cudaGetLastError(); return false; }
+    std::memset(*h, 0, bytes);
+    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+}
+}  // namespace
+
+struct MtpDrafter::NanoMtp {
+    const strata::nano::ModelWeights* w = nullptr;
+    const strata::nano::LayerWeights* lw = nullptr;   ///< the MTP block (blk.40)
+    const strata::nano::HeadWeights* head = nullptr;
+    strata::nano::Scratch scratch{};
+    bool scratch_ok = false;
+    int rows = 0;                                     ///< the most rows a round catches up: the scratch's, the runner's
+    int kv_rows = 0;                                  ///< the most rows a piece of prefill() holds (K, V and the indexer's keys only)
+    // routed experts: row 40's ffn_up_exps | ffn_down_exps (the GGUF's bytes, MXFP4 or Q2_0, expert-major) in one device block
+    uint8_t* experts = nullptr;
+    uint64_t up_bytes = 0, down_bytes = 0;
+    bool own_experts = true;
+    strata::nano::GpuExpertTable table{};
+    strata::nano::GpuExpertRunner* runner = nullptr;
+    strata::nano::ExpertRunner er{};
+    void* experts_host = nullptr;                     ///< the prompt room's pinned snapshot (experts_lend)
+    bool experts_host_registered = false;
+    // token_embd Q8_0 rows readable from this device: the trunk's device copy, or a registered host copy
+    const uint8_t* embd = nullptr;
+    size_t embd_row = 0;
+    uint8_t* embd_host = nullptr;                     ///< owned host copy (registered, mapped), or nullptr
+    uint8_t* embd_dev = nullptr;                      ///< owned device copy (fallback), or nullptr
+    bool own_embd = true;
+    // the block's own DSA cache
+    strata::nano::DsaStateRef dsa{};
+    void* dsa_block = nullptr;
+    // device buffers
+    int32_t* tok = nullptr;     ///< [rows] the rows' tokens (round / step: row 0 = the device token feed)
+    int32_t* pos = nullptr;     ///< [1] the position of row 0 (mtp_block's device position)
+    int32_t* row = nullptr;     ///< [3] {a, 0, p + a}
+    int32_t* ids = nullptr;     ///< [1] the head's argmax
+    float* prob = nullptr;      ///< [1] its probability
+    uint16_t* emb = nullptr;    ///< [kv_rows][3072] of 16 bits: a picture's rows of a prompt's piece, each at its place
+    uint16_t* hwin = nullptr;   ///< [rows][3072] the round's input rows (staged from the verifier's h)
+    uint16_t* hout = nullptr;   ///< [rows][3072] row 0: the block's normed output h (a round's: of its row a), the next step's input
+    float* logits = nullptr;    ///< [1][kVocab]; behind a round with the short head by its slots, not by id
+    // HQ (STRATA_NANO_DRAFT_HEAD): the drafts' own lower-bit head copy on this card (nullptr: the trunk's Q8_0 head)
+    const void* dhead = nullptr;
+    int dhead_type = 0;
+    void* amax = nullptr;       ///< argmax_rows scratch
+    void* top = nullptr;        ///< row_top_prob_split scratch
+    // the round's short head: the host's list, its image on the card {count, 0, 0, 0, ids}, a round's new ids (mapped)
+    bool short_fits = false;    ///< this drafter has the buffers
+    bool short_on = false;      ///< the request gave its ids
+    bool decoding = false;      ///< a round has run since: prefill() rows are accepted tokens, not the prompt's
+    DraftIds listed;
+    int32_t* list = nullptr;
+    int32_t *h_new = nullptr, *m_new = nullptr;
+    cudaGraphExec_t short_exec[16] = {};
+    bool graph_bad_short[16] = {};
+    int32_t* pf_tok = nullptr;  ///< device tokens of a prefill call
+    int64_t pf_cap = 0;
+    // mapped: [0] the round's p, [j] step j's cell (1..max_t-2)
+    int32_t *h_pos = nullptr, *m_pos = nullptr;
+    bool graph_bad_round[16] = {}, graph_bad_step[16] = {};
+    std::vector<void*> dev, host;
+};
+
+namespace {
+const char* kNanoNotOnNano = "mtp (nano): not available for the NemoChonk-Nano drafter";
+}
+
+void MtpDrafter::nano_free() {
+    NanoMtp* n = nano_;
+    if (n == nullptr) return;
+    nano_ = nullptr;
+    const OnDevice on_device(device_);
+    if (cs_ != nullptr) (void) cudaStreamSynchronize(cs_);
+    for (cudaGraphExec_t e : n->short_exec) if (e) cudaGraphExecDestroy(e);
+    if (n->runner != nullptr) strata::nano::gpu_expert_runner_destroy(n->runner);
+    if (n->scratch_ok) strata::nano::scratch_destroy(n->scratch);
+    if (n->own_experts && n->experts != nullptr) cudaFree(n->experts);
+    if (n->experts_host != nullptr) {
+        if (n->experts_host_registered) (void) cudaHostUnregister(n->experts_host);
+        ::operator delete(n->experts_host, std::align_val_t(4096));
+    }
+    if (n->own_embd && n->embd_host != nullptr) {
+        (void) cudaHostUnregister(n->embd_host);
+        ::operator delete(n->embd_host, std::align_val_t(4096));
+    }
+    if (n->own_embd && n->embd_dev != nullptr) cudaFree(n->embd_dev);
+    if (n->dsa_block != nullptr) cudaFree(n->dsa_block);
+    st_ = QsaState{};
+    if (n->pf_tok != nullptr) cudaFree(n->pf_tok);
+    for (void* p : n->dev) cudaFree(p);
+    for (void* p : n->host) cudaFreeHost(p);
+    (void) cudaGetLastError();
+    delete n;
+    experts_ = nullptr;
+}
+
+MtpDrafter::~MtpDrafter() {
+    nano_free();
+    const OnDevice on_device(device_);
+    for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
+    for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
+    if (ev_chain_) cudaEventDestroy(ev_chain_);
+    for (cudaEvent_t& e : ev_step_) if (e) cudaEventDestroy(e);
+    for (void* p : {(void*) h_tok_, (void*) h_out_, (void*) h_prob_, (void*) h_row_, (void*) h_force_})
+        if (p) cudaFreeHost(p);
+    if (cs_) cudaStreamDestroy(cs_);
+    (void) cudaGetLastError();
+}
+
+bool MtpDrafter::nano_shares_head() { return strata::nano::head_planes_wanted() && nano_draft_head_type() == 2; }
+
+int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
+    // row 40's experts (2 x 512 x 4096 x 768: MXFP4 1632 MiB, Q2_0 864 MiB), the DSA cache (1280 B a cell: 320 MiB at 262144),
+    // the scratch, the runner and the head's logits
+    (void) rt_dir;
+    // + the drafts' head copy (STRATA_NANO_DRAFT_HEAD, default Q4_0: 432 MiB), so the split walk prices it; none when they read the trunk's rows
+    const strata::nano::ModelWeights* w = strata::nano::program_weights();
+    const int ht = (w != nullptr ? w->head.output.type == strata::nano::kHeadPlanes : nano_shares_head()) ? 0 : nano_draft_head_type();
+    const int64_t hq_mib = ht == 2 ? ((int64_t) strata::nano::kVocab * (strata::nano::kHidden / 32) * 18 + (1 << 20) - 1) >> 20
+                         : ht == 6 ? ((int64_t) strata::nano::kVocab * (strata::nano::kHidden / 32) * 22 + (1 << 20) - 1) >> 20 : 0;
+    const strata::TensorInfo* up = w != nullptr && w->mtp_file ? w->mtp_file->find("blk." + std::to_string(strata::nano::kLayers) + ".ffn_up_exps.weight") : nullptr;
+    return std::max<int64_t>(base_mib, (up != nullptr && up->type == strata::kernels::kGgufQ2_0 ? 2300 - (1632 - 864) : 2300) + hq_mib);
+}
+
+bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
+                      int64_t window, const MtpDrafter* shared) {
+    using namespace strata::nano;
+    (void) window;
+    nano_free();
+    g_ = &g;
+    ss_ = &ss;
+    rt_dir_ = rt_dir;
+    window_ = 0;   // DSA: the block attends to every cell (its indexer selects past 2048)
+    n_vocab_ = kVocab;
+    max_t_ = std::clamp(max_t, 2, strata::kernels::kVerifyNarrowT);
+    owns_weights_ = shared == nullptr;
+    const ModelWeights* w = program_weights();
+    if (w == nullptr || !w->has_mtp) {
+        err = "mtp (nano): the MTP block is not loaded (give its GGUF with --mtp; the engine start loads it with the trunk)";
+        return false;
+    }
+    if (cudaGetDevice(&device_) != cudaSuccess) { err = "mtp (nano): no current device"; return false; }
+    if (w->devices[w->mtp.device] != device_ || w->devices[w->head.device] != device_) {
+        err = "mtp (nano): the drafter runs on the card that holds the MTP block and the head (CUDA" +
+              std::to_string(w->devices[w->mtp.device]) + "), not CUDA" + std::to_string(device_);
+        return false;
+    }
+    if (ss.nano.cells <= 0) { err = "mtp (nano): the session has no cells"; return false; }
+    if (shared != nullptr && (shared->nano_ == nullptr || shared->device_ != device_)) {
+        err = "mtp (nano): a shared drafter must be loaded first, on the same card";
+        return false;
+    }
+    const NClock::time_point t0 = NClock::now();
+    NanoMtp* n = new NanoMtp;
+    nano_ = n;
+    n->w = w;
+    n->lw = &w->mtp;
+    n->head = &w->head;
+    // a round catches up a window at most; a chain's further steps (up to max_t_ - 1 outputs) are one row each
+    n->rows = nano_window_ > 0 ? std::min(nano_window_, max_t_) : max_t_;
+    n->kv_rows = std::max(n->rows, nano_chunk_ > 0 ? (int) std::min<int64_t>(nano_pf_t(), nano_chunk_) : nano_pf_t());
+    const int64_t cells = ss.nano.cells;
+    auto dev = [&](size_t bytes, void** p) {
+        if (cudaMalloc(p, bytes) != cudaSuccess) { *p = nullptr; (void) cudaGetLastError(); return false; }
+        n->dev.push_back(*p);
+        vram_ += bytes;
+        return true;
+    };
+    auto fail = [&](const std::string& e) { err = e; nano_free(); return false; };
+
+    // ---- the stream: the highest priority on gfx12 (the Qwen4 drafter's rule: its round does not queue behind the
+    // verifier's commit), STRATA_MTP_HIP_PRIO=0/1 forces it
+    if (cs_ == nullptr) {
+        bool prio = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        {
+            static strata::core::PerDeviceFlag<> gfx12_dev;
+            const char* prio_env = std::getenv("STRATA_MTP_HIP_PRIO");
+            const bool hip_prio = (prio_env != nullptr && *prio_env != 0)
+                ? std::atoi(prio_env) != 0
+                : gfx12_dev.get(device_, [](int d) {
+                      cudaDeviceProp prop{};
+                      return cudaGetDeviceProperties(&prop, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
+                  });
+            int lo = 0, hi = 0;
+            if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
+                prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
+            (void) cudaGetLastError();
+        }
+#elif !defined(STRATA_GPU_METAL)
+        {
+            static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
+            int lo = 0, hi = 0;
+            if (hi_prio && cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess)
+                prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi) == cudaSuccess;
+            (void) cudaGetLastError();
+        }
+#endif
+        if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { cs_ = nullptr; return fail("mtp (nano): stream"); }
+    }
+
+    // ---- the routed experts: row 40 resident on this card (shared drafters use the owner's)
+    if (shared != nullptr) {
+        n->own_experts = false;
+        n->experts = shared->nano_->experts;
+        n->up_bytes = shared->nano_->up_bytes;
+        n->down_bytes = shared->nano_->down_bytes;
+        n->table = shared->nano_->table;
+    } else {
+        const strata::GgufModel* mf = w->mtp_file.get();
+        if (mf == nullptr) return fail("mtp (nano): the MTP GGUF is not open");
+        const std::string bp = "blk." + std::to_string(kLayers);
+        size_t su = 0, sd = 0;
+        const strata::TensorInfo* tu = mf->find(bp + ".ffn_up_exps.weight", &su);
+        const strata::TensorInfo* td = mf->find(bp + ".ffn_down_exps.weight", &sd);
+        if (tu == nullptr || td == nullptr || tu->type != td->type || (tu->type != kGgufMxfp4 && tu->type != strata::kernels::kGgufQ2_0))
+            return fail("mtp (nano): " + bp + ".ffn_up_exps / ffn_down_exps (both MXFP4 or both Q2_0) missing in the MTP GGUF");
+        const bool q2 = tu->type == strata::kernels::kGgufQ2_0;
+        const auto row_bytes = q2 ? &strata::kernels::q2_row_bytes : &strata::kernels::mxfp4_row_bytes;
+        n->up_bytes = strata::tensor_payload_bytes(*tu);
+        n->down_bytes = strata::tensor_payload_bytes(*td);
+        const uint64_t want_up = (uint64_t) kExperts * kExpertFF * row_bytes(kLatent);
+        const uint64_t want_down = (uint64_t) kExperts * kLatent * row_bytes(kExpertFF);
+        if (n->up_bytes != want_up || n->down_bytes != want_down)
+            return fail("mtp (nano): the MTP experts' sizes are not 512 x [4096 x 768] / [768 x 4096]");
+        if (cudaMalloc((void**) &n->experts, n->up_bytes + n->down_bytes) != cudaSuccess) {
+            n->experts = nullptr;
+            (void) cudaGetLastError();
+            return fail("mtp (nano): the MTP block's 512 experts (" + std::to_string((n->up_bytes + n->down_bytes) >> 20) +
+                        " MiB) do not fit on CUDA" + std::to_string(device_));
+        }
+        vram_ += n->up_bytes + n->down_bytes;
+        if (cudaMemcpy(n->experts, mf->shard(su).tensor_data(*tu), n->up_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(n->experts + n->up_bytes, mf->shard(sd).tensor_data(*td), n->down_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("mtp (nano): uploading the MTP experts failed");
+        n->table.q2[kMoeLayers] = q2;
+        n->table.up[kMoeLayers] = n->experts;
+        n->table.down[kMoeLayers] = n->experts + n->up_bytes;
+    }
+    experts_ = n->experts;
+    n->runner = gpu_expert_runner_create(n->table, n->rows, err);
+    if (n->runner == nullptr) return fail("mtp (nano): " + err);
+    vram_ += gpu_expert_runner_scratch_bytes(n->rows);
+    n->er = gpu_expert_runner(n->runner);
+
+    // ---- token_embd rows this card can read (a draft step embeds the token it just picked, on the device)
+    n->embd_row = w->embd.row_bytes;
+    if (n->embd_row != kTokenRowBytes) return fail("mtp (nano): token_embd is not Q8_0 [262144 x 3072]");
+    if (shared != nullptr) {
+        n->own_embd = false;
+        n->embd = shared->nano_->embd;
+    } else if (w->embd.dev.d != nullptr && w->devices[w->embd.device] == device_) {
+        n->embd = w->embd.dev.d;   // one card: the trunk's own device copy
+    } else {
+        // another card holds the trunk's copy (no peer access): a pinned, mapped host copy, read row by row over PCIe
+        // (3,264 bytes a token); STRATA_NANO_MTP_EMBD_VRAM=1 (or a refused pin) copies it into this card's VRAM instead
+        const size_t bytes = (size_t) kVocab * n->embd_row;
+        if (w->embd.host == nullptr) return fail("mtp (nano): the token_embd rows are not mapped");
+        const char* ev = std::getenv("STRATA_NANO_MTP_EMBD_VRAM");
+        const bool vram = ev != nullptr && ev[0] == '1';
+        if (!vram) {
+            n->embd_host = static_cast<uint8_t*>(::operator new(bytes, std::align_val_t(4096), std::nothrow));
+            if (n->embd_host != nullptr) {
+                std::memcpy(n->embd_host, w->embd.host, bytes);
+                void* dptr = nullptr;
+                if (cudaHostRegister(n->embd_host, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dptr, n->embd_host, 0) == cudaSuccess) {
+                    n->embd = static_cast<const uint8_t*>(dptr);
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(n->embd_host);
+                    (void) cudaGetLastError();
+                    ::operator delete(n->embd_host, std::align_val_t(4096));
+                    n->embd_host = nullptr;
+                }
+            }
+        }
+        if (n->embd == nullptr) {
+            if (cudaMalloc((void**) &n->embd_dev, bytes) != cudaSuccess) { n->embd_dev = nullptr; (void) cudaGetLastError(); return fail("mtp (nano): no room for the token_embd rows"); }
+            if (cudaMemcpy(n->embd_dev, w->embd.host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return fail("mtp (nano): token_embd upload failed");
+            vram_ += bytes;
+            n->embd = n->embd_dev;
+        }
+    }
+
+    // ---- the DSA cache, the scratch, the buffers
+    {
+        const size_t kb = (size_t) cells * kDsaState.k_bf16_per_token * 2, vb = (size_t) cells * kDsaState.v_bf16_per_token * 2,
+                     ib = (size_t) cells * kDsaState.idx_bf16_per_token * 2;
+        if (cudaMalloc(&n->dsa_block, kb + vb + ib) != cudaSuccess) {
+            n->dsa_block = nullptr;
+            (void) cudaGetLastError();
+            return fail("mtp (nano): the draft block's DSA cache (" + std::to_string((kb + vb + ib) >> 20) + " MiB) does not fit");
+        }
+        (void) cudaMemsetAsync(n->dsa_block, 0, kb + vb + ib, cs_);
+        vram_ += kb + vb + ib;
+        uint8_t* b = static_cast<uint8_t*>(n->dsa_block);
+        n->dsa.k = reinterpret_cast<uint16_t*>(b);
+        n->dsa.v = reinterpret_cast<uint16_t*>(b + kb);
+        n->dsa.idx_k = reinterpret_cast<uint16_t*>(b + kb + vb);
+        n->dsa.capacity = cells;
+        st_ = nano_dsa_kv_view(n->dsa);   // kv_state(): what a parked conversation saves of the drafter
+    }
+    // (its large buffer sized for this block's own weights, not for the trunk's; STRATA_NANO_TIGHT_BUFFERS=0: kv_rows everywhere)
+    if (!scratch_create(n->scratch, tight_buffers() ? n->rows : n->kv_rows, cells, err, nullptr, widest_q8_weight(*n->lw), n->kv_rows)) return fail("mtp (nano): " + err);
+    n->scratch_ok = true;
+    vram_ += n->scratch.bytes;
+    const size_t R = (size_t) n->kv_rows, MT = (size_t) n->rows;
+    const uint64_t ab = strata::kernels::argmax_rows_scratch_bytes(1), tb = std::max<uint64_t>(strata::kernels::row_top_prob_scratch_bytes(1), 16);
+    bool ok = dev(MT * 4, (void**) &n->tok) && dev(16, (void**) &n->pos) && dev(16, (void**) &n->row) && dev(16, (void**) &n->ids) &&
+              dev(16, (void**) &n->prob) && dev(R * kNanoRowBytes, (void**) &n->emb) &&
+              dev(MT * kNanoRowBytes, (void**) &n->hwin) &&
+              dev(MT * kNanoRowBytes, (void**) &n->hout) && dev((size_t) kVocab * 4, (void**) &n->logits) && dev(ab, &n->amax) && dev(tb, &n->top);
+    if (ok) ok = cudaMemsetAsync(n->amax, 0, ab, cs_) == cudaSuccess && cudaMemsetAsync(n->top, 0, tb, cs_) == cudaSuccess && cudaMemsetAsync(n->hwin, 0, MT * kNanoRowBytes, cs_) == cudaSuccess &&
+                 cudaMemsetAsync(n->tok, 0, MT * 4, cs_) == cudaSuccess;
+    if (!ok) return fail("mtp (nano): out of memory for the drafter's buffers");
+    head_logits_ = n->logits;
+    // ---- HQ: the drafts' lower-bit head copy (STRATA_NANO_DRAFT_HEAD; shared drafters read the owner's)
+    if (shared != nullptr) {
+        n->dhead = shared->nano_->dhead;
+        n->dhead_type = shared->nano_->dhead_type;
+    } else if (n->head->output.type == strata::nano::kHeadPlanes) {   // the upper half of the trunk's own rows
+        n->dhead = n->head->output.d;
+        n->dhead_type = 2;
+        if (cudaMemsetAsync(n->hout, 0, MT * kNanoRowBytes, cs_) != cudaSuccess) return fail("mtp (nano): clearing the drafter's buffers failed");
+    } else if (const int ht = nano_draft_head_type(); ht != 0) {
+        // any failure here falls back to the trunk's Q8_0 head (the engine starts; only the drafts' speed differs)
+        const char* hname = ht == 2 ? "Q4_0" : "Q5_0";
+        const size_t hb = draft_head_bytes(*n->head, ht);
+        void* p = nullptr;
+        std::string why;
+        if (cudaMemsetAsync(n->hout, 0, MT * kNanoRowBytes, cs_) != cudaSuccess) return fail("mtp (nano): clearing the drafter's buffers failed");   // finite rows for the trial read
+        const char* ft = std::getenv("STRATA_NANO_DRAFT_HEAD_FAILTEST");   // test only: =1 the allocation fails, =2 the make fails
+        if (hb == 0) why = "the head's shape does not take this type";
+        else if ((ft != nullptr && ft[0] == '1') || cudaMalloc(&p, hb) != cudaSuccess) {
+            p = nullptr;
+            why = "the " + std::to_string(hb >> 20) + " MiB copy did not fit on CUDA" + std::to_string(device_);
+        } else {
+            std::string me;
+            if (ft != nullptr && ft[0] == '2') why = "made to fail (STRATA_NANO_DRAFT_HEAD_FAILTEST=2)";
+            else if (!draft_head_make(cs_, *n->head, ht, p, me)) why = me;
+            else if (cudaStreamSynchronize(cs_) != cudaSuccess) why = "making the copy failed on the device";
+            else if (!draft_head_logits(cs_, n->scratch, *n->head, p, ht, n->hout, 1, n->logits, me)) why = me;   // one trial read (hout zeroed)
+            else if (cudaStreamSynchronize(cs_) != cudaSuccess) why = "a trial read of the copy failed on the device";
+        }
+        if (!why.empty()) {
+            if (p != nullptr) cudaFree(p);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata mtp (nano): drafter head Q8_0 (the %s copy did not fit / failed: %s)\n", hname, why.c_str());
+        } else {
+            n->dev.push_back(p);
+            vram_ += hb;
+            n->dhead = p;
+            n->dhead_type = ht;
+        }
+    }
+    if (n->dhead != nullptr && shared == nullptr) {
+        const int ht = n->dhead_type;
+        if (const char* bv = std::getenv("STRATA_NANO_DRAFT_HEAD_BENCH"); bv != nullptr && bv[0] == '1') {
+            // measurement only: one head read (T = 1) on the trunk's Q8_0 head and on the copy, 50 each, idle card
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            float ms_q8 = -1.0f, ms_dh = -1.0f;
+            if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+                std::string be;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int it = 0; it < 55; ++it) {
+                        if (it == 5) cudaEventRecord(e0, cs_);
+                        if (pass == 0) (void) head_logits(cs_, n->scratch, *n->head, n->hout, nullptr, 1, n->logits, be);
+                        else (void) draft_head_logits(cs_, n->scratch, *n->head, n->dhead, n->dhead_type, n->hout, 1, n->logits, be);
+                    }
+                    cudaEventRecord(e1, cs_);
+                    cudaEventSynchronize(e1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    (pass == 0 ? ms_q8 : ms_dh) = ms / 50.0f;
+                }
+            }
+            if (e0) cudaEventDestroy(e0);
+            if (e1) cudaEventDestroy(e1);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata mtp (nano): DRAFT_HEAD_BENCH head read per draft step (T=1, idle card): Q8_0 %.3f ms, %s %.3f ms\n",
+                         ms_q8, n->dhead == n->head->output.d ? "upper half" : ht == 2 ? "Q4_0" : "Q5_0", ms_dh);
+        }
+    }
+
+    std::fprintf(stderr, "strata mtp (nano): drafter head %s, %.0f MiB read per draft step (STRATA_NANO_DRAFT_HEAD; trunk head Q8_0 %.0f MiB)%s\n",
+                 n->dhead == nullptr ? "Q8_0 (the trunk's)" : n->dhead == n->head->output.d ? "= the upper half of the trunk's" : n->dhead_type == 2 ? "Q4_0 copy" : "Q5_0 copy",
+                 (double) (n->dhead == nullptr ? n->head->output.bytes() : draft_head_bytes(*n->head, n->dhead_type)) / 1048576.0,
+                 (double) n->head->output.bytes() / 1048576.0, n->dhead != nullptr && shared != nullptr ? " (shared)" : "");
+    // mapped staging (the Qwen drafter's names): tokens, outputs, probabilities, {a, 0, p + a}, forced tokens, positions
+    auto mp = [&](size_t bytes, void** h, void** d) {
+        if (*h != nullptr) return true;   // a reload keeps them
+        return nano_mapped(bytes, h, d);
+    };
+    void* dummy = nullptr;
+    ok = mp((size_t) max_t_ * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) && mp(64 * 4, (void**) &h_out_, (void**) &m_out_) &&
+         mp(64 * 4, (void**) &h_prob_, (void**) &m_prob_) && mp(64, (void**) &h_row_, (void**) &m_row_) &&
+         mp(16 * 4, (void**) &h_force_, (void**) &m_force_) && nano_mapped(kNanoMaxSteps * 4, (void**) &n->h_pos, (void**) &n->m_pos);
+    (void) dummy;
+    if (!ok) return fail("mtp (nano): mapped staging failed");
+    n->host.push_back(n->h_pos);
+    for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    // ---- the short head of the rounds: only on the upper half of the trunk's rows, one conversation a drafter (slot drafters: the whole head)
+    if (shared == nullptr && n->head->output.type == kHeadPlanes && draft_head_act(n->scratch, *n->head) != nullptr && DraftIds::fits(n_vocab_)) {
+        if (dev((size_t) (DraftIds::kHead + DraftIds::kRoom) * 4, (void**) &n->list)) {
+            if (nano_mapped(DraftIds::kMessage * 4, (void**) &n->h_new, (void**) &n->m_new) &&
+                cudaMemsetAsync(n->list, 0, DraftIds::kHead * 4, cs_) == cudaSuccess) {
+                n->listed.init(n_vocab_);
+                n->short_fits = true;
+            }
+            if (n->h_new != nullptr) n->host.push_back(n->h_new);
+        }
+        (void) cudaGetLastError();
+        if (n->short_fits) std::fprintf(stderr, "strata mtp (nano): a round's first draft reads the head's rows below %d and up to %d more, of the conversation's ids\n", DraftIds::kFirst, DraftIds::kRoom);
+        else std::fprintf(stderr, "strata mtp (nano): no memory for the list of the conversation's ids: every draft reads the whole head\n");
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return fail("mtp (nano): load failed on the device");
+    std::fprintf(stderr, "strata mtp (nano): draft block loaded on CUDA%d, %.0f MiB of VRAM (experts %.0f%s%s, DSA cache %lld cells), "
+                         "token_embd %s, %d-row windows, prompt pieces of %d rows, %s, %.2f s\n",
+                 device_, (double) vram_ / 1048576.0, (double) (n->up_bytes + n->down_bytes) / 1048576.0,
+                 n->table.q2[strata::nano::kMoeLayers] ? " Q2_0" : "", n->own_experts ? "" : " shared", (long long) cells,
+                 n->embd_host ? "pinned host copy" : n->embd_dev ? "VRAM copy" : n->own_embd ? "trunk's device copy" : "shared",
+                 n->rows, n->kv_rows, nano_graphs_env() ? "graphs" : "eager (STRATA_NANO_MTP_GRAPHS=0)", nms_since(t0) / 1000.0);
+    return true;
+}
+
+bool MtpDrafter::top2_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
+    return on;
+}
+
+const float* MtpDrafter::f32(const char*) const { return nullptr; }       // (the Qwen head's tensors: none on Nano, so
+const uint16_t* MtpDrafter::bf16(const char*) const { return nullptr; }   //  Prefill::draft_kv declines and the drafter's
+const void* MtpDrafter::q8(const char*) const { return nullptr; }         //  own prefill() runs)
+
+uint64_t MtpDrafter::experts_bytes() const {
+    if (!owns_weights_ || nano_ == nullptr || !nano_->own_experts) return 0;
+    return nano_->up_bytes + nano_->down_bytes;
+}
+
+bool MtpDrafter::experts_lend(std::string& err) {
+    NanoMtp* n = nano_;
+    const uint64_t bytes = experts_bytes();
+    if (n == nullptr || bytes == 0) { err = "mtp (nano): no experts of this drafter's to lend"; return false; }
+    if (experts_lent_) return true;
+    const OnDevice on_device(device_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp (nano): its stream failed"; return false; }
+    if (n->experts_host == nullptr) {   // taken once: the experts never change
+        n->experts_host = ::operator new(bytes, std::align_val_t(4096), std::nothrow);
+        if (n->experts_host == nullptr) { err = "mtp (nano): no host memory for the experts' snapshot"; return false; }
+        n->experts_host_registered = cudaHostRegister(n->experts_host, bytes, cudaHostRegisterPortable) == cudaSuccess;
+        (void) cudaGetLastError();
+        if (cudaMemcpy(n->experts_host, n->experts, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "mtp (nano): the experts' snapshot failed";
+            return false;
+        }
+    }
+    experts_lent_ = true;
+    return true;
+}
+
+bool MtpDrafter::experts_reclaim(std::string& err) {
+    NanoMtp* n = nano_;
+    if (!experts_lent_) return true;
+    if (n == nullptr || n->experts_host == nullptr) { err = "mtp (nano): no snapshot to reclaim"; return false; }
+    const OnDevice on_device(device_);
+    if (cudaMemcpy(n->experts, n->experts_host, n->up_bytes + n->down_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "mtp (nano): reclaiming the experts failed";
+        return false;
+    }
+    experts_lent_ = false;
+    return true;
+}
+
+uint64_t MtpDrafter::bind_bytes(uint64_t, int64_t) const { return 0; }   // load() holds the head's logits already
+
+bool MtpDrafter::draft_head_view(const NativeHead*, const std::string&, DraftHeadView&) const { return false; }
+
+void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams&) {}   // greedy drafts (no coupled mode on Nano)
+void MtpDrafter::set_draft_history(const int32_t*, int64_t, int32_t) {}
+
+bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
+                      const MtpDrafter* shared) {
+    (void) wt; (void) head; (void) shared;
+    if (nano_ == nullptr) { err = "mtp (nano): bind before load"; return false; }
+    if (window_R == nullptr) {
+        err = "mtp (nano): the verifier gives no final h rows (Verifier::final_R_all must point at the last stage's normed "
+              "h, bf16 [T][3072])";
+        return false;
+    }
+    window_R_ = window_R;
+    return true;
+}
+
+void MtpDrafter::kv_restore(int64_t) {}   // the drafter's DSA cache is all in VRAM (no ring)
+
+// the drafts' head on row 0 of hout: the HQ copy when there is one, else the trunk's Q8_0 head.  act_ready: the block wrote its activations too
+bool MtpDrafter::nano_head(bool act_ready, std::string& err) {
+    NanoMtp* n = nano_;
+    if (n->dhead != nullptr)
+        return strata::nano::draft_head_logits(cs_, n->scratch, *n->head, n->dhead, n->dhead_type, n->hout, 1, n->logits, err, act_ready);
+    return strata::nano::head_logits(cs_, n->scratch, *n->head, n->hout, nullptr, 1, n->logits, err);
+}
+
+// The round for T window rows: rows p..p+T-1 through the block (their DSA cells), row a's output h -> draft 0.
+bool MtpDrafter::nano_enqueue_round(int T, bool short_head, std::string& err) {
+    using namespace strata::kernels;
+    NanoMtp* n = nano_;
+    const MappedCopy in[3] = {{n->tok, m_tok_, T}, {n->row, m_row_, 3}, {n->pos, n->m_pos, 1}};
+    int32_t* const list = short_head ? n->list + DraftIds::kHead : nullptr;
+    if (short_head) strata::nano::nk::nano_round_inputs(in, 3, n->m_new, DraftIds::kMessage, list, n->list, DraftIds::kRoom, cs_);
+    else copy_from_mapped_multi(in, 3, cs_);
+    strata::nano::MtpCtx c;
+    c.stream = cs_;
+    c.w = n->lw;
+    c.scratch = &n->scratch;
+    c.tok_table = n->embd;
+    c.tok = n->tok;
+    c.h_in = n->hwin;
+    c.h_out = n->hout;
+    if (T > 1) {   // row a only, as row 0 (T 1: a is 0).  It is the last one unless the rejected rows are caught up too
+        if (nano_catchup_all() || T > c.kRowwise) c.h_row = n->row;
+        else c.last_pos = n->row + 2;
+    }
+    c.dsa = n->dsa;
+    c.experts = n->er;
+    if (n->dhead != nullptr) c.h_act = strata::nano::draft_head_act(n->scratch, *n->head);
+    if (!strata::nano::mtp_block(c, T, 0, n->pos, err)) return false;
+    if (short_head) {
+        if (!strata::nano::draft_head_short(cs_, n->scratch, *n->head, n->hout, DraftIds::kFirst, list, n->list, DraftIds::kRoom, n->logits, n->ids, n->prob, err,
+                                            c.h_act != nullptr)) return false;
+    } else {
+        if (!nano_head(c.h_act != nullptr, err)) return false;
+        argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
+        row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
+    }
+    // draft 0 out; its token stays for step 1 (row_ + 1 holds 0: row 0 of ids), its h where it is (0 floats to copy)
+    if (force_on_) strata::nano::nk::nano_select_force(n->ids, n->prob, n->tok, m_prob_, m_out_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    else mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, 0, cs_, n->prob, m_prob_);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("mtp (nano): round: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
+// Draft step j: the previous step's h (hout, read by the block's first launch, written by its last) and token (tok[0]) at the cell staged in h_pos[j] -> draft j.
+bool MtpDrafter::nano_enqueue_step(int j, std::string& err) {
+    using namespace strata::kernels;
+    NanoMtp* n = nano_;
+    copy_i32_from_mapped(n->pos, n->m_pos + j, 1, cs_);
+    strata::nano::MtpCtx c;
+    c.stream = cs_;
+    c.w = n->lw;
+    c.scratch = &n->scratch;
+    c.tok_table = n->embd;
+    c.tok = n->tok;
+    c.h_in = n->hout;
+    c.h_out = n->hout;
+    c.dsa = n->dsa;
+    c.experts = n->er;
+    if (n->dhead != nullptr) c.h_act = strata::nano::draft_head_act(n->scratch, *n->head);
+    if (!strata::nano::mtp_block(c, 1, 0, n->pos, err)) return false;
+    if (!nano_head(c.h_act != nullptr, err)) return false;
+    argmax_rows(n->logits, 1, (int) n_vocab_, n->amax, n->ids, cs_);
+    row_top_prob_split(n->logits, 1, (int) n_vocab_, n->ids, n->prob, n->top, cs_);
+    if (force_on_) strata::nano::nk::nano_select_force(n->ids, n->prob, n->tok, m_prob_, m_out_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    else mtp_select(nullptr, 0, n->ids, n->row + 1, nullptr, n->tok, m_out_, j, cs_, n->prob, m_prob_);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("mtp (nano): step: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
+namespace {
+// capture `rec` into `exec`; false (and the eager path from then on) when the capture does not take
+template <typename F>
+bool nano_capture(cudaStream_t cs, cudaGraphExec_t& exec, F&& rec, std::string& err) {
+    if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    std::string e;
+    const bool ok = rec(e);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+    if (!ok || ce != cudaSuccess || graph == nullptr) {
+        if (graph) cudaGraphDestroy(graph);
+        (void) cudaGetLastError();
+        if (!ok) err = e;
+        return false;
+    }
+    const cudaError_t ie = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    cudaGraphDestroy(graph);
+    if (ie != cudaSuccess) { exec = nullptr; (void) cudaGetLastError(); return false; }
+    return true;
+}
+}  // namespace
+
+cudaGraphExec_t MtpDrafter::nano_round_graph(int T, bool short_head) {
+    NanoMtp* n = nano_;
+    cudaGraphExec_t& exec = short_head ? n->short_exec[T] : round_exec_[T];
+    bool& bad = short_head ? n->graph_bad_short[T] : n->graph_bad_round[T];
+    if (!nano_graphs_env() || bad || exec != nullptr) return exec;
+    std::string e;
+    if (!nano_capture(cs_, exec, [&](std::string& ee) { return nano_enqueue_round(T, short_head, ee); }, e)) {
+        bad = true;
+        std::fprintf(stderr, "strata mtp (nano): the round graph for %d rows did not capture%s%s: eager\n", T, e.empty() ? "" : ": ", e.c_str());
+    }
+    return exec;
+}
+
+bool MtpDrafter::nano_launch_round(int T, std::string& err) {
+    const bool short_head = nano_->short_on;
+    nano_->decoding = true;
+    if (const cudaGraphExec_t exec = nano_round_graph(T, short_head); exec != nullptr) {
+        if (cudaGraphLaunch(exec, cs_) != cudaSuccess) { err = std::string("mtp (nano) round: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        return true;
+    }
+    return nano_enqueue_round(T, short_head, err);
+}
+
+void MtpDrafter::begin_request(const int64_t* ids, int64_t n_ids) {
+    NanoMtp* n = nano_;
+    if (n == nullptr || !n->short_fits) return;
+    const OnDevice on_device(device_);
+    n->decoding = false;
+    n->short_on = cudaStreamSynchronize(cs_) == cudaSuccess;   // the last request's copy and rounds are done with the list
+    n->listed.begin(ids, (size_t) std::max<int64_t>(n_ids, 0));
+    const int32_t* image = n->listed.image();
+    // (in the stream, so in front of this request's rounds)
+    n->short_on = n->short_on && cudaMemcpyAsync(n->list, image, n->listed.image_words() * 4, cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+    if (!n->short_on) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata mtp (nano): the conversation's ids did not reach the card: this request's drafts read the whole head\n");
+    }
+}
+
+void MtpDrafter::nano_note(const int32_t* tokens, int64_t n_tokens) {
+    if (!nano_->short_on) return;
+    for (int64_t t = 0; t < n_tokens; ++t) nano_->listed.add(tokens[t]);
+}
+
+bool MtpDrafter::nano_launch_step(int j, std::string& err) {
+    NanoMtp* n = nano_;
+    if (nano_graphs_env() && !n->graph_bad_step[j]) {
+        if (step_exec_[j] == nullptr) {
+            std::string e;
+            if (!nano_capture(cs_, step_exec_[j], [&](std::string& ee) { return nano_enqueue_step(j, ee); }, e)) {
+                n->graph_bad_step[j] = true;
+                std::fprintf(stderr, "strata mtp (nano): the step graph %d did not capture%s%s: eager\n", j,
+                             e.empty() ? "" : ": ", e.c_str());
+            }
+        }
+        if (step_exec_[j] != nullptr) {
+            if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess) { err = std::string("mtp (nano) step: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            return true;
+        }
+    }
+    return nano_enqueue_step(j, err);
+}
+
+bool MtpDrafter::nano_stage_rows(const float* src, int T, std::string& err) {
+    if (src == nullptr) { err = "mtp (nano): no window rows bound"; return false; }
+    const NClock::time_point t = NClock::now();
+    if (cudaMemcpyAsync(nano_->hwin, src, (size_t) T * kNanoRowBytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = "mtp (nano): staging the window's h rows failed";
+        return false;
+    }
+    ms_src += nms_since(t);
+    ++n_src;
+    return true;
+}
+
+uint64_t MtpDrafter::nano_kv_hash(int64_t cells) {
+    NanoMtp* n = nano_;
+    if (n == nullptr || cells <= 0 || cells > n->dsa.capacity) return 0;
+    const OnDevice on_device(device_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) return 0;
+    uint64_t h = 1469598103934665603ull;
+    std::vector<uint8_t> b;
+    const struct { const uint16_t* p; int64_t w; } parts[3] = {{n->dsa.k, strata::nano::kDsaState.k_bf16_per_token},
+                                                                {n->dsa.v, strata::nano::kDsaState.v_bf16_per_token},
+                                                                {n->dsa.idx_k, strata::nano::kDsaState.idx_bf16_per_token}};
+    for (const auto& q : parts) {
+        if (q.p == nullptr) return 0;
+        b.resize((size_t) (cells * q.w * 2));
+        if (cudaMemcpy(b.data(), q.p, b.size(), cudaMemcpyDeviceToHost) != cudaSuccess) return 0;
+        for (uint8_t c : b) { h ^= c; h *= 1099511628211ull; }
+    }
+    return h;
+}
+
+bool MtpDrafter::prepare_prefill(std::string& err) {
+    // the drafter's prompt pass runs eagerly with host positions: nothing to capture; the token records' buffer is sized
+    if (nano_ == nullptr) { err = "mtp (nano): not loaded"; return false; }
+    return reserve_prefill(nano_->kv_rows, err);
+}
+
+bool MtpDrafter::reserve_prefill(int64_t n_rows, std::string& err) {
+    NanoMtp* n = nano_;
+    if (n == nullptr) { err = "mtp (nano): not loaded"; return false; }
+    if (n_rows <= n->pf_cap) return true;
+    const OnDevice on_device(device_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp (nano): its stream failed"; return false; }
+    if (n->pf_tok != nullptr) cudaFree(n->pf_tok);
+    n->pf_tok = nullptr;
+    n->pf_cap = 0;
+    if (cudaMalloc((void**) &n->pf_tok, (size_t) n_rows * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "mtp (nano) prefill: the token records do not fit";
+        return false;
+    }
+    n->pf_cap = n_rows;
+    return true;
+}
+
+bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n_rows, int64_t cell0, std::string& err,
+                         bool sync) {
+    NanoMtp* n = nano_;
+    if (n == nullptr) { err = "mtp (nano): not loaded"; return false; }
+    if (n_rows <= 0) return true;
+    if (R_rows == nullptr) { err = "mtp (nano) prefill: no h rows"; return false; }
+    if (cell0 < 0 || cell0 + n_rows > n->dsa.capacity) { err = "mtp (nano) prefill: cells past the DSA cache"; return false; }
+    const OnDevice on_device(device_);
+    const NClock::time_point t0 = NClock::now();
+    if (n->decoding) nano_note(next_tokens, n_rows);
+    if (!reserve_prefill(n_rows, err)) return false;
+    // a picture's rows in place of its marker tokens' own (row t takes position cell + 1): those tokens go to the card as -1
+    const auto row_at = [&](int64_t t) -> const float* {
+        const int64_t q = cell0 + t + 1;
+        return embd_rows_ != nullptr && q < embd_rows_n_ ? embd_rows_[q] : nullptr;
+    };
+    std::vector<int32_t> marked;
+    if (embd_rows_ != nullptr) {
+        marked.assign(next_tokens, next_tokens + n_rows);
+        for (int64_t t = 0; t < n_rows; ++t) if (row_at(t) != nullptr) marked[(size_t) t] = -1;
+        next_tokens = marked.data();
+    }
+    // (pageable source: the copy returns once the bytes are taken; stream order keeps an earlier async pass's tokens)
+    if (cudaMemcpyAsync(n->pf_tok, next_tokens, (size_t) n_rows * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "mtp (nano) prefill: token upload failed";
+        return false;
+    }
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(R_rows);
+    const int pf_t = n->kv_rows;
+    static const bool tm_env = [] { const char* e = std::getenv("STRATA_NANO_PF_TIMING"); return e != nullptr && e[0] != '0'; }();
+    const bool tm = tm_env && sync;   // FIX D2: the timing syncs would wait for a pass left running (sync false)
+    double ms_emb = 0, ms_blk = 0;
+    for (int64_t c = 0; c < n_rows; c += pf_t) {
+        const int T = (int) std::min<int64_t>(pf_t, n_rows - c);
+        NClock::time_point ta = NClock::now();
+        if (tm) { (void) cudaStreamSynchronize(cs_); ta = NClock::now(); }
+        if (embd_rows_ != nullptr) {
+            std::vector<uint16_t> pic;
+            for (int t = 0; t < T;) {
+                if (row_at(c + t) == nullptr) { ++t; continue; }
+                int e = t;
+                while (e < T && row_at(c + e) != nullptr) ++e;
+                pic.resize((size_t) (e - t) * kNanoH);
+                for (int k = t; k < e; ++k) {
+                    const float* r = row_at(c + k);
+                    uint16_t* o = pic.data() + (size_t) (k - t) * kNanoH;
+                    if (strata::nano::g_act_f16) strata::nano::act16_narrow(r, (size_t) kNanoH, o);
+                    else for (int64_t j = 0; j < kNanoH; ++j) o[j] = nano_f32_to_bf16(r[j]);
+                }
+                // (synchronised: `pic` is this loop's own memory; a prompt with pictures only)
+                if (cudaMemcpyAsync(n->emb + (size_t) t * kNanoH, pic.data(), pic.size() * 2, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                    cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    err = "mtp (nano) prefill: the picture rows' upload failed";
+                    return false;
+                }
+                t = e;
+            }
+        }
+        if (tm) { (void) cudaStreamSynchronize(cs_); ms_emb += nms_since(ta); ta = NClock::now(); }
+        strata::nano::MtpCtx ctx;
+        ctx.stream = cs_;
+        ctx.w = n->lw;
+        ctx.scratch = &n->scratch;
+        ctx.tok_table = n->embd;
+        ctx.tok = n->pf_tok + c;
+        ctx.emb = n->emb;
+        ctx.h_in = h + (size_t) c * kNanoH;
+        ctx.h_out = nullptr;   // K/V only
+        ctx.dsa = n->dsa;
+        ctx.experts = n->er;
+        if (!strata::nano::mtp_block(ctx, T, cell0 + c, err)) { err = "mtp (nano) prefill: " + err; return false; }
+        if (tm) { (void) cudaStreamSynchronize(cs_); ms_blk += nms_since(ta); }
+    }
+    if (tm)
+        std::fprintf(stderr, "strata mtp (nano) prefill timing: %lld rows at %lld: embed %.1f ms, block %.1f ms, total %.1f ms\n",
+                     (long long) n_rows, (long long) cell0, ms_emb, ms_blk, nms_since(t0));
+    if (!sync) {
+        (void) cudaStreamQuery(cs_);   // WDDM: submit now
+        ms_prefill += nms_since(t0);
+        return true;
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp (nano) prefill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    ms_prefill += nms_since(t0);
+    return true;
+}
+
+bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                       float* probs, float min_p, int* n_drafts, DraftResult* result) {
+    if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+    if (!decode_ready(err)) return false;
+    NanoMtp* n = nano_;
+    if (n == nullptr) { err = "mtp (nano): not loaded"; return false; }
+    const OnDevice on_device(device_);
+    if (T < 1 || T > n->rows || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    // the round catches up the cells up to the accepted row a (the rejected rows' cells are written again first)
+    if (!nano_catchup_all()) T = a + 1;
+    // draft j writes its DSA cell at p + a + j: near the cache's end the round drafts only the cells that exist
+    const int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), n->dsa.capacity - (p + a)));
+    const NClock::time_point t0 = NClock::now();
+    for (int t = 0; t < T; ++t) h_tok_[t] = tokens[t];
+    nano_note(tokens, a + 1);
+    if (max_steps > 0 && n->short_on) n->listed.message(n->h_new);
+    n->h_pos[0] = (int32_t) p;
+    for (int j = 1; j < max_steps; ++j) n->h_pos[j] = (int32_t) (p + a + j);
+    for (int j = 0; j < std::max(max_steps, 1); ++j) { ((volatile int32_t*) h_out_)[j] = -1; ((volatile float*) h_prob_)[j] = 0.0f; }
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    h_row_[2] = (int32_t) (p + a);   // MtpCtx::last_pos
+    for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const float* src = (src_R_ != nullptr) ? src_R_ : window_R_;
+    if (max_steps > 0 && !nano_stage_rows(src, T, err)) return false;
+
+    auto wait_step = [&](int j) {
+        uint32_t spins = 0;
+        while (((volatile int32_t*) h_out_)[j] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+            strata_cpu_pause();
+#endif
+            if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        strata_load_fence();
+    };
+    int n_out = 0;
+    float pj = 0.0f;
+    if (max_steps > 0) {
+        if (!nano_launch_round(T, err)) return false;
+        if (min_p <= 0.0f && !chain_rule_) {
+            for (int j = 1; j < max_steps; ++j)
+                if (!nano_launch_step(j, err)) return false;
+            (void) cudaStreamQuery(cs_);
+            progress_at("mtp draft: waiting for the GPU");
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("mtp (nano) draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            for (int j = 0; j < max_steps; ++j) {
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                if (probs) probs[j] = ((volatile float*) h_prob_)[j];
+            }
+            n_out = max_steps;
+        } else {
+            (void) cudaStreamQuery(cs_);
+            progress_at("mtp draft: waiting for the GPU");
+            wait_step(0);
+            drafts[0] = ((volatile int32_t*) h_out_)[0];
+            pj = ((volatile float*) h_prob_)[0];
+            if (probs) probs[0] = pj;
+            n_out = 1;
+            for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
+                if (!nano_launch_step(j, err)) return false;
+                (void) cudaStreamQuery(cs_);
+                wait_step(j);
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                pj = ((volatile float*) h_prob_)[j];
+                if (probs) probs[j] = pj;
+                ++n_out;
+            }
+            if (chain_rule_ && n_out >= max_steps) (void) chain_rule_(n_out - 1, pj);   // the last step of a full chain
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("mtp (nano) draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        }
+        for (int j = 0; j < n_out; ++j)
+            if (drafts[j] < 0) { err = "mtp (nano) draft: the GPU gave no draft"; return false; }
+    }
+    for (int j = n_out; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+    if (n_drafts) *n_drafts = n_out;
+    if (result) *result = {n_out, max_steps};
+    ms_draft += nms_since(t0);
+    ++rounds;
+    return true;
+}
+
+bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                            float* probs, float min_p, int* n_drafts, DraftResult* result) {
+    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (nano_ == nullptr) { err = "mtp (nano): not loaded"; return false; }
+    if (a < nano_->rows) return draft(std::min(T, nano_->rows), tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
+    const float* rows = (src_R_ != nullptr) ? src_R_ : window_R_;
+    if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+    // rows 0..a-1 caught up as prefill() does, row a as a one-row round
+    if (!prefill(rows, tokens, a, p, err, false)) return false;
+    const float* saved = src_R_;
+    src_R_ = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(rows) + (size_t) a * kNanoRowBytes);
+    const bool ok = draft(1, tokens + a, p + a, 0, drafts, err, probs, min_p, n_drafts, result);
+    src_R_ = saved;
+    return ok;
+}
+
+bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
+                             float* probs, float min_p, int* n_drafts, DraftResult* result) {
+    (void) T;
+    // one real pair (h at `cell`, the token at cell + 1) as a one-row round
+    const float* saved = src_R_;
+    src_R_ = R_row;
+    const bool ok = draft(1, &token, cell, 0, drafts, err, probs, min_p, n_drafts, result);
+    src_R_ = saved;
+    return ok;
+}
+
+bool MtpDrafter::stage_source_R(int T, std::string& err) {
+    return nano_stage_rows(src_R_ != nullptr ? src_R_ : window_R_, T, err);
+}
+
+bool MtpDrafter::prepare_chain(std::string& err) {
+    const OnDevice on_device(device_);
+    if (!force_on_ || h_force_ == nullptr || nano_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
+    // capture now (a capture syncs the drafter's stream): the round for every T and every step
+    // (with the short head: its graphs; the whole head's at their first use, if a request's ids ever fail to reach the card)
+    for (int T = 1; T <= nano_->rows; ++T) (void) nano_round_graph(T, nano_->short_fits);
+    for (int j = 1; j <= max_t_ - 2; ++j) {
+        if (!nano_graphs_env() || nano_->graph_bad_step[j] || step_exec_[j] != nullptr) continue;
+        std::string e;
+        if (!nano_capture(cs_, step_exec_[j], [&](std::string& ee) { return nano_enqueue_step(j, ee); }, e)) {
+            nano_->graph_bad_step[j] = true;
+            std::fprintf(stderr, "strata mtp (nano): the step graph %d did not capture%s%s: eager\n", j, e.empty() ? "" : ": ", e.c_str());
+        }
+    }
+    if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "mtp: event creation failed";
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
+                              int n_out, int n_early, std::string& err) {
+    const OnDevice on_device(device_);
+    if (!decode_ready(err)) return false;
+    if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
+    if (!force_on_ || ev_chain_ == nullptr || nano_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
+    if (T < 1 || T > nano_->rows || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
+        n_force > 16) {
+        err = "mtp: chain arguments out of range";
+        return false;
+    }
+    if (p + a + n_out > nano_->dsa.capacity) { err = "mtp (nano): the chain runs past the DSA cache"; return false; }
+    if (!nano_catchup_all()) T = a + 1;   // as draft(): the rejected rows' cells are written again first
+    const NClock::time_point t0 = NClock::now();
+    for (int t = 0; t < T; ++t) h_tok_[t] = tokens[t];
+    nano_note(tokens, a + 1);
+    if (nano_->short_on) nano_->listed.message(nano_->h_new);   // (the last chain is over: its round has read the words before)
+    nano_->h_pos[0] = (int32_t) p;
+    for (int j = 1; j < max_t_ - 1; ++j) nano_->h_pos[j] = (int32_t) (p + a + j);   // also the steps chain_extend adds
+    for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
+    for (int j = 0; j < max_t_; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    h_row_[2] = (int32_t) (p + a);   // MtpCtx::last_pos
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!stage_source_R(T, err)) return false;
+    chain_early_ = std::max(0, std::min(n_early, n_out));
+    bool ok = nano_launch_round(T, err);
+    for (int j = 1; ok && j < n_out; ++j) ok = nano_launch_step(j, err);
+    if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
+        if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    steps_seen_ = 0;
+    chain_query_ms_ = nms_now();
+    chain_live_ = true;
+    chain_n_ = n_out;
+    ms_draft += nms_since(t0);
+    ++rounds;
+    return true;
+}
+
+bool MtpDrafter::chain_extend(int n_out, std::string& err) {
+    const OnDevice on_device(device_);
+    if (chain_n_ < 1 || n_out <= chain_n_) return true;
+    if (!decode_ready(err)) return false;
+    if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
+    const NClock::time_point t0 = NClock::now();
+    if (!chain_live_) steps_seen_ = chain_n_;
+    bool ok = true;
+    for (int j = chain_n_; ok && j < n_out; ++j)
+        ok = nano_launch_step(j, err);
+    if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
+        if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    (void) cudaStreamQuery(cs_);
+    chain_early_ = n_out;
+    chain_query_ms_ = nms_now();
+    chain_live_ = true;
+    chain_n_ = n_out;
+    ms_draft += nms_since(t0);
+    return true;
+}
+
+// A chain's outputs arrive in the mapped words a step stores behind its own fence (each -1 until its step has run, see
+// chain_launch), so the host reads memory; the driver is asked only when nothing has come for 2 ms (a failed or lost chain).
+int MtpDrafter::chain_outputs_ready(std::string& err) {
+    (void) err;   // a failed chain is reported by chain_poll
+    if (!chain_live_) return chain_n_;
+    while (steps_seen_ < chain_early_ && ((volatile int32_t*) h_out_)[steps_seen_] >= 0) {
+        strata_load_fence();
+        chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
+        chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
+        ++steps_seen_;
+    }
+    return steps_seen_;
+}
+
+int MtpDrafter::chain_poll(std::string& err) {
+    if (!chain_live_) return 1;
+    // the steps run in order, so the last output says that every step's block, cache cell and head are done, and that the words of
+    // force are read (nano_select_force): what may still be running behind it touches no host memory.
+    if (((volatile int32_t*) h_out_)[chain_n_ - 1] < 0) {
+        const double now = nms_now();
+        if (now - chain_query_ms_ < 2.0) return 0;
+        chain_query_ms_ = now;
+        const OnDevice on_device(device_);
+        const cudaError_t q = cudaEventQuery(ev_chain_);
+        if (q == cudaErrorNotReady) { (void) cudaStreamQuery(cs_); return 0; }
+        if (q != cudaSuccess) { chain_live_ = false; err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    }
+    strata_load_fence();
+    chain_live_ = false;
+    for (int j = 0; j < chain_n_; ++j) {
+        chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
+        chain_prob_[j] = ((volatile float*) h_prob_)[j];
+        if (chain_tok_[j] < 0) { err = "mtp chain: the GPU gave no draft"; return -1; }
+    }
+    for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; }
+    return 1;
+}
+
+bool MtpDrafter::can_draft_slots(const BatchSlotDraft*, int) const { return false; }   // each slot drafts on its own
+bool MtpDrafter::draft_slots(const BatchSlotDraft*, int, std::string& err) { err = kNanoNotOnNano; return false; }
+
+}  // namespace strata::core
+#else   // !STRATA_NANO: the Qwen draft layer
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -2890,3 +4052,4 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
 }
 
 }  // namespace strata::core
+#endif  // STRATA_NANO

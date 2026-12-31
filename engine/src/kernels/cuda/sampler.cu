@@ -24,6 +24,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
 #include "strata/core/emulate.hpp"
+#include "lane_ops.cuh"
 
 #include <cuda_runtime.h>
 
@@ -457,16 +458,30 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
+/// the logit of a lanes::order_key (a zero of either sign: +0)
+__device__ __forceinline__ float order_key_value(uint32_t key) {
+    return __uint_as_float((key & 0x80000000u) != 0u ? key ^ 0x80000000u : ~key);
+}
+
 // The first of the warp's 32 candidates, left in EVERY lane.  An XOR butterfly is exact here: "the first of two" is
 // associative and commutative in a strict total order (two lanes never hold different candidates that compare
 // equal - an id is in one lane at most, and two sentinels are the same pair), so every lane ends with the same pair.
 __device__ __forceinline__ void warp_first(float& bv, int& bi) {
+#if STRATA_LANE_OPS_AMD
+    // the order as one integer: the value (never a NaN; -0 and +0 alike), the lower id, whether the value is -0 (no two share an id)
+    const uint32_t neg0 = __float_as_uint(bv) == 0x80000000u ? 1u : 0u;
+    const uint64_t m = lanes::lane_max(((uint64_t) lanes::order_key(bv) << 32) | ((0x7fffffffu - (uint32_t) bi) << 1) | neg0);
+    const uint32_t hi = (uint32_t) (m >> 32), lo = (uint32_t) m;
+    bi = (int) (0x7fffffffu - (lo >> 1));
+    bv = __uint_as_float(lo & 1u ? 0x80000000u : hi & 0x80000000u ? hi ^ 0x80000000u : ~hi);
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor_sync(kFullMask, bv, off);
         const int oi = __shfl_xor_sync(kFullMask, bi, off);
         take_first(bv, bi, ov, oi);
     }
+#endif
 }
 
 /// **THE TAIL ON ONE WARP, WITH `sampler_kernel`'S ARITHMETIC.**  `sel_ids` / `sel_logit` (shared, `k` entries) are
@@ -482,19 +497,23 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 template <bool kProb = false>
 __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p, int t,
                                   int* __restrict__ out, double* ex, float* prob_out = nullptr,
-                                  const int32_t* __restrict__ sub_to_id = nullptr) {
+                                  const int32_t* __restrict__ sub_to_id = nullptr, const float* host_inv_t = nullptr) {
     const int lane = (int) (threadIdx.x & 31);
+#if STRATA_LANE_OPS_AMD   // 1 / temperature, correctly rounded there as here
+    const float inv_t = host_inv_t != nullptr ? *host_inv_t : p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+#else
+    (void) host_inv_t;
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+#endif
     int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    const float mx = sel_logit[0];               // the list is in selection order: its first is its largest, divided by the temperature too
     if (p.top_p < 1.0f) {
         for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)
             for (int i = 0; i < k; ++i) sum += ex[i];
-        sum = __shfl_sync(kFullMask, sum, 0);
+        sum = lanes::lane_read(sum, 0);
         __syncwarp();                            // lane 0 has read every `ex` before it is overwritten
         for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
         __syncwarp();
@@ -506,7 +525,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
                 if (cum >= (double) p.top_p) { cut = i + 1; break; }
             }
         }
-        cut = __shfl_sync(kFullMask, cut, 0);
+        cut = lanes::lane_read(cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
         __syncwarp();                            // `ex` is written again below
@@ -518,14 +537,13 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     // temperature, then one Philox draw
-    float smx = sel_logit[0] * inv_t;
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    const float smx = sel_logit[0] * inv_t;
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
     __syncwarp();
     double sum = 0.0;
     if (lane == 0)
         for (int i = 0; i < n_keep; ++i) sum += ex[i];
-    sum = __shfl_sync(kFullMask, sum, 0);
+    sum = lanes::lane_read(sum, 0);
     __syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
@@ -648,7 +666,8 @@ constexpr int kSplitMaxRows = 64;                               // rows per spli
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
 /// same pair.  Lane owns lists `lane` and `lane + 32`; a round takes the first of all heads and advances the list
 /// it came from.  An id is in one list at most (the lists cover disjoint logits), so exactly one head matches.
-template <typename Sink>
+/// CUT: a round without a candidate is the last one that looks for one (every later round has none either).
+template <bool CUT = false, typename Sink>
 __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int stride, int k, int n_vocab,
                                                  Sink&& sink) {
     const int lane = (int) (threadIdx.x & 31);
@@ -672,6 +691,12 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
         take_first(bv, bi, hv[1], hi[1]);
         warp_first(bv, bi);
         sink(i, bv, bi);
+        if constexpr (CUT) {
+            if (bi >= n_vocab) {
+                while (++i < k) sink(i, bv, bi);
+                break;
+            }
+        }
         if (bi < n_vocab) {
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
@@ -691,18 +716,44 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 
 /// **SPLIT STAGE 1: THE top_k OF EACH 4,096-LOGIT BLOCK.**  Grid (blocks per row, rows), 128 threads.  Each warp
 /// loads its 1,024 penalised logits once into registers (lane + 32 j: every load is one coalesced 128-byte line)
-/// and runs `k` warp-argmax rounds over them with the threshold of `sampler_one_block_kernel` - no shared memory
+/// and runs `k` warp-argmax rounds over them, each taking its pick out of the registers - no shared memory
 /// and no block barrier per round.  Warp 0 then merges the four warp lists into the block's list in `cand`
 /// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).
+/// WIDE (rows of whole 16 bytes): lane l's j-th logit is 128 (j / 4) + 4 l + j % 4, four a load, instead of 32 j + l: ascending
+/// in j too, and the pick does not depend on which lane holds a logit.  PLAIN: no penalty window, no bias.
+/// CUT (with PLAIN): the row's largest logit is known from `maxima`, so everything surely below min_p's cut, which the tail makes, is left
+/// out: a block whose largest logit is below writes sentinels only, a warp's rounds end at the first pick below.  `log_min_p`: the
+/// host's logf, so the bound lies lower than the tail's by more than both roundings; NaN (a row maximum of +inf) leaves out nothing.
+template <bool WIDE, bool PLAIN, bool CUT = false>
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                          int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
+                          int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand,
+                          const RowBlockMaxima maxima, float log_min_p) {
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const int blo = (int) blockIdx.x * kSplitBlockSpan;
 
-    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    float bound = __int_as_float(0xff800000);
+    if constexpr (CUT) {
+        const uint64_t* keys = maxima.keys + (size_t) t * maxima.row_words;
+        float top = __int_as_float(0xff800000), own = top;   // the largest logit of the row, and of this block
+        for (int b = lane; b < maxima.blocks; b += 32) {
+            const float v = order_key_value((uint32_t) (keys[b] >> 32));
+            top = fmaxf(top, v);
+            if (b * maxima.span >= blo && b * maxima.span < blo + kSplitBlockSpan) own = fmaxf(own, v);
+        }
+        top = lanes::lane_fmax(top);
+        own = lanes::lane_fmax(own);
+        bound = top + log_min_p - ((fabsf(top) + fabsf(log_min_p)) * 2e-6f + 1e-6f);
+        if (own < bound) {
+            int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
+            for (int r = threadIdx.x; r < k; r += blockDim.x) dst[r] = make_int2(n_vocab, (int) 0xff800000u);
+            return;
+        }
+    }
+
+    const int* hrow = !PLAIN && history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
     if (hrow) {
         hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
@@ -715,36 +766,51 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     const bool use_bits = hrow != nullptr && hlen > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
-        __syncthreads();
+        lanes::lds_barrier();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
             const int h = hrow[i];
             if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
-        __syncthreads();
+        lanes::lds_barrier();
     }
 
     // This warp's logits, penalised: `apply_penalties` with a zero count returns the logit unchanged, so only the
     // bitmap's hits go through it.  Past the vocabulary: -inf, which no round picks.
     const int lo = blo + warp * kSplitWarpSpan;
+    const auto id_of = [&](int j) { return WIDE ? lo + 128 * (j >> 2) + 4 * lane + (j & 3) : lo + 32 * j + lane; };
     float s[kSplitPerLane];
+    if constexpr (WIDE) {
 #pragma unroll
-    for (int j = 0; j < kSplitPerLane; ++j) {
-        const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        for (int j = 0; j < kSplitPerLane; j += 4) {
+            const float ninf = __int_as_float(0xff800000);
+            const int v = id_of(j);
+            const float4 x = v < n_vocab ? *reinterpret_cast<const float4*>(l + v) : make_float4(ninf, ninf, ninf, ninf);
+            s[j] = x.x; s[j + 1] = x.y; s[j + 2] = x.z; s[j + 3] = x.w;
+        }
+        if (!PLAIN && p.logit_bias) {
+#pragma unroll
+            for (int j = 0; j < kSplitPerLane; ++j)
+                if (id_of(j) < n_vocab) s[j] += p.logit_bias[id_of(j)];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < kSplitPerLane; ++j) {
+            const int v = id_of(j);
+            s[j] = v < n_vocab ? (!PLAIN && p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        }
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
-            const int v = lo + 32 * j + lane, b = v - blo;
+            const int v = id_of(j), b = v - blo;
             if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
 
     __shared__ int2 wl[kSplitWarps][kSelMax];
-    float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
-    int prev_i = -1;
+    int taken = -1;   // the j of this lane's value that the round before took: it becomes -inf, which no round picks
     int i = 0;
     for (; i < k; ++i) {
         // two chains (even and odd j), each walked in ascending id with a strict `>`, so each keeps its first in
@@ -753,20 +819,26 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         int i0 = n_vocab, i1 = n_vocab;
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; j += 2) {
-            const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
-            const float x0 = s[j], x1 = s[j + 1];
-            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
-            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
+            const int v0 = id_of(j), v1 = id_of(j + 1);
+            const float x0 = taken == j ? __int_as_float(0xff800000) : s[j], x1 = taken == j + 1 ? __int_as_float(0xff800000) : s[j + 1];
+            s[j] = x0;
+            s[j + 1] = x1;
+            if (x0 > b0) { b0 = x0; i0 = v0; }
+            if (x1 > b1) { b1 = x1; i1 = v1; }
         }
         take_first(b0, i0, b1, i1);
         warp_first(b0, i0);
         if (i0 >= n_vocab) break;                // the same in every lane: nothing left in these 1,024 logits
+        if constexpr (CUT) {
+            if (b0 < bound) break;
+        }
         if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
-        prev_v = b0;
-        prev_i = i0;
+        const int o = i0 - lo;
+        if constexpr (WIDE) taken = ((o >> 2) & 31) == lane ? (o >> 7) * 4 + (o & 3) : -1;
+        else taken = (o & 31) == lane ? o >> 5 : -1;
     }
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
-    __syncthreads();
+    lanes::lds_barrier();
     if (warp == 0) {
         int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
         warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
@@ -775,25 +847,48 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
 }
 
+/// The stage 1 kernel for a call.
+static auto split_part_kernel_for(const float* logits, int n_vocab, const int* history, int history_len, const SamplerParams& p, bool cut = false) {
+    const bool plain = (history == nullptr || history_len <= 0 || p.penalty_last_n <= 0) && p.logit_bias == nullptr;
+#if STRATA_LANE_OPS_AMD
+    if ((n_vocab & 3) == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0)
+        return plain && cut ? sampler_split_part_kernel<true, true, true> : plain ? sampler_split_part_kernel<true, true> : sampler_split_part_kernel<true, false>;
+#else
+    (void) logits; (void) n_vocab;
+#endif
+    return plain && cut ? sampler_split_part_kernel<false, true, true> : plain ? sampler_split_part_kernel<false, true> : sampler_split_part_kernel<false, false>;
+}
+
+/// The `n` list entries at `src` into shared memory by one warp, two a load where the row's lists are whole 16 bytes.
+__device__ __forceinline__ void warp_load_lists(int2* lists, const int2* src, int n, int lane) {
+    if ((n & 1) == 0 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+        for (int e = lane; e < n / 2; e += 32) reinterpret_cast<int4*>(lists)[e] = reinterpret_cast<const int4*>(src)[e];
+    } else {
+        for (int e = lane; e < n; e += 32) lists[e] = src[e];
+    }
+}
+
 /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
 /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
+/// CUT: the lists end where min_p cuts (see stage 1).
+template <bool CUT>
 __global__ void __launch_bounds__(32)
 sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
-                           int* __restrict__ out) {
+                           int* __restrict__ out, float inv_t) {
     const int t = blockIdx.x;
     const int lane = (int) threadIdx.x;
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ __align__(16) int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
     const int2* src = cand + (size_t) t * n_blocks * k;
-    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
+    warp_load_lists(lists, src, n_blocks * k, lane);
     __syncwarp();
-    warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+    warp_merge_lists<CUT>(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, nullptr, &inv_t);
 }
 
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp): the MTP draft layer samples its draft with the
@@ -854,13 +949,13 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     SamplerParams p = *dp;
     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
     const int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ __align__(16) int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
     __shared__ int pick[1];
     __shared__ float prob[1];
-    for (int e = lane; e < n_blocks * kpart; e += 32) lists[e] = cand[e];
+    warp_load_lists(lists, cand, n_blocks * kpart, lane);
     __syncwarp();
     warp_merge_lists(lists, n_blocks, kpart, k, nv, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
@@ -891,8 +986,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     const int lane = (int) (threadIdx.x & 31);
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    const float mx = sel_logit[0];               // the list is in selection order: its first is its largest, divided by the temperature too
     if (p.top_p < 1.0f) {
         for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
@@ -921,8 +1015,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
-    float smx = sel_logit[0] * inv_t;
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    const float smx = sel_logit[0] * inv_t;
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
     __syncwarp();
     double sum = 0.0;
@@ -949,13 +1042,13 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     SamplerParams p = *dp;
     p.temperature *= tscale;   // 1 unless STRATA_SPEC_PROB_DT: any q is valid, a sharper one may be kept more often
     const int k = sampled_k(p.top_k, nv);
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ __align__(16) int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
     __shared__ int pick[1];
     __shared__ float prob[1];
-    for (int e = lane; e < n_blocks * kpart; e += 32) lists[e] = cand[e];
+    warp_load_lists(lists, cand, n_blocks * kpart, lane);
     __syncwarp();
     warp_merge_lists(lists, n_blocks, kpart, k, nv, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
@@ -1015,13 +1108,13 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
                          int* __restrict__ out) {
     const int t = blockIdx.x;
     const int lane = (int) threadIdx.x;
-    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ __align__(16) int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
     __shared__ double rw[kSelMax];
     const int2* src = cand + (size_t) t * n_blocks * k;
-    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
+    warp_load_lists(lists, src, n_blocks * k, lane);
     __syncwarp();
     warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
@@ -1257,8 +1350,8 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 #endif
 }
 
-void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p_in, int* out, void* stream) {
+static void sample_tokens_impl(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                               const SamplerParams& p_in, int* out, void* stream, const RowBlockMaxima& maxima) {
     SamplerParams p = p_in;
     p.gumbel = p_in.gumbel || gumbel_env();            // the target's pick; greedy rows never read it
     if (n_tokens <= 0 || n_vocab <= 0) return;
@@ -1300,11 +1393,17 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
         if (scratch != nullptr) {
-            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+            // top_p sums over the whole list, and without min_p nothing is cut.  (min_p > 1 cuts the largest logit too)
+            const bool cut = maxima.keys != nullptr && maxima.span > 0 && kSplitBlockSpan % maxima.span == 0 &&
+                             (int64_t) maxima.blocks * maxima.span >= n_vocab && history == nullptr && p.logit_bias == nullptr &&
+                             p.top_p >= 1.0f && p.min_p >= 1.17549435e-38f && p.min_p <= 1.0f;
+            const auto part = split_part_kernel_for(logits, n_vocab, history, history_len, p, cut);
+            part<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
                                         (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k,
-                                                                 n_blocks, scratch);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
-                scratch, n_blocks, n_vocab, p, k, out);
+                                                                 n_blocks, scratch, maxima, cut ? logf(p.min_p) : 0.0f);
+            const auto merge = cut ? sampler_split_merge_kernel<true> : sampler_split_merge_kernel<false>;
+            merge<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+                scratch, n_blocks, n_vocab, p, k, out, 1.0f / p.temperature);
         } else {
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
@@ -1316,6 +1415,16 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
+}
+
+void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                   const SamplerParams& p, int* out, void* stream) {
+    sample_tokens_impl(logits, n_tokens, n_vocab, history, history_len, p, out, stream, RowBlockMaxima{});
+}
+
+void sample_tokens_known_max(const float* logits, int n_tokens, int n_vocab, const RowBlockMaxima& maxima, const SamplerParams& p, int* out,
+                             void* stream) {
+    sample_tokens_impl(logits, n_tokens, n_vocab, nullptr, 0, p, out, stream, maxima);
 }
 
 namespace {
@@ -1356,8 +1465,8 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     coupled_check("coupled_penalize");
     // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
     // since the request's top_k is only known on the device), penalties already applied above
-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
-        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    split_part_kernel_for(logits, nv, nullptr, 0, SamplerParams{})<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch, RowBlockMaxima{}, 0.0f);
     coupled_check("coupled_draft split part");
     coupled_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id, ring,
                                           cap, j, out_id, out_prob);
@@ -1382,8 +1491,8 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
         return false;
     int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
     if (scratch == nullptr) return false;
-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
-                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
+    const auto part = split_part_kernel_for(logits, n_vocab, history, history_len, p);
+    part<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch, RowBlockMaxima{}, 0.0f);
     spec_verify_merge_kernel<Augmented><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks, n_vocab, p, k,
                                                                                     n_tokens, dtok, qbuf, n_q, out);
     const cudaError_t e = cudaGetLastError();
@@ -1423,8 +1532,8 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("spec_penalize");
-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
-        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    split_part_kernel_for(logits, nv, nullptr, 0, SamplerParams{})<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch, RowBlockMaxima{}, 0.0f);
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,

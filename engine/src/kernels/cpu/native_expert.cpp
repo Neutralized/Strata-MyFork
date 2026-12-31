@@ -20,8 +20,16 @@
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
 #include "strata/kernels/cpu/pool_quant.hpp"
 
+#if defined(STRATA_NANO)
+#include "nano_mx_rows.hpp"   // NemoChonk-Nano: MXFP4 rows with F32 activations
+#endif
 #include <algorithm>
 #include <cmath>
+#if defined(STRATA_NANO)
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -362,6 +370,14 @@ bool kq512_ok(int type) {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
+#if defined(STRATA_NANO)
+    // Nano-only build: gate-less MXFP4 up [n_embd -> n_ff] and MXFP4 down [n_ff -> n_embd] (kExpertShape in
+    // strata/nano/layer_api.hpp: 768 -> 4096 -> 768).  The blob is [up rows | down rows] unless a job's own fmt points
+    // the offsets into the mapping.
+    if (gu_type != kMxfp4Type || d_type != kMxfp4Type) {
+        err = "native experts: the Nano build runs MXFP4 (type 39) up / down experts only, got types " +
+              std::to_string(gu_type) + " / " + std::to_string(d_type);
+#else
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
@@ -370,33 +386,63 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     const Tr td = tq_d ? Tr{} : traits(d_type);
     if ((!tq_g && !tg.has_dot()) || (!tq_d && !td.has_dot())) {
         err = "native experts: " STRATA_POOL_LIB " has no dot product for type " + std::to_string(!tq_g && !tg.has_dot() ? gu_type : d_type);
+#endif
         return false;
     }
+#if defined(STRATA_NANO)
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % 32 || n_ff % 32) {
+        err = "native experts: expert geometry is not whole MXFP4 blocks";
+#else
     const int vdt_g = tq_g ? kTQ8_0 : tg.vec_dot_type;
     const int vdt_d = tq_d ? kTQ8_0 : td.vec_dot_type;
     const Tr ag = traits(vdt_g);
     const Tr ad = traits(vdt_d);
     if (!ag.has_from_float() || !ad.has_from_float()) {
         err = "native experts: " STRATA_POOL_LIB " cannot quantize an activation for this layer";
+#endif
         return false;
     }
+#if defined(STRATA_NANO)
+    if (n_ff > FF) {   // the pool's ff rows (SplitBufMulti::ff, FF = the compiled n_ff) hold the intermediate
+        err = "native experts: expert width " + std::to_string(n_ff) + " exceeds the pool's FF scratch " + std::to_string(FF);
+#else
     if ((tq_g ? n_embd % kTqBlock : n_embd % blck_size_of(gu_type)) ||
         (tq_d ? n_ff % kTqBlock : n_ff % blck_size_of(d_type)) ||
         n_embd % blck_size_of(vdt_g) || n_ff % blck_size_of(vdt_d)) {
         err = "native experts: expert geometry is not whole blocks";
+#endif
         return false;
     }
     f.gu_type = gu_type;
     f.d_type = d_type;
+#if defined(STRATA_NANO)
+    f.gu_act = kNativeActF32;
+    f.d_act = kNativeActF32;
+#else
     f.gu_act = (int) vdt_g;
     f.d_act = (int) vdt_d;
+#endif
     f.n_embd = n_embd;
     f.n_ff = n_ff;
+#if defined(STRATA_NANO)
+    f.gu_row = (size_t) (n_embd / 32) * kMxfp4BlockBytes;
+    f.d_row = (size_t) (n_ff / 32) * kMxfp4BlockBytes;
+    f.up_off = 0;
+    f.down_off = f.gu_row * (size_t) n_ff;
+#else
     f.gu_row = tq_g ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type) : row_size_of(gu_type, n_embd);
     f.d_row = tq_d ? (size_t) (n_ff / kTqBlock) * tq_block_bytes(d_type) : row_size_of(d_type, n_ff);
     f.up_off = f.gu_row * (size_t) n_ff;
     f.down_off = 2 * f.up_off;
+#endif
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+#if defined(STRATA_NANO)
+    f.act_bytes = (size_t) n_embd * sizeof(float);
+    f.h_bytes = (size_t) n_ff * sizeof(float);
+    f.tail_off = 0;
+    f.h_f32 = true;
+    if (f.act_bytes > kNativeActBytes) {
+#else
     // NVFP4 in any projection: one scale tail per blob; a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has 1.0 for
     // the other projection's scale (tools/iq_pack.py), so every path below multiplies by the tail unconditionally
     if (gu_type == kNvfp4Type || d_type == kNvfp4Type) {
@@ -406,6 +452,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.act_bytes = row_size_of(vdt_g, n_embd);
     f.h_bytes = row_size_of(vdt_d, n_ff);
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+#endif
         err = "native experts: activation larger than the pool's buffers";
         return false;
     }
@@ -512,6 +559,12 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+#if defined(STRATA_NANO)
+    if (f.gu_type == kMxfp4Type) {   // Nano: the F32 latent as it is
+        std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float));
+        return;
+    }
+#endif
     if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
@@ -525,6 +578,12 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+#if defined(STRATA_NANO)
+    if (f.d_type == kMxfp4Type) {   // Nano: the F32 intermediate as it is (the pool passes its ff rows instead)
+        if (dst != h) std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float));
+        return;
+    }
+#endif
     if (f.had_d) {
         thread_local std::vector<float> tmp;
         tmp.assign(h, h + f.n_ff);
@@ -559,6 +618,9 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+#if defined(STRATA_NANO)
+    if (f.gu_type == kMxfp4Type) { mx::nano_up_rows<Arithmetic>(f, blob, act, nt, ff, r0, r1); return; }
+#endif
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -792,6 +854,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+#if defined(STRATA_NANO)
+    if (f.d_type == kMxfp4Type) { mx::nano_down_rows<Arithmetic>(f, blob, hq, nt, out, r0, r1); return; }
+#endif
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
@@ -904,6 +969,21 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
                       float* const* out, int r0, int r1) {
     native_down_rows_impl<NativeArithmetic::Default>(f, blob, hq, nt, out, r0, r1);
 }
+
+#if defined(STRATA_NANO)
+void native_active(const NativeFmt& f, const void* const* hq, int nt, NativeActive& active) { mx::nano_active(f, hq, nt, active); }
+
+void native_down_rows_active(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, const NativeActive& active,
+                             NativeArithmetic arithmetic, float* const* out, int r0, int r1) {
+    mx::nano_down_rows_active(f, blob, hq, nt, active, arithmetic == NativeArithmetic::Default, out, r0, r1);
+}
+#else
+// Only a Nano layout is stored by neuron (ExpertLayout::down_by_neuron): the pool never asks here.
+void native_active(const NativeFmt&, const void* const*, int, NativeActive&) { std::abort(); }
+void native_down_rows_active(const NativeFmt&, const uint8_t*, const void* const*, int, const NativeActive&, NativeArithmetic, float* const*, int, int) {
+    std::abort();
+}
+#endif
 
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
                               float* const* ff, int r0, int r1) {

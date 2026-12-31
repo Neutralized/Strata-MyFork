@@ -7,6 +7,8 @@
 // windows beat; the stage is two relaxed stores per layer, which the token path does not notice.
 #pragma once
 
+#include "strata/platform/tick.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -20,7 +22,7 @@ struct Progress {
     std::atomic<const char*> where{"idle"};
     std::atomic<int64_t> detail{-1};
     std::atomic<int64_t> chunk{-1};      ///< #251: the prompt chunk (its first position) a batched-read stage is in
-    std::atomic<int64_t> since_ms{0};    ///< when `where` was set (steady clock): how long a stage has lasted
+    std::atomic<int64_t> since_ms{0};    ///< when `where` was set (progress_tick_ms): how long a stage has lasted
     std::atomic<uint64_t> ticks{0};      ///< layers served: a window that still moves, slowly, against one that stopped
     /// a step that blocks in one call (a file flush, a host->device transfer of a whole session) is given until this
     /// time (steady ms; 0 = none) instead of the watchdog's limit - an explicit, bounded allowance, not a beat
@@ -31,6 +33,9 @@ inline int64_t progress_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+/// `since_ms`' clock: the per-layer stage stores read no system clock
+inline int64_t progress_tick_ms() { return strata::platform::tick_ns() / 1000000; }
 
 /// What the watchdog prints about a part of the engine when it fires (the expert pool, the verify window).
 using DiagFn = void (*)(std::FILE*);
@@ -63,7 +68,7 @@ inline void progress_at(const char* where, int64_t detail = -1, int64_t chunk = 
     p.where.store(where, std::memory_order_relaxed);
     p.detail.store(detail, std::memory_order_relaxed);
     p.chunk.store(chunk, std::memory_order_relaxed);
-    p.since_ms.store(progress_now_ms(), std::memory_order_relaxed);
+    p.since_ms.store(progress_tick_ms(), std::memory_order_relaxed);
 }
 
 inline void progress_beat() { progress().beats.fetch_add(1, std::memory_order_relaxed); }

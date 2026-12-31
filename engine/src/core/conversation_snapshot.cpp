@@ -1,3 +1,4 @@
+#include "strata/nano/f32_mid.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
@@ -40,6 +41,29 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
+#if defined(STRATA_NANO)
+    {
+        // NemoChonk-Nano: a DSA cache (nano_dsa_kv_view): bf16 K, V and indexer key, one row per cell.  The indexer key
+        // takes the `scales` part, so it follows the cells like K and V; there are no pooled rows, and the drafter's
+        // layer has an indexer like the trunk's (`index` says nothing here).  Whole pages, as below: a park that reuses
+        // the retained K/V copies the page with the first rewritten cell again.
+        (void) index;
+        using namespace strata::nano;
+        const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+        const int64_t cells = std::min((upto + page - 1) / page * page, st.max_cells);
+        const int kFormatNanoDsa = (g_kv_f16 ? 65 : 64) + (g_act_f16 ? 2 : 0);   // + 2: the convolution's state is fp16; no other format's image restores into it, nor the reverse; 65: fp16 cells
+        l = {kFormatNanoDsa, cells, 0, page, 0, 0, 0, 0, 0};
+        using conversation_detail::product;
+        if (!product(l.data, {(uint64_t) cells, (uint64_t) kDsaState.k_bf16_per_token, 2}) ||
+            !product(l.value_data, {(uint64_t) cells, (uint64_t) kDsaState.v_bf16_per_token, 2}) ||
+            !product(l.scales, {(uint64_t) cells, (uint64_t) kDsaState.idx_bf16_per_token, 2})) {
+            error = "conversation snapshot: K/V byte count overflow";
+            return false;
+        }
+        (void) g;
+        return true;
+    }
+#endif
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
@@ -91,6 +115,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+#if defined(STRATA_NANO)
+    return {st.k_pool, st.v_pool, st.k_scale, nullptr, nullptr};
+#endif
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
@@ -104,6 +131,13 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+#if defined(STRATA_NANO)
+    if (upto < 0 || l.cells > st.max_cells || !st.k_pool || !st.v_pool || !st.k_scale) {
+        error = "conversation snapshot: invalid DSA cache";
+        return false;
+    }
+    return true;
+#endif
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -480,7 +514,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index && l.pooled_rows > 0 ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (const uint8_t* const host = park_host_address(st, src[i], sizes[i]); host != nullptr) {
@@ -520,7 +554,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             return true;
                         })) return false;
                 } else {
-                    dst[i]->resize(sizes[i]);
+                    dst[i]->resize_for_overwrite(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                             return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
                         })) return false;
@@ -539,8 +573,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
-        else dst[i]->resize(sizes[i]);
+        dst[i]->resize_for_overwrite(sizes[i]);   // (both ways below write all of it, or the save fails)
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
@@ -624,6 +657,12 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
+#if defined(STRATA_NANO)
+    // NemoChonk-Nano: not applicable (one sequence, and a streamed DSA view's slots are the session's own, not the image's):
+    // the caller's refresh_residency resets the map
+    (void) from; (void) to; (void) g; (void) queued; (void) error;
+    return true;
+#endif
     static const bool on = [] { const char* e = std::getenv("STRATA_KV_COPY_RESIDENT"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
     const auto& mf = from.map;
     const auto& mt = to.map;

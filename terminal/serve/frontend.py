@@ -215,8 +215,13 @@ def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
     global _FAMILY, _OFF_KWARGS
     _FAMILY = family
-    _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
+    _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"reasoning_effort": "none"} if family == "nano" \
+        else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "nano":                                     # NemoChonk-Nano (serve/nano_dialect.py): the word as given, as upstream takes it
+        EFFORT.update({"none": None, "off": None, "disabled": None, "false": None,
+                       **{w: w for w in ("low", "medium", "high", "xhigh", "max")}})
+        return
     if family == "hy4-flash":
         EFFORT.update(EFFORT_HY4_FLASH)
         return
@@ -251,6 +256,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "nano":
+        from serve import nano_dialect
+        return nano_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -278,6 +286,9 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    if _FAMILY == "nano":                                    # NemoChonk-Nano: effort "none" is no thinking (serve/nano_dialect.py)
+        from serve import nano_dialect
+        return nano_dialect.thinking_enabled(kwargs)
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
@@ -555,7 +566,10 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
-    merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
+    merging them into the first one would change the prompt's start and cost the conversation cache every turn.
+    NemoChonk-Nano's format takes a system turn anywhere, each its own [SYSTEM_PROMPT] block (serve/nano_dialect.py): kept."""
+    if _FAMILY == "nano":
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -717,8 +731,11 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     received order. IDs are private to this conversion and never reach the template.
     """
     _name_tool_results(messages)
+    if _FAMILY == "nano":                       # NemoChonk-Nano: Mistral's own order of results (serve/nano_dialect.py)
+        from serve import nano_dialect
+        nano_dialect.sort_tool_results(messages, "_call_id", "_call_id")
     i = 0
-    while i < len(messages):
+    while i < len(messages) and _FAMILY != "nano":
         if messages[i]["role"] != "tool":
             i += 1
             continue
@@ -755,6 +772,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        elif _FAMILY == "nano" and isinstance(m.get("reasoning"), str) and m["reasoning"]:
+            out["reasoning_content"] = m["reasoning"]      # vLLM's name, as mistral_common reads it (serve/nano_dialect.py)
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):

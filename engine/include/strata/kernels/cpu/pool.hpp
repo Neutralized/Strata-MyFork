@@ -181,6 +181,24 @@ struct NumaSplitPlan {
 /// pool exists or the split is off.
 const NumaSplitPlan& active_numa_split();
 
+/// The tasks of one expert's `rows` rows in a mode-7 batch: about `want` of them, cut every 16 rows (a cache line of a token's
+/// F32 rows), none empty and none longer than the longest of `want` equal cuts at those places.
+inline int row_cut_tasks(int rows, int want) {
+    const int units = (rows + 15) / 16, per = (units + want - 1) / want;
+    return (units + per - 1) / per;
+}
+/// The tasks of one expert's down rows by neuron (NativeFmt::down_by_neuron) in a mode-7 batch of `experts` with at most `nt` tokens each.
+/// Every task walks all active neurons, so few long tasks cost less core time; one or two experts need more of them to keep the threads
+/// busy, and many tokens want fewer rows at once for L1 (measured on 8 threads, 768 rows).
+inline int neuron_cut_tasks(int rows, int experts, int nt) {
+    const int per = experts >= 3 && nt <= 4 ? 256 : 128;
+    return (rows + per - 1) / per;
+}
+/// Task p's first row; p == tasks: the end.
+inline int row_cut(int rows, int tasks, int p) {
+    return p >= tasks ? rows : (int) ((int64_t) ((rows + 15) / 16) * p / tasks) * 16;
+}
+
 class ExpertPool {
 public:
     /// `n_workers <= 0` means "every physical core except the first".  Workers are pinned to physical cores
@@ -321,7 +339,12 @@ private:
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
     // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
-    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    // `state`: see kParked.  A line per worker: each writes its own per task
+    struct alignas(64) WorkerLine {
+        std::atomic<int32_t> state{0};
+        std::atomic<uint32_t> ack{0};
+    };
+    std::unique_ptr<WorkerLine[]> wline_;
     bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
@@ -372,8 +395,7 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
-    std::atomic<int32_t> hstate_{kIdle};
+    alignas(64) std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
@@ -410,6 +432,7 @@ private:
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
+    std::vector<NativeActive> active_;   // as split_multi_, for down rows by neuron: made by the first batch that has them
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/host_scan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -197,6 +198,19 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
+/// How many leading tokens two token lists share.
+template<class Token>
+size_t shared_prefix(const std::vector<int32_t>& a, const std::vector<Token>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
+        return scan::common_prefix(a.data(), b.data(), n);
+    } else {
+        size_t i = 0;
+        while (i < n && (int64_t) a[i] == (int64_t) b[i]) ++i;
+        return i;
+    }
+}
+
 /// #2518: the checkpoints a slot carries for `live` - every one whose tokens are a strict prefix of it, in the
 /// order given.  The retained checkpoints are a chain (each a prefix of the next), and a request that branches
 /// inside the conversation resumes from the point it shares, which is usually NOT the longest checkpoint: the
@@ -231,6 +245,8 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    uint64_t worth = 0;   // set when parked: ConversationCache::make_room's rule for what leaves first
+    bool chain = false;   // set when parked: every checkpoint's tokens are the start of `live`'s (ConversationCache::best)
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -255,9 +271,7 @@ template<class Token>
 bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Token>& ids,
                          const std::vector<ConversationImageKey>& images) {
     const size_t n = ids.size();
-    if (n == 0 || c.ids.size() < n) return false;
-    for (size_t i = 0; i < n; ++i)
-        if ((int64_t) c.ids[i] != (int64_t) ids[i]) return false;
+    if (n == 0 || c.ids.size() < n || shared_prefix(c.ids, ids) < n) return false;
     size_t j = 0;
     for (const auto& image : c.imgs) {
         if (image.start >= (int64_t) n) continue;
@@ -266,12 +280,13 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
-template<class Token>
-int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
+/// conversation_prefix for a caller that knows how many leading tokens `c` and the prompt share (`shared`: that count,
+/// or for a `c` whose tokens start a longer list, that list's count)
+inline int64_t conversation_prefix_shared(const ConversationCheckpoint& c, size_t shared, size_t prompt_tokens,
+                                          const std::vector<ConversationImageKey>& images) {
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    if (n == 0 || n >= prompt_tokens || shared < n) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -279,6 +294,13 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     }
     if (j != c.imgs.size()) return 0;
     return (int64_t) n;
+}
+
+template<class Token>
+int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                            const std::vector<ConversationImageKey>& images) {
+    if (c.ids.empty() || c.ids.size() >= prompt.size()) return 0;
+    return conversation_prefix_shared(c, shared_prefix(c.ids, prompt), prompt.size(), images);
 }
 
 inline constexpr int conversation_cache_swap_default_block_mib = 0;
@@ -376,9 +398,7 @@ public:
 #ifdef STRATA_WITH_LOOP
         if (r.loop_key != loop_key) return {};
 #endif
-        const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
-        int64_t same = 0;
-        while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
+        const int64_t same = (int64_t) shared_prefix(r.ids, live);
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};
@@ -419,8 +439,10 @@ public:
 #else
             if (e.cvec != cvec) continue;
 #endif
+            const size_t shared = shared_prefix(e.live.ids, prompt);
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
-                const int64_t n = conversation_prefix(c, prompt, images);
+                const int64_t n = live || e.chain ? conversation_prefix_shared(c, shared, prompt.size(), images)
+                                                  : conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
             };
             consider(e.live, true);
@@ -498,9 +520,16 @@ public:
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
-    bool make_room(size_t incoming, size_t held = 0) {
+    // Which parked conversation leaves is decided by what reading it again would cost, not by age alone (GreedyDual): each one
+    // is worth its tokens on top of `age_` at its park, the cheapest goes first, and age_ rises to the worth of what left.  So
+    // a client's short side requests (an agent's web pages) no longer push out the long conversation they interrupt, and a long
+    // one nobody comes back to still goes once enough others were parked after it.  `tokens`: the incoming conversation's; it
+    // is not parked at the price of one more than kCheaper times its length (false, and nothing leaves): a page does not cost
+    // the long conversation its place, a shorter one in use still replaces a long one left behind.  0: any may leave.
+    bool make_room(size_t incoming, size_t held = 0, size_t tokens = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        const uint64_t worth = worth_of(tokens);
+        auto stays = [&](size_t i) { return !may_go(i, UINT64_MAX); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -515,23 +544,26 @@ public:
             // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
+                if (!may_go(i, worth)) { ++kept; kept_bytes += entries_[i].bytes(); }
+            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
+                not_parked(tokens);
+                return false;
+            }
         }
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
+            // the cheapest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!drop_oldest()) return false;
+            if (!drop_cheapest(worth)) return false;
         }
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
         return true;
     }
 
-    // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
+    // The parked conversation that is the cheapest to read again (make_room's rule), for the callers that free RAM one entry at a time
     // and read MemAvailable after each (the physical-RAM admission gate in generate.cpp, session_save_reclaim).
     // #5697: a ConversationBuffer's segments are plain allocations of up to 16 MiB; once glibc's dynamic mmap
     // threshold has risen (the first freed segment raises it), they come from the heap, and free() hands back only
@@ -539,24 +571,28 @@ public:
     // is handed back here (release_free_heap).  make_room() drops entries without it: its room is for the image
     // that is allocated right after, which reuses that memory.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
-    bool evict_oldest() {
-        if (!drop_oldest()) return false;
+    bool evict_cheapest(uint64_t worth = UINT64_MAX) {
+        if (!drop_cheapest(worth)) return false;
         release_free_heap();
         return true;
     }
-    /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
-    size_t oldest_evictable_bytes() const {
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
-        return 0;
+    /// The bytes the next evict_cheapest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
+    size_t cheapest_evictable_bytes(uint64_t worth = UINT64_MAX) const {
+        const size_t i = cheapest(worth);
+        return i == SIZE_MAX ? 0 : entries_[i].bytes();
     }
-    /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
-    /// that may go (the same rule as oldest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
+    /// The most a parked conversation may be worth to leave for one of `tokens` (make_room; 0: any).  Taken once per park: evictions raise it.
+    static constexpr uint64_t kCheaper = 4;
+    uint64_t worth_of(size_t tokens) const { return tokens == 0 ? UINT64_MAX : age_ + kCheaper * tokens; }
+    /// The incoming conversation was not parked, others being worth far more: age_ rises by its tokens, so they do not stay for ever.
+    void not_parked(size_t tokens) { age_ += tokens; }
+    /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_cheapest() could give back in all - every parked entry
+    /// that may go (the same rule as cheapest_evictable_bytes: no pinned shared prefix, not the guarded donor).  The RAM gate
     /// evicts nothing when even all of it would leave the park short.
-    size_t evictable_bytes() const {
+    size_t evictable_bytes(uint64_t worth = UINT64_MAX) const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (may_go(i, worth)) n += entries_[i].bytes();
         return n;
     }
 
@@ -711,7 +747,10 @@ public:
 #else
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
-        if (!make_room(n, held)) return false;
+        const size_t tokens = image.live.ids.size();
+        if (!make_room(n, held, tokens)) return false;
+        image.worth = age_ + tokens;
+        image.chain = is_chain(image);
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;
@@ -742,6 +781,8 @@ public:
 #else
         drop_superseded(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec);
 #endif
+        staged.worth = age_ + staged.live.ids.size();
+        staged.chain = is_chain(staged);
         entries_.back() = std::move(staged);
         ++next_serial_;
         bytes_ += n;
@@ -749,6 +790,11 @@ public:
     }
 
 private:
+    static bool is_chain(const SavedConversation& e) {
+        for (const auto& c : e.checkpoints)
+            if (shared_prefix(c.ids, e.live.ids) < c.ids.size()) return false;
+        return true;
+    }
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
@@ -756,19 +802,28 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
-    // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
-            erase(i);
-            ++evictions_;
-            if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
-            return true;
-        }
-        return false;
+    /// holds no pinned shared prefix, is not the guarded (borrowed) donor, and is worth no more than `worth`
+    bool may_go(size_t i, uint64_t worth) const {
+        return !entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_) && entries_[i].worth <= worth;
+    }
+    /// the entry that may go and is worth the least, the oldest of equals (SIZE_MAX: none)
+    size_t cheapest(uint64_t worth) const {
+        size_t at = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (may_go(i, worth) && (at == SIZE_MAX || entries_[i].worth < entries_[at].worth)) at = i;
+        return at;
+    }
+    // evict_cheapest() without handing the memory back (make_room's loop)
+    bool drop_cheapest(uint64_t worth) {
+        const size_t i = cheapest(worth);
+        if (i == SIZE_MAX) return false;
+        age_ = std::max(age_, entries_[i].worth);
+        bytes_ -= entries_[i].bytes();
+        SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+        erase(i);
+        ++evictions_;
+        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+        return true;
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
@@ -776,6 +831,7 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    uint64_t age_ = 0;         // what a conversation parked now is worth before its own tokens (make_room)
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;

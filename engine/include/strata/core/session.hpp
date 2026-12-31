@@ -17,6 +17,8 @@
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/nano/layer_api.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +27,138 @@
 #include <vector>
 
 namespace strata::core {
+
+/// NemoChonk-Nano (WP4): one sequence's state for the blocks of a stage [layer_lo, layer_hi), sized from nano/state.hpp.
+///   GDP layers (mixer_ord gdp_ord0 .. gdp_ord0 + gdp_n - 1): one contiguous row of kGdpState.bytes() per layer,
+///   ssm F32 [24][64][128] then conv bf16 q [3072][3] | k [9216][3] | v [4608][3].  The rows are SessionState::gdn_state
+///   (gdn_alloc = gdp_n), so the prefix cache's checkpoints copy them as the GDN rows they copy for Qwen.  Plus the verify
+///   windows' replay rows (nano_set_replay: a window's rows of kGdpReplay per layer, once per pipelined parity verifier).
+///   DSA layers (mixer_ord dsa_ord0 .. dsa_ord0 + dsa_n - 1): K, V bf16 [cells][256] and idx-K bf16 [cells][128], NoPE,
+///   one cell per token (no pooling, no indexer tail).  A rejected window row's cells are overwritten when the position
+///   is processed again, so nothing of DSA is snapshotted.  The Qwen fields of SessionState stay null in the Nano build.
+struct NanoSeqState {
+    int gdp_ord0 = 0, gdp_n = 0;
+    int dsa_ord0 = 0, dsa_n = 0;
+    int64_t cells = 0;
+    uint8_t* gdp_rows = nullptr;   ///< [gdp_n][kGdpState.bytes()]: ssm F32 then conv bf16
+    int replay_rows = 0, replay_windows = 0;   ///< the longest window's rows, and the windows that keep theirs at once (nano_set_replay)
+    uint8_t* replay = nullptr;     ///< [gdp_n][replay_windows][replay_rows][kGdpReplay.bytes_per_row()]
+    uint16_t* dsa_k = nullptr;     ///< [dsa_n][cells][256]
+    uint16_t* dsa_v = nullptr;     ///< [dsa_n][cells][256]
+    uint16_t* dsa_idx = nullptr;   ///< [dsa_n][cells][128]
+    // KV STREAMING of the DSA layers (nano_kv_slots(); the Qwen4 engine's QSA KV streaming, kernels/kv_stream.hpp, with one
+    // cell a page).  kv_slots > 0: dsa_k / dsa_v hold [dsa_n][kv_slots][256] VRAM slots, the authoritative K/V of every
+    // cell is the pinned, device-mapped host copy dsa_host_k / dsa_host_v [dsa_n][cells][256], and dsa_map holds each
+    // layer's residency map (page table [cells], 5 slot arrays [kv_slots], ctl[kKvCtlInts]: nano_map_ints() ints).
+    int64_t kv_slots = 0;
+    uint16_t* dsa_host_k = nullptr;   ///< device-mapped pointers into pinned RAM
+    uint16_t* dsa_host_v = nullptr;
+    uint8_t* dsa_host_cpu = nullptr;  ///< the CPU's address of dsa_host_k's allocation (K, then V, of dsa_host_bytes together)
+    uint64_t dsa_host_bytes = 0;
+    int32_t* dsa_map = nullptr;
+    static constexpr int64_t kMapCtlInts = 16;   ///< strata::kernels::kKvCtlInts
+    static int64_t map_ints(int64_t cells, int64_t slots) { return cells + 5 * slots + kMapCtlInts; }
+    bool kv_streamed() const { return kv_slots > 0; }
+    int64_t replay_layer_bytes() const { return (int64_t) replay_windows * replay_rows * strata::nano::kGdpReplay.bytes_per_row(); }
+    bool owns_gdp(int ord) const { return ord >= gdp_ord0 && ord < gdp_ord0 + gdp_n; }
+    bool owns_dsa(int ord) const { return ord >= dsa_ord0 && ord < dsa_ord0 + dsa_n; }
+    /// The block's view of GDP layer `ord` (a global mixer_ord this stage owns).
+    strata::nano::GdpStateRef gdp(int ord) const {
+        using namespace strata::nano;
+        GdpStateRef r;
+        const int64_t j = ord - gdp_ord0;
+        uint8_t* row = gdp_rows + j * kGdpState.bytes();
+        r.ssm = (float*) row;
+        uint16_t* c = (uint16_t*) (row + kGdpState.recurrent_floats * 4);
+        r.conv_q = c;
+        r.conv_k = c + kGdpState.conv_q_bf16;
+        r.conv_v = c + kGdpState.conv_q_bf16 + kGdpState.conv_k_bf16;
+        r.replay = replay + j * replay_layer_bytes();
+        r.replay_row0 = 0;
+        return r;
+    }
+    /// The block's view of DSA layer `ord`.
+    strata::nano::DsaStateRef dsa(int ord) const {
+        using namespace strata::nano;
+        DsaStateRef r;
+        const int64_t j = ord - dsa_ord0;
+        r.k = dsa_k + j * cells * kDsaState.k_bf16_per_token;
+        r.v = dsa_v + j * cells * kDsaState.v_bf16_per_token;
+        r.idx_k = dsa_idx + j * cells * kDsaState.idx_bf16_per_token;
+        r.capacity = cells;
+        if (kv_streamed()) {
+            r.k = dsa_k + j * kv_slots * kDsaState.k_bf16_per_token;
+            r.v = dsa_v + j * kv_slots * kDsaState.v_bf16_per_token;
+            r.stream.host_k = dsa_host_k + j * cells * kDsaState.k_bf16_per_token;
+            r.stream.host_v = dsa_host_v + j * cells * kDsaState.v_bf16_per_token;
+            r.stream.host_cpu_base = dsa_host_cpu;
+            r.stream.host_device_base = (uint8_t*) dsa_host_k;
+            r.stream.host_bytes = dsa_host_bytes;
+            int32_t* m = dsa_map + j * map_ints(cells, kv_slots);
+            r.stream.page_table = m;
+            m += cells;
+            r.stream.slot_block = m; m += kv_slots;
+            r.stream.slot_stamp = m; m += kv_slots;
+            r.stream.slot_ref = m; m += kv_slots;
+            r.stream.miss_block = m; m += kv_slots;
+            r.stream.miss_slot = m; m += kv_slots;
+            r.stream.ctl = m;
+            r.stream.n_slots = kv_slots;
+        }
+        return r;
+    }
+};
+
+/// NemoChonk-Nano KV streaming: the VRAM cells each DSA layer keeps for `cells` of context (0: no streaming, every cell in
+/// VRAM).  STRATA_NANO_KV_SLOTS, default 32768 (session.cpp).
+int64_t nano_kv_slots(int64_t cells);
+
+/// The replay rows of the sessions sized and made after this call: `rows` a window (nano::window_rows), `windows` 2 with
+/// --pipeline-windows (one per parity, Verifier::set_nano_replay_slot), else 1.  Never called: the most the build allows.
+void nano_set_replay(int rows, int windows);
+
+/// The residency map of a streamed DSA layer as the kv_stream functions take it (one cell a page).
+inline strata::kernels::KvStreamMap nano_dsa_map(const strata::nano::DsaStateRef& d) {
+    strata::kernels::KvStreamMap m;
+    m.page_table = d.stream.page_table;
+    m.slot_block = d.stream.slot_block;
+    m.slot_stamp = d.stream.slot_stamp;
+    m.slot_ref = d.stream.slot_ref;
+    m.ctl = d.stream.ctl;
+    m.miss_block = d.stream.miss_block;
+    m.miss_slot = d.stream.miss_slot;
+    m.n_blocks = d.capacity;
+    m.n_slots = d.stream.n_slots;
+    return m;
+}
+
+/// A DSA cache as the conversation snapshots see it (conversation_snapshot.cpp): all in VRAM, identity layout, one row
+/// per cell.  K and V in the pools' places, the indexer key (one bf16 row per cell, where QSA pools a block) in
+/// `k_scale`.  Only for the snapshots: no attention runs on this view.
+inline QsaState nano_dsa_kv_view(const strata::nano::DsaStateRef& d) {
+    QsaState q;
+    q.k_pool = d.k;
+    q.v_pool = d.v;
+    q.k_scale = d.idx_k;
+    q.max_cells = d.capacity;
+    if (d.stream.on()) {
+        // a streamed layer (KV streaming): the snapshots read and write the authoritative host copy, and a restore resets the
+        // residency map (conversation_snapshot.cpp refresh_residency, kv_mode 1) - the QSA streamed state's view
+        q.k_pool = d.stream.host_k;
+        q.v_pool = d.stream.host_v;
+        q.kv_mode = 1;
+        q.n_slots = d.stream.n_slots;
+        q.n_pages = d.capacity;
+        q.page_table = d.stream.page_table;
+        q.host.k_pool = d.stream.host_k;
+        q.host.v_pool = d.stream.host_v;
+        q.host_cpu_base = d.stream.host_cpu_base;
+        q.host_device_base = d.stream.host_device_base;
+        q.host_allocation_bytes = (size_t) d.stream.host_bytes;
+        q.map = nano_dsa_map(d);
+    }
+    return q;
+}
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
@@ -86,6 +220,8 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+
+    NanoSeqState nano;   ///< NemoChonk-Nano: the stage's GDP states and DSA caches (session_init)
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

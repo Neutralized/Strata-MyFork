@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "strata/core/geometry.hpp"
 
@@ -54,13 +55,29 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+    /// Nano MXFP4: the down rows read the F32 intermediate as it is (h_bytes = n_ff floats).  The pool hands its
+    /// own ff rows to native_down_rows instead of quantizing them into its hq buffers (which are sized for int8).
+    bool h_f32 = false;
+    /// MXFP4 down rows stored by neuron (mxfp4_by_neuron.hpp) instead of as in the GGUF: the form of every blob behind
+    /// `down_off`, of the same size.  Set for a whole layout at once, see ExpertLayout::down_by_neuron.
+    bool down_by_neuron = false;
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
+/// NemoChonk-Nano (STRATA_NANO; the other shapes run ggml-cpu's formats): routed experts are gate-less MXFP4 (ggml type 39, 17-byte blocks
+/// {e8m0, qs[16]}: value j in the low nibble of qs[j], value j + 16 in the high one) up [n_embd -> n_ff] and down
+/// [n_ff -> n_embd] in the 768-wide latent, ClampedReLU2 with clamp 16 between them, F32 activations (no int8 / VNNI
+/// quantization).  The arithmetic is UP's (src-nemochonk-base nc_cpu_mxfp4*.cpp) step for step.
+constexpr int kMxfp4Type = 39;
+constexpr size_t kMxfp4BlockBytes = 17;
+constexpr float kNanoActClamp = 16.0f;
+/// The F32 "activation format" of an MXFP4 layer (gu_act / d_act): ggml's GGML_TYPE_F32 id.
+constexpr int kNativeActF32 = 0;
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
-/// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
+/// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.  Nano build: only MXFP4 up /
+/// MXFP4 down (kMxfp4Type, no gate, n_ff <= the pool's FF scratch), any other pair is refused.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
@@ -71,12 +88,30 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
 int native_gu_mt_min(int gu_type);
-/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
+/// Nano (MXFP4): ff[t][r] = ClampedReLU2(up_r . x[t]), x[t] the F32 latent native_quant_act copied; nt <= MAXT (8).
+/// Default arithmetic is UP's: one token = its single-row dot, 2..8 tokens = its multi-token row (another rounding);
+/// WindowInvariant gives every token its single-row dot.
+/// The other formats: ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
-/// out[t][r] = down_r . hq[t] for rows r in [r0, r1).
+/// out[t][r] = down_r . hq[t] for rows r in [r0, r1).  Nano (MXFP4): hq[t] is the F32 ff row (h_f32), same
+/// arithmetic rule as native_gu_rows; the router weight is applied by the caller.
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
+
+/// Nano, down rows by neuron (f.down_by_neuron): the neurons of one expert that are not 0 for at least one of nt <= MAXT tokens, in the
+/// order the rows add them, with their values.  Found once an expert, read by every task of its down rows.
+struct NativeActive {
+    int n = 0, nt = 0;
+    std::vector<uint32_t> col;   ///< neuron | (neurons of the same block and lane still to come) << 16
+    std::vector<float> a;        ///< nt values a neuron
+};
+void native_active(const NativeFmt& f, const void* const* hq, int nt, NativeActive& active);
+/// native_down_rows (or its invariant form) by neuron: `active` = native_active's answer for the same f, hq and nt.  The bits are those of
+/// the GGUF's rows (finite weights; a sum that underflowed to -0 may keep its sign).  Any r0, r1; multiples of 32 waste no work.
+/// native_down_rows itself takes f.down_by_neuron too and then looks for the active neurons at every call.
+void native_down_rows_active(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, const NativeActive& active,
+                             NativeArithmetic arithmetic, float* const* out, int r0, int r1);
 
 /// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
 /// Kernels that already satisfy this contract retain their grouped execution.

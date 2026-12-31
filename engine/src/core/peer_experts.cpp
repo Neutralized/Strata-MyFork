@@ -1,5 +1,8 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
+#if defined(STRATA_NANO)
+#include "strata/core/expert_cache.hpp"   // expert_row
+#endif
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -300,6 +303,9 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     std::vector<int64_t> sizes;
     uint64_t used = 0;
     for (const auto& pr : ranked) {
+#if defined(STRATA_NANO)
+        if (!strata::core::expert_row(pr.first)) continue;   // NemoChonk-Nano: a dense / no-FFN block has no experts
+#endif
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
         const uint64_t b = lay.blob_bytes(pr.first);
         const uint64_t b256 = lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
@@ -466,6 +472,9 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
         }
 
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+#if defined(STRATA_NANO)
+        L.down_by_neuron = f.down_by_neuron;
+#endif
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(
             L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
@@ -544,6 +553,9 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
         strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+#if defined(STRATA_NANO)
+        L.down_by_neuron = f.down_by_neuron;
+#endif
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);

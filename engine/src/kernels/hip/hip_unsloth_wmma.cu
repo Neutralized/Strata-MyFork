@@ -15,6 +15,8 @@
 
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
+#include "../cuda/lane_ops.cuh"
+#include "../cuda/fp8_inputs.cuh"
 
 #define GGML_COMMON_DECL_HIP
 #define GGML_COMMON_IMPL_HIP
@@ -22,6 +24,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <type_traits>
 
 namespace strata::kernels::hip_unsloth {
 
@@ -45,17 +48,83 @@ bool hip_device_is_wmma(int dev) {
 //    Y[t, n] = beta * Y[t, n] + sum_k X[t, k] * W[n, k]
 // ===========================================================================
 
-template <typename ElemT>
+#if STRATA_HIP_UNSLOTH_HAS_WMMA
+// 8 accumulated values of one column of Y, a row pointer advanced.  ADD: Y = beta * Y + acc; else Y is written only.
+template <bool ADD>
+__device__ __forceinline__ void hip_store_acc(float* __restrict__ Y, int64_t ldy, int m_base, int hi, int64_t rows, const f32x8_t& acc, float beta) {
+    float* dst = Y + static_cast<int64_t>(m_base + wmma_d_row(0, hi)) * ldy;
+    const int64_t step = (wmma_d_row(1, hi) - wmma_d_row(0, hi)) * ldy;   // (d_row is linear in its first argument)
+#pragma unroll
+    for (int i = 0; i < 8; ++i, dst += step) {
+        if (m_base + wmma_d_row(i, hi) < rows) {
+            if constexpr (ADD) *dst = beta * (*dst) + acc[i];
+            else *dst = acc[i];
+        }
+    }
+}
+// The same for a column of GemmParts: its buffer, stride and format, found once a column.
+struct GemmColumn { void* p; int d; bool half, wide; };
+__device__ __forceinline__ GemmColumn operator+(const GemmParts& y, int64_t n) {
+    int col = y.col0 + static_cast<int>(n), i = 0;
+    while (i < 5 && col >= y.d[i]) { col -= y.d[i]; ++i; }
+    const bool wide = ((y.wide >> i) & 1u) != 0;
+    return {static_cast<char*>(y.o[i]) + static_cast<int64_t>(col) * (wide ? 4 : 2), y.d[i], ((y.half >> i) & 1u) != 0, wide};
+}
+template <bool ADD>
+__device__ __forceinline__ void hip_store_acc(const GemmColumn& c, int64_t, int m_base, int hi, int64_t rows, const f32x8_t& acc, float) {
+    static_assert(!ADD, "parts are written, not added to");
+    const int64_t first = static_cast<int64_t>(m_base + wmma_d_row(0, hi)) * c.d, step = static_cast<int64_t>(wmma_d_row(1, hi) - wmma_d_row(0, hi)) * c.d;
+    if (c.wide) {
+        float* dst = static_cast<float*>(c.p) + first;
+#pragma unroll
+        for (int i = 0; i < 8; ++i, dst += step)
+            if (m_base + wmma_d_row(i, hi) < rows) *dst = acc[i];
+        return;
+    }
+    uint16_t* dst = static_cast<uint16_t*>(c.p) + first;
+#pragma unroll
+    for (int i = 0; i < 8; ++i, dst += step) {
+        if (m_base + wmma_d_row(i, hi) >= rows) continue;
+        const float v = acc[i];
+        if (c.half) {
+            *reinterpret_cast<__half*>(dst) = __float2half(lanes::clamp_half(v));
+        } else {
+            const uint32_t u = __float_as_uint(v);
+            *dst = (u & 0x7FFFFFFFu) > 0x7F800000u ? static_cast<uint16_t>((u >> 16) | 64u) : static_cast<uint16_t>((u + ((u >> 16) & 1u) + 0x7FFFu) >> 16);
+        }
+    }
+}
+// The same for two neighbouring tiles of 16 columns (lanes 16 h .. 16 h + 15 hold a row's 32 values between them) into GemmRelu2.  Every lane
+// computes, also for rows past the last: the rounding looks at the neighbours.
+__device__ __forceinline__ void hip_store_relu2(const GemmRelu2& y, int n, int m_base, int hi, int64_t rows, const f32x8_t& c0, const f32x8_t& c1) {
+    uint16_t* dst = y.o + static_cast<int64_t>(m_base + wmma_d_row(0, hi)) * y.d + n;
+    const int64_t step = static_cast<int64_t>(wmma_d_row(1, hi) - wmma_d_row(0, hi)) * y.d;
+#pragma unroll
+    for (int i = 0; i < 8; ++i, dst += step) {
+        float v[2] = {lanes::clamped_relu2(c0[i], y.act, y.inv_act), lanes::clamped_relu2(c1[i], y.act, y.inv_act)};
+        if (y.fp8) lanes::fp8_round<2>(v);
+        if (m_base + wmma_d_row(i, hi) >= rows) continue;
+        *reinterpret_cast<__half*>(dst) = __float2half(lanes::clamp_half(v[0]));
+        *reinterpret_cast<__half*>(dst + 16) = __float2half(lanes::clamp_half(v[1]));
+    }
+}
+#endif
+// a product's output parameter: F32 rows, GemmParts or GemmRelu2
+template <typename Out> struct GemmOut { using type = Out; };
+template <> struct GemmOut<float> { using type = float* __restrict__; };
+
+template <typename ElemT, bool ADD, typename Out = float>
 __global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
-    float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+    typename GemmOut<Out>::type Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
 #if STRATA_HIP_UNSLOTH_HAS_WMMA
     using Traits = WmmaWave32<ElemT>;
     using frag_t = typename Traits::frag_t;
 
+    constexpr bool two = std::is_same_v<Out, GemmRelu2>;   // its blocks of 32 columns: two tiles a wave
     const int m_tile = static_cast<int>(blockIdx.y) * 16;
-    const int n_tile = static_cast<int>(blockIdx.x) * 16;
+    const int n_tile = static_cast<int>(blockIdx.x) * (two ? 32 : 16);
     if (m_tile >= T || n_tile >= N) return;
 
     const int lane = threadIdx.x;
@@ -63,7 +132,7 @@ __global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
     const int hi = lane >> 4;
     const int k_sub = wmma_k_offset(hi);
 
-    f32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    f32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0}, acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
     const int m_row = m_tile + l16;
     const int n_row = n_tile + l16;
 
@@ -73,30 +142,23 @@ __global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
         if (m_row < T) a_frag = Traits::load_frag(X + static_cast<int64_t>(m_row) * ldx + k_tile + k_sub);
         if (n_row < N) b_frag = Traits::load_frag(W + static_cast<int64_t>(n_row) * ldw + k_tile + k_sub);
         acc = Traits::mma(a_frag, b_frag, acc);
+        if constexpr (two) acc2 = Traits::mma(a_frag, Traits::load_frag(W + static_cast<int64_t>(n_row + 16) * ldw + k_tile + k_sub), acc2);   // (N % 32 == 0)
     }
 
     const int out_n = n_tile + l16;
-    if (out_n < N) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int out_m = m_tile + wmma_d_row(i, hi);
-            if (out_m < T) {
-                float* dst = Y + static_cast<int64_t>(out_m) * ldy + out_n;
-                *dst = (beta == 0.0f) ? acc[i] : (beta * (*dst) + acc[i]);
-            }
-        }
-    }
+    if constexpr (two) hip_store_relu2(Y, out_n, m_tile, hi, T, acc, acc2);
+    else if (out_n < N) hip_store_acc<ADD>(Y + out_n, ldy, m_tile, hi, T, acc, beta);
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y;
     (void) T; (void) N; (void) K; (void) ldy; (void) beta;
 #endif
 }
 
-template <typename ElemT>
+template <typename ElemT, bool ADD, typename Out = float>
 __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
-    float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+    typename GemmOut<Out>::type Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
 #if STRATA_HIP_UNSLOTH_HAS_WMMA
     using Traits = WmmaWave32<ElemT>;
     using frag_t = typename Traits::frag_t;
@@ -160,23 +222,19 @@ __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
     }
 
     const int m_base = m_tile + wave * 16;
-    auto store_c = [&](const f32x8_t& acc, int n_base) {
-        const int out_n = n_base + l16;
-        if (out_n < N) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int out_m = m_base + wmma_d_row(i, hi);
-                if (out_m < T) {
-                    float* dst = Y + static_cast<int64_t>(out_m) * ldy + out_n;
-                    *dst = (beta == 0.0f) ? acc[i] : (beta * (*dst) + acc[i]);
-                }
-            }
-        }
-    };
-    store_c(c0, n_tile + 0);
-    store_c(c1, n_tile + 16);
-    store_c(c2, n_tile + 32);
-    store_c(c3, n_tile + 48);
+    if constexpr (std::is_same_v<Out, GemmRelu2>) {
+        hip_store_relu2(Y, n_tile + l16, m_base, hi, T, c0, c1);
+        if (n_tile + 32 < N) hip_store_relu2(Y, n_tile + 32 + l16, m_base, hi, T, c2, c3);
+    } else {
+        auto store_c = [&](const f32x8_t& acc, int n_base) {
+            const int out_n = n_base + l16;
+            if (out_n < N) hip_store_acc<ADD>(Y + out_n, ldy, m_base, hi, T, acc, beta);
+        };
+        store_c(c0, n_tile + 0);
+        store_c(c1, n_tile + 16);
+        store_c(c2, n_tile + 32);
+        store_c(c3, n_tile + 48);
+    }
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y;
     (void) T; (void) N; (void) K; (void) ldy; (void) beta;
@@ -185,11 +243,11 @@ __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
 
 // High-throughput 128 x 128, BK = 64, 8-wave (256 threads), grouped-tile order, register-prefetched
 // prefill GEMM supporting BOTH gfx11* and gfx12* for FP16 and BF16.
-template <typename ElemT>
+template <typename ElemT, bool ADD, typename Out = float>
 __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
-    float* __restrict__ Y, int M, int N, int K, int64_t ldy, int accumulate) {
+    typename GemmOut<Out>::type Y, int M, int N, int K, int64_t ldy) {   // ADD: Y += the product
 #if STRATA_HIP_UNSLOTH_HAS_WMMA
     using Traits = WmmaWave32<ElemT>;
     using frag_t = typename Traits::frag_t;
@@ -210,13 +268,12 @@ __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
 
     const int num_m = (M + BM - 1) / BM;
     const int num_n = (N + BN - 1) / BN;
-    const int b = static_cast<int>(blockIdx.x);
-    const int group = b / (GM * num_n);
-    const int first_m = group * GM;
-    const int gsize = min(GM, num_m - first_m);
-    const int rem = b % (GM * num_n);
-    const int m0 = (first_m + rem % gsize) * BM;
-    const int n0 = (rem / gsize) * BN;
+    const unsigned b = blockIdx.x, per = static_cast<unsigned>(GM * num_n), group = b / per, rem = b - group * per;
+    const int first_m = static_cast<int>(group) * GM;
+    const unsigned gsize = static_cast<unsigned>(min(GM, num_m - first_m));
+    const unsigned rn = gsize == GM ? rem / GM : rem / gsize;   // a whole group: a shift
+    const int m0 = (first_m + static_cast<int>(rem - rn * gsize)) * BM;
+    const int n0 = static_cast<int>(rn) * BN;
 
     const int sr = tid >> 3;  // 0..31
     const int sq = tid & 7;   // 0..7 (8 x 8 = 64 elems)
@@ -293,31 +350,29 @@ __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
 
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
+        if constexpr (std::is_same_v<Out, GemmRelu2>) {
+            if (n0 + 32 * wn < N) hip_store_relu2(Y, n0 + 32 * wn + l16, m0 + 64 * wm + 16 * i, hi, M, acc[i][0], acc[i][1]);
+            continue;
+        }
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int n = n0 + 32 * wn + 16 * j + l16;
-            if (n >= N) continue;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + wmma_d_row(e, hi);
-                if (m < M) {
-                    float* dst = Y + static_cast<int64_t>(m) * ldy + n;
-                    *dst = accumulate ? (*dst + acc[i][j][e]) : acc[i][j][e];
-                }
-            }
+            if constexpr (!std::is_same_v<Out, GemmRelu2>) if (n < N) hip_store_acc<ADD>(Y + n, ldy, m0 + 64 * wm + 16 * i, hi, M, acc[i][j], 1.0f);
         }
     }
 #else
     (void) X; (void) ldx; (void) W; (void) ldw; (void) Y;
-    (void) M; (void) N; (void) K; (void) ldy; (void) accumulate;
+    (void) M; (void) N; (void) K; (void) ldy;
 #endif
 }
 
-template <typename ElemT>
+template <typename ElemT, typename Out = float>
 bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw,
-                         float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                         typename GemmOut<Out>::type Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                          void* stream) {
-    if (!X || !W || !Y || T <= 0 || N <= 0 || K <= 0) return false;
+    constexpr bool parts = !std::is_same_v<Out, float>, relu2 = std::is_same_v<Out, GemmRelu2>;   // (written only: beta is 0)
+    if constexpr (!parts) { if (!Y) return false; }
+    if (!X || !W || T <= 0 || N <= 0 || K <= 0) return false;
     if (!hip_wmma_device_available()) return false;
     if ((K % 16) != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
@@ -332,15 +387,19 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
 
     if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30)) {
         const unsigned grid = static_cast<unsigned>(((T + 127) / 128) * ((N + 127) / 128));
-        hip_wmma_gemm_128x128_bk64<ElemT><<<grid, 256, 0, s>>>(
-            Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
-            ldy, beta == 1.0f ? 1 : 0);
+        auto k = hip_wmma_gemm_128x128_bk64<ElemT, false, Out>;
+        if constexpr (!parts) { if (beta != 0.0f) k = hip_wmma_gemm_128x128_bk64<ElemT, true>; }
+        k<<<grid, 256, 0, s>>>(Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), ldy);
     } else if (T >= 32 && N >= 32) {
         dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((T + 63) / 64), 1);
-        hip_wmma_gemm_64x64_4w<ElemT><<<grid, 128, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
+        auto k = hip_wmma_gemm_64x64_4w<ElemT, false, Out>;
+        if constexpr (!parts) { if (beta != 0.0f) k = hip_wmma_gemm_64x64_4w<ElemT, true>; }
+        k<<<grid, 128, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     } else {
-        dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>((T + 15) / 16), 1);
-        hip_wmma_gemm_16x16_1w<ElemT><<<grid, 32, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
+        dim3 grid(static_cast<unsigned>(relu2 ? N / 32 : (N + 15) / 16), static_cast<unsigned>((T + 15) / 16), 1);
+        auto k = hip_wmma_gemm_16x16_1w<ElemT, false, Out>;
+        if constexpr (!parts) { if (beta != 0.0f) k = hip_wmma_gemm_16x16_1w<ElemT, true>; }
+        k<<<grid, 32, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     }
     return hipGetLastError() == hipSuccess;
 }
@@ -758,6 +817,18 @@ bool hip_unsloth_wmma_gemm_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
                                 float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                 void* stream) {
     return dispatch_dense_wmma<__bf16>(X, ldx, W, ldw, Y, T, N, K, ldy, beta, stream);
+}
+
+bool hip_unsloth_wmma_gemm_parts(bool f16, const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, const GemmParts& Y,
+                                 int64_t T, int64_t N, int64_t K, void* stream) {
+    if (f16) return dispatch_dense_wmma<_Float16, GemmParts>(X, ldx, W, ldw, Y, T, N, K, N, 0.0f, stream);
+    return dispatch_dense_wmma<__bf16, GemmParts>(X, ldx, W, ldw, Y, T, N, K, N, 0.0f, stream);
+}
+
+bool hip_unsloth_wmma_gemm_relu2(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, const GemmRelu2& Y,
+                                 int64_t T, int64_t N, int64_t K, void* stream) {
+    if (Y.o == nullptr || Y.d < N || !(Y.act > 0.0f) || N % 32 != 0) return false;
+    return dispatch_dense_wmma<_Float16, GemmRelu2>(X, ldx, W, ldw, Y, T, N, K, N, 0.0f, stream);
 }
 
 bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,

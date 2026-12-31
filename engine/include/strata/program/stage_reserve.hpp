@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::program::stage_reserve {
@@ -43,6 +44,30 @@ struct Inputs {
     int64_t pipe_window_mib = 0;    ///< --pipeline-windows: a second verifier on every stage
     int64_t pipe_snap_mib = 0;      ///< --pipeline-windows 2 or more: the first stage's second GDN state
 };
+
+constexpr int64_t kLowFreeMib = 512;       ///< below this the serve log calls a later card's free memory low (#2192)
+constexpr int64_t kReaderPeakMib = 1024;   ///< the picture reader, a process of its own on a later card: 881 to 921 MiB at its peak, rounded up
+constexpr int64_t kWriteSlackMib = 32;     ///< a shortage up to this is left alone (CUDA0's loop under WDDM)
+constexpr int64_t kGiveMarginMib = 64;     ///< given back on top of a shortage, so that one more try is enough (CUDA0's loop)
+
+/// What must still be free on a later card once its slots are written: what is allocated later, and the least the card must end with.
+/// `kept`: the bytes its plan left out of the slots, `reserve_mib` of them the card's reserve and the rest what is allocated later.
+/// Not the whole reserve: Windows lowers this process's budget while a big cache is written, by 795 to 1,103 MiB in 111
+/// traced starts of a 16 GB card, a different amount each time.  A larger reserve covers that; a guess of it here would only move the
+/// slot count from start to start.
+inline int64_t after_write_bytes(int64_t kept, int64_t reserve_mib, bool vision) {
+    return kept - (std::max<int64_t>(reserve_mib - (vision ? kReaderPeakMib : kLowFreeMib), 0) << 20);
+}
+/// The bytes of slots to give back when `free_bytes` are free and `want` must be; 0: enough is free.
+inline int64_t give_back_bytes(int64_t free_bytes, int64_t want) {
+    return free_bytes >= want - (kWriteSlackMib << 20) ? 0 : want - free_bytes + (kGiveMarginMib << 20);
+}
+/// The slots left of `n` when the last ones give back `give` bytes (`bytes(i)`: slot i's), never fewer than `least`.
+template <typename Bytes>
+size_t slots_left(size_t n, int64_t give, size_t least, Bytes bytes) {
+    while (give > 0 && n > least) give -= bytes(--n);
+    return n;
+}
 
 /// What the plan keeps free on the card, in MiB (generate.cpp's `reserve` before the shift).
 inline int64_t reserve_mib(const Inputs& in) {

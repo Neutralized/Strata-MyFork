@@ -11,6 +11,10 @@ namespace strata::core {
 /// STRATA_RESIDENT_PIN: "0" keeps the RAM copy pageable (ordinary memory, not locked); unset or any other value keeps it
 /// page-locked, the default.  One reading for --resident-experts, --resident-budget-gib and the automatic RAM copy.
 inline bool resident_pin_from_env(const char* value) {
+#if defined(STRATA_NANO) && defined(_WIN32)
+    // Unset: pageable, with STRATA_SPLIT_PIN_LAST_GIB's 12 GiB pinned on a layer split (user, 2026-12-21: 0x119)
+    if (value == nullptr) return false;
+#endif
     return !(value != nullptr && std::strcmp(value, "0") == 0);
 }
 
