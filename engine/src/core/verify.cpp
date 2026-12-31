@@ -2083,27 +2083,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
             }
-            // STRATA_DF_PLE (opt-in: STRATA_DF_PLE=1): the window's post-projection steps in one pass, bitwise the per-token loop
-            // below (the norms divide at run time as its norms do; the history advances token by token), which also
-            // writes the commit's history snapshots.  Scratch: layer 0's expert rows, combined by now, and the
-            // hyper-connection read's `lo_`, which the read below rewrites.
-            static const bool ple_post_env = [] {
-                const char* e = std::getenv("STRATA_DF_PLE");
-                return e != nullptr && std::atoi(e) != 0;
-            }();
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+            // The window's post-projection steps in one pass, bitwise the per-token loop below (the norms divide at run
+            // time as its norms do; the history advances token by token), which also writes the commit's history
+            // snapshots.  Scratch: layer 0's expert rows, combined by now, and the hyper-connection read's `lo_`, which
+            // the read below rewrites.  A batch window's rows have histories of their own: the loop.
+            const bool ple_post = ple_batch_kv && !batch_rec_;
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
-            const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
+            const bool multi_write = dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             if (ple_post) {
                 float* qn = parts_ + (size_t) tb * K * N;           // n x 10240 (K * N = 25600 per row)
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
                 float* pgate = lo_ + (size_t) tb * g.hc_lr;         // n x 4
                 try {
-                    if (gr_native_mmvf_enabled())   // gr_write's native write for the n rows in one launch
-                        native_gr_post_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, Rt(tb), (int) N, (int) HC, n, HC * N,
-                                             N, HC, cs);
-                    else
+                    if (!multi_write)
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                     native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
                                                   ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
