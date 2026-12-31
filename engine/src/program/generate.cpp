@@ -34,9 +34,7 @@
 #include "strata/platform/tick.hpp"
 #include "strata/core/host_scan.hpp"
 #include "strata/core/one_worker.hpp"
-#if defined(STRATA_NANO)
 #include "strata/core/token_list.hpp"
-#endif
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -1725,39 +1723,7 @@ void extra_sources_append(const int32_t* t, size_t n) {
     for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
 }
 
-#if defined(STRATA_NANO)
 using strata::core::parse_i64_list;
-#else
-bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
-    out.clear();
-    if (s == nullptr) { err = "token list was empty"; return false; }
-    // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
-    // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
-    const size_t slen = std::strlen(s);
-    if (slen >= 64) out.reserve(slen / 5);
-    const char* p = s;
-    const char* const end = s + slen;
-    auto is_delim = [](unsigned char c) {
-        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    while (p < end) {
-        while (p < end && is_delim((unsigned char) *p)) ++p;
-        if (p >= end) break;
-        const char* tok_start = p;
-        while (p < end && !is_delim((unsigned char) *p)) ++p;
-        int32_t id = 0;
-        const auto parsed = std::from_chars(tok_start, p, id);
-        if (parsed.ec != std::errc{} || parsed.ptr != p || id < 0) {
-            err = "invalid token id: expected an integer in [0, 2147483647]";
-            out.clear();
-            return false;
-        }
-        out.push_back(id);
-    }
-    if (out.empty()) { err = "token list was empty"; return false; }
-    return true;
-}
-#endif
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
@@ -1779,17 +1745,9 @@ struct Drive {
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
     Drive* t = (Drive*) user;
-#if defined(STRATA_NANO)
     const int64_t a = strata::platform::tick_ns();
-#else
-    const Clock::time_point a = Clock::now();
-#endif
     strata::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
-#if defined(STRATA_NANO)
     t->cpu_ms += strata::platform::tick_ms(a, strata::platform::tick_ns());
-#else
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-#endif
     ++t->calls;
     // THE ROUTING TRACE.  Written AFTER the dispatch so the layer index is still this layer's: `d.layers` is
     // advanced by the adapter as it consumes the blob, and reading it after the call is the same value the
@@ -1824,16 +1782,10 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     // window-invariant arithmetic (Qwen4's formats are bit-exact across group sizes under Default; MXFP4 is not).
     arithmetic = strata::kernels::cpu::NativeArithmetic::WindowInvariant;
     t->d.x_first = !t->l3_routers.empty();   // the prefetch below reads x_f
+#endif
     const int64_t a = strata::platform::tick_ns();
-#else
-    const Clock::time_point a = Clock::now();
-#endif
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
-#if defined(STRATA_NANO)
     t->cpu_ms += strata::platform::tick_ms(a, strata::platform::tick_ns());
-#else
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-#endif
     ++t->calls;
     // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
     // pick from the RAM copy into their caches (a prediction moves no data the plan depends on)
@@ -2112,9 +2064,7 @@ struct PlDiag {
     strata::core::Verifier* v[2][2] = {};
     std::atomic<int> a_seq{0}, a_bits{0}, b_bits{0}, d_bits{0}, chain_kind{0}, doomed{0}, ending{0}, chain_live{0};
     std::atomic<long long> iters{0};
-#if defined(STRATA_NANO)
     static void put(std::atomic<int>& a, int v) { if (a.load(std::memory_order_relaxed) != v) a.store(v, std::memory_order_relaxed); }
-#endif
 };
 PlDiag g_pl_diag;
 void pl_diag_print(std::FILE* f) {
@@ -16887,7 +16837,6 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
-#if defined(STRATA_NANO)
                 namespace scan = strata::core::scan;
                 const int ne = (int) g.n_expert;
                 for (int b = 0; b < ne; b += 64) {   // the missing experts routed often enough
@@ -16895,13 +16844,7 @@ int main(int argc, char** argv) {
                     scan::each_bit(scan::negative_bits(r + b, nb) & scan::at_least_bits(u + b, nb, 2.0f), b, [&](int32_t e) {
                         if (!(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e);
                     });
-#else
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
-#endif
                 }
-#if defined(STRATA_NANO)
                 if (cand.empty()) continue;
                 for (int b = 0; b < ne; b += 64) {   // the resident ones
                     const int nb = std::min(64, ne - b);
@@ -16911,9 +16854,6 @@ int main(int argc, char** argv) {
                     });
                 }
                 if (vict.empty()) continue;
-#else
-                if (cand.empty() || vict.empty()) continue;
-#endif
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
@@ -17357,17 +17297,9 @@ int main(int argc, char** argv) {
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
-#if !defined(STRATA_NANO)
-                    a_usage = drive.d.usage;
-#endif
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
-#if defined(STRATA_NANO)
                     snapshot_usage(a_usage);
-#else
-                    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
-                    for (float& v : drive.d.usage) v *= o.adapt_decay;
-#endif
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -17519,15 +17451,11 @@ int main(int argc, char** argv) {
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
-#if defined(STRATA_NANO)
             {
                 const int32_t* const r = host_res.data();
                 uint8_t* const y = resident.data();
                 for (size_t i = 0, m = host_res.size(); i < m; ++i) y[i] = r[i] >= 0;
             }
-#else
-            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-#endif
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
@@ -20857,14 +20785,9 @@ int main(int argc, char** argv) {
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
 #if defined(STRATA_NANO)
-#if defined(STRATA_NANO)
             if (use_mtp) mtp.set_embd_rows(sp.embd_rows, geni ? n : 0);   // the drafter embeds the prompt's tokens itself
 #endif
             const bool bad = strata::core::scan::first_outside(ids.data(), ids.size(), n_vocab) < ids.size();
-#else
-            bool bad = false;
-            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
-#endif
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
@@ -20891,13 +20814,7 @@ int main(int argc, char** argv) {
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
                 const int64_t L = (int64_t) pre.size();
-#if defined(STRATA_NANO)
                 if (L < 1 || L > n - 1 || strata::core::shared_prefix(pre, ids) < (size_t) L) return false;
-#else
-                if (L < 1 || L > n - 1) return false;
-                for (int64_t i = 0; i < L; ++i)
-                    if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
-#endif
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
@@ -21116,14 +21033,7 @@ int main(int argc, char** argv) {
                 const std::vector<ImgKey>* deep_imgs = nullptr;
                 auto tokens_match = [&](const std::vector<int32_t>& pre) {
                     const int64_t L = (int64_t) pre.size();
-#if defined(STRATA_NANO)
                     return L >= 1 && L <= n - 1 && strata::core::shared_prefix(pre, ids) == (size_t) L;
-#else
-                    if (L < 1 || L > n - 1) return false;
-                    for (int64_t i = 0; i < L; ++i)
-                        if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
-                    return true;
-#endif
                 };
                 auto consider = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
                     if ((int64_t) pre.size() > std::max(deep, resume) && tokens_match(pre) &&
@@ -23067,12 +22977,7 @@ int main(int argc, char** argv) {
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
-#if defined(STRATA_NANO)
                             if ((int64_t) c.ids.size() <= q && strata::core::shared_prefix(c.ids, ids) == c.ids.size())
-#else
-                            if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                    [](int32_t x, int64_t y) { return (int64_t) x == y; }))
-#endif
                                 sl.checks.push_back(c);
                         yielded_at = q;
                         yielded_slot = ys;
@@ -23796,11 +23701,7 @@ int main(int argc, char** argv) {
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
                 sfx.reset();
-#if defined(STRATA_NANO)
                 sfx.append(ids.data(), ids.size());
-#else
-                for (int64_t t : ids) sfx.append((int32_t) t);
-#endif
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -23900,15 +23801,11 @@ int main(int argc, char** argv) {
                 return true;
             };
             const int64_t rounds_at_start = rounds;
-#if defined(STRATA_NANO)
             {
                 const size_t at = consumed.size();
                 consumed.resize(at + (size_t) p);
                 strata::core::scan::narrow(ids.data(), (size_t) p, consumed.data() + at);
             }
-#else
-            for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
-#endif
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
@@ -24304,7 +24201,6 @@ int main(int argc, char** argv) {
                 }();
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
                 while (true) {
-#if defined(STRATA_NANO)
                     {   // this thread is the only writer
                         PlDiag& pd = g_pl_diag;
                         pd.iters.store(pd.iters.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -24317,17 +24213,6 @@ int main(int argc, char** argv) {
                         PlDiag::put(pd.doomed, doomed ? 1 : 0);
                         PlDiag::put(pd.ending, ending ? 1 : 0);
                     }
-#else
-                    g_pl_diag.iters.fetch_add(1, std::memory_order_relaxed);
-                    g_pl_diag.a_seq.store(A.seq, std::memory_order_relaxed);
-                    g_pl_diag.a_bits.store(pw_bits(A), std::memory_order_relaxed);
-                    g_pl_diag.b_bits.store(pw_bits(B), std::memory_order_relaxed);
-                    g_pl_diag.d_bits.store(pw_bits(D), std::memory_order_relaxed);
-                    g_pl_diag.chain_kind.store(chain_kind, std::memory_order_relaxed);
-                    g_pl_diag.chain_live.store(mtp.chain_live() ? 1 : 0, std::memory_order_relaxed);
-                    g_pl_diag.doomed.store(doomed ? 1 : 0, std::memory_order_relaxed);
-                    g_pl_diag.ending.store(ending ? 1 : 0, std::memory_order_relaxed);
-#endif
                     // ---- --adapt-async: the round in flight moves on between verdicts too (at most every 0.5 ms)
                     if (ajob && astate != AState::Idle) {
                         const double t = ms_now();
@@ -27492,13 +27377,8 @@ int main(int argc, char** argv) {
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-#if defined(STRATA_NANO)
                 std::vector<float> usnap(drive.d.usage.size());
                 strata::core::scan::usage_round(drive.d.usage.data(), usnap.size(), nullptr, o.adapt_decay, usnap.data());
-#else
-                std::vector<float> usnap = drive.d.usage;
-                for (float& v : drive.d.usage) v *= o.adapt_decay;
-#endif
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
