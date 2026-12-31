@@ -2838,12 +2838,17 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     return true;
 }
 
-void MtpDrafter::record_pick(int j, cudaStream_t cs) {
+bool MtpDrafter::record_pick(int j, cudaStream_t cs, std::string& err) {
     strata::kernels::DraftPick p;
     p.logits = head_logits_; p.n = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_); p.table = dhead_ != nullptr ? dvocab_ : nullptr;
     p.R = R_; p.R_next = Rin_; p.R_words = g_->hc * g_->n_embd;
     p.tok = tok_; p.force = force_on_ ? m_force_ : nullptr; p.out = m_out_; p.prob = m_prob_; p.j = j; p.scratch = pick_scratch_;
-    strata::kernels::draft_pick(p, cs);
+    try {
+        strata::kernels::draft_pick(p, cs);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
     g_mp.stamp(15, cs);
     return true;
 }
@@ -2924,7 +2929,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         coupled_rec_ = false;
     }
     const bool pick = ok && joined_ && !coupled;
-    if (pick) record_pick(0, cs_);
+    if (pick) ok = record_pick(0, cs_, err);
     else if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
@@ -2953,7 +2958,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     step_in_ = nullptr;
     coupled_rec_ = false;
     const bool pick = ok && joined_ && !coupled;
-    if (pick) record_pick(j, cs_);
+    if (pick) ok = record_pick(j, cs_, err);
     else if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;

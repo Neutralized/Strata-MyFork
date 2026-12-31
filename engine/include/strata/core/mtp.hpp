@@ -313,7 +313,7 @@ private:
     /// Norms, rotations and appends of the attention's inputs in one launch: K and V of T rows, row 0's query.  False: not recorded.
     bool record_prepare(int T, const int32_t* step, bool with_q, bool with_kv, cudaStream_t cs);
     void record_joined_end(cudaStream_t cs);    ///< the joined layer behind its attention: router, experts, last read, head
-    void record_pick(int j, cudaStream_t cs);   ///< draft j of a joined step and what step j + 1 starts from
+    bool record_pick(int j, cudaStream_t cs, std::string& err);   ///< draft j of a joined step and what step j + 1 starts from
 #endif
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);

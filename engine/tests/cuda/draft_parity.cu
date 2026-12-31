@@ -640,9 +640,9 @@ void pick(std::mt19937& rng) {
         a.logits = l; a.n = n; a.table = dt; a.R = R; a.R_next = R1; a.R_words = HC * N; a.tok = t1; a.force = force; a.out = out1; a.prob = p1; a.j = J; a.scratch = ps;
         k::draft_pick(a, s);
     };
-    int cases = 0, bad = 0;
+    int cases = 0, bad = 0, none = 0;
     double e0 = 0, e1 = 0;
-    auto one = [&](const std::vector<float>& h, int f, bool prob) {
+    auto one = [&](const std::vector<float>& h, int f) {
         const int n = (int) h.size();
         if (n < 1 || !inside(r(l, n)) || !inside(r(dt, n)) || !inside(r(R, HC * N)) || !inside(r(R1, HC * N))) stop("pick", "an address outside its buffer");
         force[J] = f;
@@ -660,9 +660,14 @@ void pick(std::mt19937& rng) {
             ++bad;
             std::printf("  case %d (%d logits): token %d, before %d\n", cases, n, out1[J], out0[J]);
         }
-        if (!prob) return;
-        const double top = *std::max_element(h.begin(), h.end());
-        double sum = 0;
+        double top = -INFINITY, sum = 0;
+        bool nan = false;
+        for (float v : h) { nan = nan || v != v; if (v > top) top = v; }
+        if (nan || std::isinf(top)) {   // no draft: --spec-min-p must not let it pass
+            ++none;
+            if (p1[J] != 0.0f) { ++bad; std::printf("  case %d (%d logits): probability %g, not 0\n", cases, n, p1[J]); }
+            return;
+        }
         for (float v : h) sum += std::exp(v - top);
         e0 = std::max(e0, std::fabs(p0[J] * sum - 1)); e1 = std::max(e1, std::fabs(p1[J] * sum - 1));
     };
@@ -674,17 +679,21 @@ void pick(std::mt19937& rng) {
             if (c == 3) h[n - 1] = 25.f;                                             // the last, and a forced token
             if (c == 4) { for (auto& v : h) v = -INFINITY; if (n > 3) h[3] = -1e30f; }
             if (c == 5) for (int i = 0; i < n; ++i) h[i] = i % 3 == 1 ? -0.f : i % 3 == 2 ? 0.f : -1.f - (i % 7);   // -0 equals +0
-            one(h, c == 3 ? 4242 : -1, c < 4);
+            one(h, c == 3 ? 4242 : -1);
         }
-    one(std::vector<float>(3000, -INFINITY), -1, false);                              // nothing to choose: index 0
-    { std::vector<float> h(3000, 1.f); h[2] = NAN; h[2999] = 2.f; one(h, -1, false); }   // a NaN is never chosen
+    one(std::vector<float>(3000, -INFINITY), -1);                              // nothing to choose: index 0
+    { std::vector<float> h(3000, 1.f); h[2] = NAN; h[2999] = 2.f; one(h, -1); }   // a NaN is never chosen
+    for (const int n : {1, 3000, 62102}) one(std::vector<float>(n, NAN), -1);
+    { std::vector<float> h(62102, 1.f); for (int i = 1024; i < 4096; ++i) h[i] = NAN; one(h, -1); }   // blocks of NaN between good ones
+    { std::vector<float> h(62102, 1.f); h[62101] = NAN; one(h, -1); }
+    { std::vector<float> h(3000, 1.f); h[7] = INFINITY; one(h, -1); }
     check(bad == 0, "pick: another token, next row or a neighbour's word");
     check(guard(ps, k::draft_pick_scratch_bytes()) && guard(R1, HC * N) && guard(t1, 1), "pick: written past the end");
     std::vector<float> h(62102);
     for (auto& v : h) v = nd(rng);
-    one(h, -1, true);   // checked once, then the same logits again for the times
+    one(h, -1);   // checked once, then the same logits again for the times
     const double a = us([&] { argmax(62102); rest(62102); }), b = us([&] { fresh(62102); });
-    std::printf("%-44s %d cases: %s; probability's error %.1e -> %.1e   %6.1f -> %6.1f us\n", "the token, its probability, the next row", cases, bad ? "FAIL" : "the same tokens", e0, e1, a, b);
+    std::printf("%-44s %d cases (%d without a probability): %s; probability's error %.1e -> %.1e   %6.1f -> %6.1f us\n", "the token, its probability, the next row", cases, none, bad ? "FAIL" : "the same tokens", e0, e1, a, b);
     check(e1 < 2e-6, "pick: the probability");
 }
 
