@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 #include <cuda_runtime.h>
 #include "strata/prefill/moe_fused_iq.hpp"
@@ -33,7 +34,9 @@ int main() {
     if (!fused::native_supported(8, 8)) { std::printf("Q8_0 experts are not on the fused kernels here (STRATA_PF_FUSED=1)\n"); return 77; }
     std::mt19937_64 rng(11);
     const int64_t kRows = kMaxT * K;
-    Dev<uint8_t> blobs((size_t) (E * kStep)), tables(fused::group_bytes(kRows, (int) E)), xa(fused::act_bytes(kMaxT, N)), ha(fused::act_bytes(kRows, FF));
+    constexpr size_t kPad = 4096;   // behind the tables, the tokens' int8 rows and H: no launch may write past the sizes the prompt path takes for them
+    Dev<uint8_t> blobs((size_t) (E * kStep)), tables(fused::group_bytes(kRows, (int) E) + kPad), xa(fused::act_bytes(kMaxT, N) + kPad), ha(fused::act_bytes(kRows, FF) + kPad);
+    size_t past = 0;
     Dev<float> x((size_t) (kMaxT * N)), dm((size_t) (kRows * N));
     Dev<int32_t> bounds((size_t) E + 1), src((size_t) kRows);
     {
@@ -66,6 +69,8 @@ int main() {
         for (int32_t r : sr) need(r >= 0 && r < T, "a row names no token");
         bounds.up(bnd);
         src.up(sr);
+        const std::pair<uint8_t*, size_t> ends[3] = {{tables.p, fused::group_bytes(T * K, (int) order.size())}, {xa.p, fused::act_bytes(T, N)}, {ha.p, fused::act_bytes(T * K, FF)}};
+        for (const auto& [p, n] : ends) need(cudaMemset(p + n, 0xA5, kPad) == cudaSuccess, "pad");
         need(cudaMemset(dm.p, 0xFF, (size_t) (T * K * N) * 4) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "clear");
         const auto t0 = std::chrono::steady_clock::now();
         fused::quantize_act_native(x.p, T, N, xa.p, s);
@@ -83,6 +88,11 @@ int main() {
         need(cudaStreamSynchronize(s) == cudaSuccess, "launch");
         us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         need(cudaMemcpy(host.data(), dm.p, (size_t) (T * K * N) * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "read back");
+        for (const auto& [p, n] : ends) {
+            uint8_t pad[kPad];
+            need(cudaMemcpy(pad, p + n, kPad, cudaMemcpyDeviceToHost) == cudaSuccess, "read the pad");
+            for (uint8_t v : pad) past += v != 0xA5;
+        }
         std::vector<float> out((size_t) (T * K * N));
         for (int64_t i = 0; i < T * K; ++i) std::memcpy(out.data() + i * N, host.data() + (int64_t) slot[(size_t) i] * N, (size_t) N * 4);
         return out;
@@ -115,6 +125,7 @@ int main() {
         std::printf("T %5lld: %2zu experts, id order %6.0f us, another order in groups %6.0f us, control %s, %zu odd values\n", (long long) T, routed.size(), t_old,
                     t_new, told ? "differs" : "DOES NOT DIFFER", odd);
     }
-    std::printf("%s: %d orders, %d bad\n", bad == 0 ? "PASS" : "FAIL", checks, bad);
+    bad += past != 0;
+    std::printf("%s: %d orders, %d bad, %zu bytes written past the buffers\n", bad == 0 ? "PASS" : "FAIL", checks, bad, past);
     return bad == 0 ? 0 : 1;
 }

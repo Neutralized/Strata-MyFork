@@ -1310,6 +1310,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(refill_slots_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
   endif()
 
+  # The prompt path's buffers: bytes_needed against carve for every chunk size (addresses only, no model, no kernels; the q4_lite shape).
+  if(STRATA_SHAPE STREQUAL "q4_lite")
+    add_executable(prompt_layout_sizes_test EXCLUDE_FROM_ALL tests/prefill/prompt_layout_sizes_test.cpp)
+    target_include_directories(prompt_layout_sizes_test PRIVATE ${_strata_gpu_include_directories} src/prefill)
+    target_compile_definitions(prompt_layout_sizes_test PRIVATE $<TARGET_PROPERTY:strata_prefill,COMPILE_DEFINITIONS>)
+    target_link_libraries(prompt_layout_sizes_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  endif()
+
   # The staged prompt walk's expert order (cached first, streamed in groups) against id order, bit for bit (GPU, synthetic, no model; the q4_lite expert shape).
   if(STRATA_SHAPE STREQUAL "q4_lite")
     add_executable(expert_order_test EXCLUDE_FROM_ALL tests/prefill/expert_order_test.cpp)
