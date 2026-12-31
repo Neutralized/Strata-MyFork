@@ -7643,16 +7643,9 @@
   {
    "name": "STRATA_DOORBELL_STORE",
    "backends": [
-    "hip",
     "sycl"
    ],
    "reads": [
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 359,
-     "backend": "hip",
-     "fn": "env_on"
-    },
     {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 190,

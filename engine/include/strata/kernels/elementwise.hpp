@@ -130,13 +130,16 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
 /// device-to-host memcpy nodes (copy-engine operations in the middle of the layer chain) and the ring kernel.
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream);
-/// #649 (HIP, STRATA_DOORBELL_STORE=1; Nano's windows): the ring stored as `value` instead of incremented over PCIe.
+/// #649: the ring stored as `value` (the step's own number) instead of incremented over PCIe; the host clears the word before a window.
 /// `weights_out` may be null: the weights are then neither read nor published.
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream);
+/// Without the weights, and `x` only if an expert is not in VRAM (d_res); the second form with the ring stored as `value`.
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+void doorbell_publish_res_value(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
+                                float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t value, void* stream);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);

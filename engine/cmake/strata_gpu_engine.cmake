@@ -684,6 +684,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_handoff COMMAND hip_handoff)
       list(APPEND _strata_hip_tests hip_handoff)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/doorbell_parity.cpp")
+      # a window's rings to the host's experts: number, rows and ids at every ring, stored against counted
+      add_executable(hip_doorbell_parity tests/hip/doorbell_parity.cpp)
+      target_link_libraries(hip_doorbell_parity PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME hip_doorbell_parity COMMAND hip_doorbell_parity)
+      set_tests_properties(hip_doorbell_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      list(APPEND _strata_hip_tests hip_doorbell_parity)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/mapped_alias.cpp")
       # #325: reports what a hipHostGetDevicePointer alias is on this stack (on Windows: the host pointer, and a
       # D2D copy into it does not land - hip_handoff's timeout there). A diagnosis: exits 0 whenever it ran.
