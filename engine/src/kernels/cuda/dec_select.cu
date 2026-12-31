@@ -217,8 +217,22 @@ bool dec_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     check("dec_block_topk");
     return true;
 }
+bool dec_select_reserve(void* stream) {
+    // one step row of zeros (no cells: the kernel returns at once); scores and ids are not touched, but are given valid memory
+    int32_t* row = nullptr;
+    if (cudaMalloc(&row, kStepCount * sizeof(int32_t)) != cudaSuccess) { cudaGetLastError(); return false; }
+    bool ok = cudaMemsetAsync(row, 0, kStepCount * sizeof(int32_t), (cudaStream_t) stream) == cudaSuccess;
+    if (ok) {
+        dec_block_topk_kernel<<<1, TT, 0, (cudaStream_t) stream>>>((const float*) row, row, 1LL, 1LL, row);
+        ok = cudaGetLastError() == cudaSuccess;
+    }
+    ok = cudaStreamSynchronize((cudaStream_t) stream) == cudaSuccess && ok;
+    cudaFree(row);
+    return ok;
+}
 #else
 bool dec_block_scores(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, float*, void*) { return false; }
 bool dec_block_topk(const float*, const int32_t*, int64_t, int64_t, int64_t, int32_t*, void*) { return false; }
+bool dec_select_reserve(void*) { return true; }
 #endif
 }  // namespace strata::kernels

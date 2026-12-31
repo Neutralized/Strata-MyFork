@@ -86,6 +86,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/dec_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -4090,6 +4091,11 @@ bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
     cudaGraphExec_t& exec_t = read_rec_ ? exec_read_[ar_off_ ? 1 : 0][sel_long_][T] : ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
     if (exec_t != nullptr) return true;
+    // before this stage's first window: grown behind a window's host waits, the scratch would keep the launch from returning
+    if (!sel_reserved_) {
+        if (!strata::kernels::dec_select_reserve(cs_)) { err = "verify: reserving the selection's scratch memory failed"; return false; }
+        sel_reserved_ = true;
+    }
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
