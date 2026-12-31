@@ -606,7 +606,8 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
 
     nx_u4a1 wreg[WPT];
     uint32_t we[WPT];
-    uint4 xreg[XPT];
+    typedef uint32_t nx_u4 __attribute__((ext_vector_type(4)));
+    nx_u4 xreg[XPT];   // a plain vector: HIP's uint4 is a class, and the compiler of ROCm 10.2.0 keeps an array of it in scratch or shared memory
     int xrow[XPT];   // the activation row of each staged chunk (-1: padding), set once a pass: no index load in the K loop
     // by neuron: the thread's columns are 8 u + col8 of block w, its rows 32 row32 .. + 31 of the 128.  The rows of a row32 are staged a few
     // banks further on (skew, in words), so that a wave's 32 stores of one word go to 32 banks
@@ -640,8 +641,9 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
         for (int u = 0; u < XPT; ++u) {
             const int i = threadIdx.x + u * NT;
             const int c = i & 31;
-            xreg[u] = make_uint4(0, 0, 0, 0);
-            if (xrow[u] >= 0) xreg[u] = *reinterpret_cast<const uint4*>(A + (int64_t) xrow[u] * K + ks + c * 8);
+            nx_u4 v = {0, 0, 0, 0};
+            if (xrow[u] >= 0) v = *reinterpret_cast<const nx_u4*>(A + (int64_t) xrow[u] * K + ks + c * 8);
+            xreg[u] = v;
         }
     };
     auto store_slice = [&]() {
@@ -685,7 +687,7 @@ __global__ void __launch_bounds__(NW * 32) nano_fast_kernel(const unsigned long 
             const int i = threadIdx.x + u * NT;
             const int r = i >> 5, c = i & 31;
             if (MODE == 0) {
-                if (r < MR) *reinterpret_cast<uint4*>(s_x + (r * kXs + c * 8) * 2) = xreg[u];
+                if (r < MR) *reinterpret_cast<nx_u4*>(s_x + (r * kXs + c * 8) * 2) = xreg[u];
             } else {
                 // 4 consecutive threads = one 32-value block
                 const uint32_t uu[4] = {xreg[u].x, xreg[u].y, xreg[u].z, xreg[u].w};
