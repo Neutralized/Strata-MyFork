@@ -24,6 +24,7 @@
 #endif
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -231,6 +232,24 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
+    // RDNA, every projection BF16: two launches.  The first holds the activated rows silu(gate x) * (up x), computed where both products
+    // end, and the token's scalar gate; the second the down projection, scaled by the sigmoid of that gate as it is stored.  `up` is not used.
+#ifdef STRATA_WITH_LOOP
+    const bool plain = !has_sh_lora;
+#else
+    const bool plain = true;
+#endif
+    if (plain && !gate_deferred && native_bf16 && nw.gate_type == 30 && nw.up_type == 30 && nw.down_type == 30 && dec_products_ok(n_embd) && dec_products_ok(n_ff)) {
+        DecPart in[2], down;
+        in[0].w = (const uint16_t*) nw.gate_data; in[0].w2 = (const uint16_t*) nw.up_data; in[0].out = kDecSwiglu;
+        in[0].y = gate; in[0].ldy = n_ff; in[0].n_out = (int) n_ff;
+        in[1].w = gate_inp_bf16; in[1].y = g; in[1].ldy = 1; in[1].n_out = 1;
+        dec_products(in, 2, x, n_embd, n_embd, n_tok, stream);
+        down.w = (const uint16_t*) nw.down_data; down.out = kDecScaled; down.a = g;
+        down.y = out; down.ldy = n_embd; down.n_out = (int) n_embd;
+        dec_products(&down, 1, gate, n_ff, n_ff, n_tok, stream);
+        return;
+    }
     // STRATA_DENSE_BF16 (native type 30): a projection the file keeps BF16 is read as BF16 on the FP32 rows
     // (bf16_gemv_fp32_mmvf_multi); its siblings keep their MMVQ, without the IL / pair forms (they assume both are native)
     const bool bf_g = nw.gate_type == 30, bf_u = nw.up_type == 30, bf_d = nw.down_type == 30;
