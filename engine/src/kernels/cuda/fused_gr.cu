@@ -4263,7 +4263,10 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO)
-namespace { int g_dec_hc[64] = {}; }   // per card, set by fused_gr_check: 0 not checked, 1 not used, 2 the read is dec_hc_read
+namespace {
+int g_dec_hc[64] = {};   // per card, set by fused_gr_check: 0 not checked, 1 not used, 2 the read is dec_hc_read
+bool dec_hc_here() { int dev = 0; return cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_dec_hc[dev] == 2; }
+}  // namespace
 #endif
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                       unsigned long long* stamp_buf, int stamp_i0) {
@@ -4298,6 +4301,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO)
+        if (dec_hc_here() && dec_hc_read(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) return q8;
+#endif
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
@@ -4322,10 +4328,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO)
-    {
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_dec_hc[dev] == 2 && dec_hc_read(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) return q8;
-    }
+    if (dec_hc_here() && dec_hc_read(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) return q8;
 #endif
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
     static const int v3_env = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();

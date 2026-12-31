@@ -19,6 +19,7 @@ void prepare_checks();   // dec_attention_parity.cu
 void selection_checks();
 void attend_checks();
 void hc_checks();   // dec_hc_parity.cu
+void hc_q8_checks();
 void head_checks();   // dec_head_parity.cu
 void q8_recurrent_checks();   // dec_q8_parity.cu
 void q8_shared_checks();
@@ -124,7 +125,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32   // what the engine sets on these cards (arch_defaults.cpp): the kernels before the change read it
     _putenv_s("STRATA_MMVF_ROWS", "1"); _putenv_s("STRATA_TSUM", "1"); _putenv_s("STRATA_SMALL_UNR", "3");
     _putenv_s("STRATA_ATTN_LANECELL", "1"); _putenv_s("STRATA_ATTN_MERGE_V2", "1");
-    _putenv_s("STRATA_HC_SPLIT", "2");
+    _putenv_s("STRATA_HC_SPLIT", "2"); _putenv_s("STRATA_GR_Q32_G", "2"); _putenv_s("STRATA_GR_Q8_PFS", "1");
 #else
     setenv("STRATA_MMVF_ROWS", "1", 1); setenv("STRATA_TSUM", "1", 1); setenv("STRATA_SMALL_UNR", "3", 1);
 #endif
@@ -148,6 +149,7 @@ int main(int argc, char** argv) {
         for (int set = 0; set < 32; ++set) { g_times = set == 0; hc_checks(); }
     g_times = true;
     if (part.empty() || part == "head") head_checks();
+    if (part.empty() || part == "hcq8") hc_q8_checks();
     if (part.empty() || part == "route") route_checks();
     if (part.empty() || part == "q8recurrent") q8_recurrent_checks();
     if (part.empty() || part == "q8shared") q8_shared_checks();
