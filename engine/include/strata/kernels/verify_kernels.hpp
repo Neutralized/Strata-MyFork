@@ -106,7 +106,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).  AMD: 16 bytes a
 /// load where dst and src begin on 16 (a mapped read crosses the link whatever its size).
-/// A wait that gave up (see wait_flag_ge) leaves zeros in dst: an empty plan.
+/// Zeros in dst (an empty plan) where this wait or, by *err, an earlier one of the window gave up (see wait_flag_ge).
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream, uint32_t* err = nullptr);
 
@@ -182,7 +182,7 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream, uint32_t* err = nullptr);
 /// copy_i32_from_mapped unless *skip == value.
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream);
+                                 void* stream, const uint32_t* err = nullptr);
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);

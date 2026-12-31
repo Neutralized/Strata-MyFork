@@ -79,6 +79,16 @@ int main() {
     if (comb) { d = run(wcomb, -1, 0); say(f[1] == 1 && cap(d), "rows and sum, never raised: gives up", d); }
     must(cudaMemsetAsync(dp, 0x55, P * 4, s), "set"); d = run(wplan, -1, 1); say(d < 200 && plan_is(false), "plan, never raised, error known: gives up at once", d);
     if (comb) { d = run(wcomb, -1, 1); say(d < 200, "rows and sum, never raised, error known: gives up at once", d); }
+    // the plan came, but an earlier wait of the window had given up: the host may be writing over it
+    must(cudaMemsetAsync(dp, 0x55, P * 4, s), "set"); d = run(wplan, 0, 1); say(d < 100 && plan_is(false), "plan, raised, error known: empty all the same", d);
+    // a window of 26 layers, two waits each, in one recorded graph; the word never comes: the whole graph has to end below 2 s
+    cudaGraph_t gr; cudaGraphExec_t ex;
+    must(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "capture");
+    for (int l = 0; l < 26; ++l) { wplan(); if (comb) wcomb(); else wrows(); }
+    must(cudaStreamEndCapture(s, &gr), "capture"); must(cudaGraphInstantiate(&ex, gr, 0), "instantiate");
+    d = run([&] { must(cudaGraphLaunch(ex, s), "graph"); }, 0, 0); say(f[1] == 0 && plan_is(true), "26 layers in a graph, raised before", d);
+    d = run([&] { must(cudaGraphLaunch(ex, s), "graph"); }, 300, 0); say(f[1] == 0 && plan_is(true), "26 layers in a graph, raised after 300 ms", d);
+    d = run([&] { must(cudaGraphLaunch(ex, s), "graph"); }, -1, 0); say(f[1] == 1 && plan_is(false) && d < 1700, "26 layers in a graph, never raised: ends below 2 s", d);
 #endif
     std::printf("host_wait_test: %d failures\n", bad);
     return bad != 0;

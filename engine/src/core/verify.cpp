@@ -3576,37 +3576,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
-                wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_flagA_ + 1);
-                copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+                wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_flag_ + 1);
+                copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs, m_flag_ + 1);
             } else {
                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
                     // (without the share's step nothing reads what lies behind the VRAM groups' pointers)
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_,
-                                              share_step ? plan_i32_ : (ptr_off + 2 * capx + 3) & ~3ll, cs, m_flagA_ + 1);   // (whole 16 bytes)
+                                              share_step ? plan_i32_ : (ptr_off + 2 * capx + 3) & ~3ll, cs, m_flag_ + 1);   // (whole 16 bytes)
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
 #ifdef STRATA_WITH_LOOP
-                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((int64_t) sidx * 2 + grp) * 4, cs, m_flagA_ + 1);
+                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((int64_t) sidx * 2 + grp) * 4, cs, m_flag_ + 1);
 #else
-                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs, m_flagA_ + 1);
+                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs, m_flag_ + 1);
 #endif
                 else
-                    wait_flag_ge(m_flagA_, ring, cs, m_flagA_ + 1);              // the pool published this group's GPU plan
-                copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                    wait_flag_ge(m_flagA_, ring, cs, m_flag_ + 1);              // the pool published this group's GPU plan
+                wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs, m_flag_ + 1);   // (the flag is up, or the plan is empty)
                 }
             }
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
             if (share_step) {
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_flagB_ + 1);
+            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_flag_ + 1);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
 #ifdef STRATA_WITH_LOOP
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs, m_flagB_ + 1);
+                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs, m_flag_ + 1);
 #else
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs, m_flagB_ + 1);
+                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs, m_flag_ + 1);
 #endif
-            else wait_flag_ge(m_flagB_, ring, cs, m_flagB_ + 1);                 // the PCIe share is in staging (DMA) or mapped
+            else wait_flag_ge(m_flagB_, ring, cs, m_flag_ + 1);                 // the PCIe share is in staging (DMA) or mapped
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -4507,7 +4507,8 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     }
 #endif
     *(volatile uint32_t*) h_seq_ = 0;
-    for (uint32_t* f : {h_flag_, h_flagA_, h_flagB_}) ((volatile uint32_t*) f)[0] = ((volatile uint32_t*) f)[1] = 0;   // [1]: flag_wait_failed
+    for (uint32_t* f : {h_flag_, h_flagA_, h_flagB_}) *(volatile uint32_t*) f = 0;
+    ((volatile uint32_t*) h_flag_)[1] = 0;   // flag_wait_failed
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
@@ -4623,19 +4624,14 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
     return true;
 }
 
-// Word 1 of each flag: a wait of the last window gave up (host_wait.cuh, 1.2 s on Windows), so its kernels worked on what was there
+// Word 1 of h_flag_: a wait of the last window gave up (host_wait.cuh, 1.2 s on Windows), so the kernels behind it worked on what was there
 bool Verifier::flag_wait_failed(std::string& err) const {
-    static const char* const what[3] = {"the CPU's rows", "the plan of the card's experts", "the experts sent over PCIe"};
-    const uint32_t* const f[3] = {h_flag_, h_flagA_, h_flagB_};
-    for (int i = 0; i < 3; ++i)
-        if (f[i] != nullptr && ((const volatile uint32_t*) f[i])[1] != 0) {
-            err = "verify: layers " + std::to_string(lb_) + " to " + std::to_string(le_ - 1) + " (CUDA" + std::to_string(device_) + "): the card waited 1.2 s for " +
-                  what[i] + " and gave up; the window was not used";
-            trace_ev("FLAG-WAIT-TIMEOUT", -1, lb_, i);
-            std::fprintf(stderr, "strata %s\n", err.c_str());
-            return true;
-        }
-    return false;
+    if (h_flag_ == nullptr || ((const volatile uint32_t*) h_flag_)[1] == 0) return false;
+    err = "verify: layers " + std::to_string(lb_) + " to " + std::to_string(le_ - 1) + " (CUDA" + std::to_string(device_) +
+          "): the card waited 1.2 s for this process (a plan or the CPU's rows) and gave up; the window was not used";
+    trace_ev("FLAG-WAIT-TIMEOUT", -1, lb_, 0);
+    std::fprintf(stderr, "strata %s\n", err.c_str());
+    return true;
 }
 
 bool Verifier::handoff_failed(std::string& err) const {
@@ -6468,7 +6464,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
     }
     *(volatile uint32_t*) h_seq_ = 0;
-    for (uint32_t* f : {h_flag_, h_flagA_, h_flagB_}) ((volatile uint32_t*) f)[0] = ((volatile uint32_t*) f)[1] = 0;   // [1]: flag_wait_failed
+    for (uint32_t* f : {h_flag_, h_flagA_, h_flagB_}) *(volatile uint32_t*) f = 0;
+    ((volatile uint32_t*) h_flag_)[1] = 0;   // flag_wait_failed
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];

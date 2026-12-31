@@ -1,8 +1,9 @@
 // host_wait.cuh - a kernel's wait for a word the host raises, with an end.
 //
 // Windows resets a card whose kernel runs for 2 s, and here a reset has brought the whole PC down (evals: CRASH_2026-12-31.md).  So a wait gives
-// up after 1.2 s and says so in *err (mapped host memory); the host does not use that window (Verifier::flag_wait_failed).  Once *err is set the
-// later waits on the same flag give up after 50 ms: the window's rest runs through quickly.  Elsewhere the wait has no end, as before.
+// up after 1.2 s and says so in *err (mapped host memory); the host does not use that window (Verifier::flag_wait_failed).  All waits of a window
+// share the word: once it is set each later one gives up after 5 ms, so that the whole window, one submission to the driver, ends below 2 s too.
+// Elsewhere the wait has no end, as before.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -24,7 +25,7 @@ __device__ __forceinline__ bool host_wait(const volatile uint32_t* flag, uint32_
         const unsigned long long now = wall_clock64();
         if (t0 == 0) { t0 = now; continue; }
         const unsigned long long waited = now - t0;
-        if (waited < 50 * kTicksMs || (waited < 1200 * kTicksMs && (err == nullptr || *err == 0u))) continue;
+        if (waited < 5 * kTicksMs || (waited < 1200 * kTicksMs && (err == nullptr || *err == 0u))) continue;
         if (err != nullptr) *err = 1u;
         __threadfence_system();
         return false;

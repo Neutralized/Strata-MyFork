@@ -767,7 +767,7 @@ private:
     uint32_t* herr_d_ = nullptr;
     uint32_t* hdrop_h_ = nullptr;        ///< STRATA_TEST_HANDOFF_DROP: the writing stage withholds its flag (mapped)
     uint32_t* hdrop_d_ = nullptr;
-    bool flag_wait_failed(std::string& err) const; ///< a wait for the host gave up in the last window (word 1 of the three flags)
+    bool flag_wait_failed(std::string& err) const; ///< a wait for the host gave up in the last window (word 1 of h_flag_)
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off

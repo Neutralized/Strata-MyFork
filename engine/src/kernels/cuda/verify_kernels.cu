@@ -2304,9 +2304,10 @@ __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t v
     host_wait(flag, value, err);
 }
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
-                                       const uint32_t* skip, uint32_t value) {
+                                       const uint32_t* skip, uint32_t value, const volatile uint32_t* err) {
     if (*skip == value) return;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    const bool gone = err != nullptr && *err != 0u;   // a wait of this window gave up: zeros, as wait_copy_i32_kernel
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = gone ? 0 : src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
@@ -2424,9 +2425,9 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
     check("wait_flag_ge_or");
 }
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream) {
+                                 void* stream, const uint32_t* err) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
+    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value, err);
     check("copy_i32_from_mapped_unless");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
@@ -2459,8 +2460,13 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
     __shared__ int came;
     if (threadIdx.x == 0) came = host_wait(flag, value, err);
     __syncthreads();
+    // Once a wait of the window gave up the host no longer runs in step with the card: it may be writing the next plan over this one, whose
+    // addresses are not usable then.  An empty plan instead.  (The word is asked for beside the copy, so the usual case does not wait for it.)
+    const uint32_t gone = threadIdx.x == 0 && err != nullptr ? *err : 0u;
     if (came) copy_mapped_i32(dst, src, n);
-    else for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = 0;   // an empty plan: the host may be writing this one, its addresses are not usable
+    if (threadIdx.x == 0 && gone != 0u) came = 0;
+    __syncthreads();
+    if (!came) for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = 0;
 }
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,

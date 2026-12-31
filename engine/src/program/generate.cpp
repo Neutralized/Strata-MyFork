@@ -15168,7 +15168,8 @@ int main(int argc, char** argv) {
                         any = true;
                         if (v.service(&drive_pool_split, PSD[par], e2) < 0) return;
                         if (v.done(e2)) v.pl_finish(nullptr, e2);
-                        else if (!e2.empty()) return;
+                        else if (!e2.empty() && v.in_flight()) return;
+                        e2.clear();   // (a window that ended with an error: the others are still served to their end)
                     }
                 if (!any) break;
             }
