@@ -66,6 +66,11 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// qsa_decode_attn_batch with the output gate in its last launch: out = attention * sigmoid(gate), the gate of head h being the second 256 values
+/// of its row in q_full [n_q, n_head, 512].  For pools stored without a rotation.  False (nothing launched) where the merge has no such form.
+bool qsa_decode_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
+                           float* scratch, const float* q_full, float* out, int64_t n_q, void* stream);
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;
 

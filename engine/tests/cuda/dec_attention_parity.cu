@@ -2,6 +2,7 @@
 // the launches it replaces, bit for bit.
 #include "dec_parity.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/dec_attention.hpp"
 #include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/dec_select.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -35,6 +36,24 @@ void same(const Buf<T>& a, const Buf<T>& b, size_t n, const std::string& what) {
     }
 }
 /// a layer's state: both sides start from the same one
+struct Side {
+    Buf<float> qfull, q, qi, kc, vc, raw, tail, dead, pooled, snap;
+    Buf<int32_t> block_pos;
+    Buf<uint16_t> kp, vp;
+    uint16_t *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;   // the host's copy: its addresses for the CPU and for the card
+    size_t host = 0;
+    Side(int T, int NH, int NKV, int IQ, size_t rows, size_t pool, size_t host_values)
+        : qfull((size_t) T * NH * 2 * HD), q((size_t) T * NH * HD), qi((size_t) T * IQ * ID), kc((size_t) T * NKV * HD), vc((size_t) T * NKV * HD), raw((size_t) T * ID), tail(3 * ID), dead(ID),
+          pooled(rows * ID), snap(3 * ID), block_pos(1), kp(pool), vp(pool), host(host_values) {
+        if (host) {
+            ck(cudaHostAlloc((void**) &hk, host * 2, cudaHostAllocMapped), "host"); ck(cudaHostAlloc((void**) &hv, host * 2, cudaHostAllocMapped), "host");
+            ck(cudaHostGetDevicePointer((void**) &dk, hk, 0), "host address"); ck(cudaHostGetDevicePointer((void**) &dv, hv, 0), "host address");
+            std::memset(hk, 0x5A, host * 2); std::memset(hv, 0x5A, host * 2);
+        }
+    }
+    ~Side() { if (hk) cudaFreeHost(hk); if (hv) cudaFreeHost(hv); }
+};
+
 struct Setup {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int NH = (int) s.n_head, NKV = (int) s.n_head_kv, IQ = (int) s.idx_n_head;
@@ -42,6 +61,72 @@ struct Setup {
     static std::vector<float> norms(int n) { std::vector<float> v(n); for (auto& x : v) x = 0.6f + (g_rng() % 1000) * 0.001f; return v; }
 };
 
+void prepare(const Setup& u, int64_t max_cells, bool host, const std::vector<int>& starts) {
+    const int T = 8;
+    const int64_t pages = max_cells / PAGE;
+    const size_t rows_n = (size_t) (max_cells / 4 + 2), slots = 16, page_values = (size_t) u.NKV * PAGE * HD;
+    Side a(T, u.NH, u.NKV, u.IQ, rows_n, slots * page_values, host ? (size_t) pages * page_values : 0), b(T, u.NH, u.NKV, u.IQ, rows_n, slots * page_values, host ? (size_t) pages * page_values : 0);
+    const auto qf = rows((size_t) T * u.NH * 2 * HD, 2.0f), qi = rows((size_t) T * u.IQ * ID, 2.0f), kc = rows((size_t) T * u.NKV * HD, 2.0f), vc = rows((size_t) T * u.NKV * HD, 1.0f),
+               raw = rows((size_t) T * ID, 3.0f), tl = rows(3 * ID, 3.0f), dd = rows(ID, 1.0f);
+    Buf<int32_t> table((size_t) pages), steps((size_t) T * k::kStepCount), pos_q((size_t) T * u.NH), pos_k((size_t) T * u.NKV), pos_i((size_t) T * u.IQ);
+    size_t launches = 0;
+    for (const int p0 : starts)
+        for (int n = 1; n <= T; ++n) {
+            if ((int64_t) p0 + n > max_cells) continue;
+            std::vector<int32_t> tb((size_t) pages, -1), st((size_t) T * k::kStepCount), pq(pos_q.n), pk(pos_k.n), pi(pos_i.n);
+            // the pages of these cells: some in the pool, in another order, one not resident
+            for (int t = 0; t < n; ++t) {
+                const int page = (p0 + t) / PAGE;
+                if (page % 3 != 2) tb[page] = (page * 7 + 3) % (int) slots;
+            }
+            for (int t = 0; t < T; ++t) {
+                k::qsa_step_fill(st.data() + t * k::kStepCount, p0 + t, u.s);
+                for (int h = 0; h < u.NH; ++h) pq[t * u.NH + h] = p0 + t;
+                for (int h = 0; h < u.NKV; ++h) pk[t * u.NKV + h] = p0 + t;
+                for (int h = 0; h < u.IQ; ++h) pi[t * u.IQ + h] = p0 + t;
+            }
+            // the last cell's block and the spare behind it lie in the pooled keys; its page in the table and in the host's copy
+            a.pooled.at((size_t) ((p0 + n - 1) / 4 + 1) * ID, ID); table.at((p0 + n - 1) / PAGE, 1);
+            if (host && ((size_t) (p0 + n - 1) / PAGE + 1) * page_values > a.host) std::_Exit(3);
+            table.put(tb); steps.put(st); pos_q.put(pq); pos_k.put(pk); pos_i.put(pi);
+            for (Side* x : {&a, &b}) {
+                x->q.fill(); x->pooled.fill(0); x->snap.fill(); x->block_pos.fill(0); x->kp.fill(); x->vp.fill();
+                x->qfull.put(qf); x->qi.put(qi); x->kc.put(kc); x->vc.put(vc); x->raw.put(raw); x->tail.put(tl); x->dead.put(dd);
+            }
+            const k::KvHostPools ha{a.dk, a.dv}, hb{b.dk, b.dv};
+            const auto scaling = k::rope_scaling();
+            {   // the launches before
+                k::native_qsa_rms_norm_weighted(a.kc.p(), u.kn.p(), a.kc.p(), HD, n * u.NKV, EPS, g_st);
+                k::native_rope_apply(a.kc.p(), a.kc.p(), n * u.NKV, HD, 64, scaling, pos_k.p(), g_st);
+                k::copy_from_mapped(a.snap.p(), a.tail.p(), 3 * ID, g_st);
+                k::kv_append_steps(a.kp.p(), a.vp.p(), table.p(), steps.p(), k::kStepCount, a.kc.p(), a.vc.p(), u.NKV * HD, n, u.s, g_st, &ha);
+                const k::QsaIndexerBuffers ib{a.tail.p(), a.dead.p(), a.pooled.p(), a.block_pos.p()};
+                k::native_qsa_indexer_append_steps(a.raw.p(), steps.p() + k::kStepPos, k::kStepCount, n, 0, u.kin.p(), EPS, ib, u.s, max_cells, scaling, g_st);
+                k::copy_rows_strided(a.q.p(), a.qfull.p(), (int64_t) n * u.NH, HD, 2 * HD, g_st);
+                k::native_qsa_rms_norm_weighted(a.q.p(), u.qn.p(), a.q.p(), HD, n * u.NH, EPS, g_st);
+                k::native_rope_apply(a.q.p(), a.q.p(), n * u.NH, HD, 64, scaling, pos_q.p(), g_st);
+                k::native_qsa_rms_norm_weighted(a.qi.p(), u.qin.p(), a.qi.p(), ID, n * u.IQ, EPS, g_st);
+                k::native_rope_apply(a.qi.p(), a.qi.p(), n * u.IQ, ID, 64, scaling, pos_i.p(), g_st);
+            }
+            k::DecAttnPrepare p;
+            p.q_full = b.qfull.p(); p.q_norm = u.qn.p(); p.q = b.q.p(); p.qi = b.qi.p(); p.qi_norm = u.qin.p(); p.k = b.kc.p(); p.k_norm = u.kn.p(); p.v = b.vc.p();
+            p.k_pool = b.kp.p(); p.v_pool = b.vp.p(); p.page_table = table.p(); p.host = hb; p.key = b.raw.p(); p.key_norm = u.kin.p();
+            p.indexer = {b.tail.p(), b.dead.p(), b.pooled.p(), b.block_pos.p()}; p.tail_copy = b.snap.p(); p.steps = steps.p(); p.max_cells = max_cells;
+            replay([&] { if (!k::dec_attn_prepare(p, n, EPS, u.s, scaling, g_st)) fail("prepare: not launched"); });
+            const std::string at = "prepare, cell " + std::to_string(p0) + ", " + std::to_string(n) + " rows, ";
+            same(a.q, b.q, a.q.n, at + "queries"); same(a.qi, b.qi, a.qi.n, at + "indexer queries"); same(a.tail, b.tail, a.tail.n, at + "tail"); same(a.dead, b.dead, a.dead.n, at + "spare");
+            same(a.pooled, b.pooled, a.pooled.n, at + "pooled keys"); same(a.snap, b.snap, a.snap.n, at + "tail's copy"); same(a.block_pos, b.block_pos, 1, at + "block position");
+            same(a.kp, b.kp, a.kp.n, at + "K"); same(a.vp, b.vp, a.vp.n, at + "V");
+            if (host && (std::memcmp(a.hk, b.hk, a.host * 2) || std::memcmp(a.hv, b.hv, a.host * 2))) fail(at + "the host's copy");
+            ++launches;
+            if (g_fail > 8) return;
+        }
+    for (const Buf<float>* x : {&b.q, &b.qi, &b.tail, &b.dead, &b.pooled, &b.snap}) x->guards("prepare");
+    b.kp.guards("K pool"); b.vp.guards("V pool"); b.block_pos.guards("block position");
+    std::printf("prepare                %zu windows up to cell %lld%s: the same bits as the 11 launches before%s\n", launches, (long long) max_cells, host ? " with a host copy" : "", g_fail ? "  (FAILED)" : "");
+}
+
+/// scores with many equal values, against the oldest selection's rule on the host
 std::vector<int32_t> select_host(const float* sc, int n_kv, int width) {
     std::vector<int> cell(n_kv);
     for (int i = 0; i < n_kv; ++i) cell[i] = i;
@@ -126,6 +211,116 @@ void selection(const Setup& u) {
         std::printf("\n");
     }
 }
+
+/// the attention with its gate, and the whole block's launches old against new
+void attend(const Setup& u) {
+    const int T = 8, N = (int) strata::core::kCompiledGeometry.n_embd;
+    const int64_t max_cells = 16384, pages = max_cells / PAGE, max_blocks = 262144 / 4 + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, u.s);
+    const size_t page_values = (size_t) u.NKV * PAGE * HD, per = (size_t) k::qsa_decode_attn_scratch_floats(cap, u.s);
+    std::vector<uint16_t> pool((size_t) pages * page_values);
+    for (auto& v : pool) v = (uint16_t) ((g_rng() & 0x83ff) | ((12 + g_rng() % 4) << 10));   // fp16 of 0.125 .. 2, both signs
+    Buf<uint16_t> kp(pool), vp(pool);
+    std::vector<int32_t> tb((size_t) pages), st((size_t) T * k::kStepCount), id((size_t) T * cap, 0);
+    for (int64_t i = 0; i < pages; ++i) tb[i] = (int32_t) ((i * 5 + 1) % pages);   // pages is a power of two: a permutation
+    tb[17] = -1;   // a block that is not resident is left out
+    Buf<int32_t> table(tb), steps((size_t) T * k::kStepCount), ids((size_t) T * cap);
+    Buf<float> q(rows((size_t) T * u.NH * HD, 0.6f)), qfull(rows((size_t) T * u.NH * 2 * HD, 2.0f)), scratch((size_t) T * per), attn((size_t) T * u.NH * HD), o0((size_t) T * u.NH * HD), o1((size_t) T * u.NH * HD);
+    k::QsaAttnPools p;
+    p.k_pool = kp.p(); p.v_pool = vp.p(); p.page_table = table.p();
+    for (int n_kv : {1, 60, 64, 65, 1500, 16370}) {
+        for (int t = 0; t < T; ++t) {
+            k::qsa_step_fill(st.data() + t * k::kStepCount, n_kv + t - 1, u.s);
+            const int w = st[t * k::kStepCount + k::kStepWidth], step = std::max(1, (n_kv + t) / std::max(1, w));
+            for (int i = 0; i < w; ++i) id[(size_t) t * cap + i] = std::min(i * step, n_kv + t - 1);   // every cell lies in the pool
+        }
+        steps.put(st); ids.put(id);
+        for (int n = 1; n <= T; ++n) {
+            o0.fill(); o1.fill();
+            k::qsa_decode_attn_batch(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), attn.p(), n, g_st);
+            k::native_qsa_gate_apply(attn.p(), qfull.p(), o0.p(), n * u.NH, HD, g_st);
+            replay([&] { if (!k::qsa_decode_attn_gated(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), qfull.p(), o1.p(), n, g_st)) fail("attention: not launched"); });
+            same(o0, o1, o0.n, "attention, " + std::to_string(n_kv) + " cells, " + std::to_string(n) + " queries");
+        }
+    }
+    o1.guards("attention"); scratch.guards("attention scratch");
+    std::printf("attention with gate    the same bits%s\n  us old/new:", g_fail ? "  (FAILED)" : "");
+    for (int n : {1, 2, 4, 6, 8})
+        std::printf("  T%d %.1f/%.1f", n, micros(16, [&](int) { k::qsa_decode_attn_batch(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), attn.p(), n, g_st);
+                                                                 k::native_qsa_gate_apply(attn.p(), qfull.p(), o0.p(), n * u.NH, HD, g_st); }),
+                    micros(16, [&](int) { k::qsa_decode_attn_gated(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), qfull.p(), o1.p(), n, g_st); }));
+    std::printf("\n");
+    // the block without the resolve of a streamed K/V: 20 launches against 7
+    if (!k::dec_products_ok(N) || !k::dec_products_ok((int64_t) u.NH * HD)) return;
+    const int L = 6, QO = u.NH * 2 * HD, KO = u.NKV * HD, IO = u.IQ * ID, AO = u.NH * HD;
+    Buf<uint16_t> wq(weights((size_t) L * QO * N, 0.02f)), wk(weights((size_t) L * KO * N, 0.02f)), wv(weights((size_t) L * KO * N, 0.02f)), wo(weights((size_t) L * N * AO, 0.02f)),
+        wiq(weights((size_t) L * IO * N, 0.02f)), wik(weights((size_t) L * ID * N, 0.02f));
+    Buf<float> x(rows((size_t) T * N, 1.0f)), kc((size_t) T * KO), vc((size_t) T * KO), qi((size_t) T * IO), key((size_t) T * ID), tail(rows(3 * ID, 1.0f)), snap(3 * ID), dead(rows(ID, 1.0f)),
+        pooled(rows((size_t) (max_cells / 4 + 2) * ID, 1.0f)), scores((size_t) T * max_blocks), bo((size_t) T * N);
+    Buf<int32_t> bp(1), pq((size_t) T * u.NH);
+    std::vector<int32_t> pos(pq.n);
+    const int p0 = 8192;
+    for (int t = 0; t < T; ++t) { k::qsa_step_fill(st.data() + t * k::kStepCount, p0 + t, u.s); for (int h = 0; h < u.NH; ++h) pos[(size_t) t * u.NH + h] = p0 + t; }
+    steps.put(st); pq.put(pos);
+    const auto scaling = k::rope_scaling();
+    const k::QsaIndexerBuffers ib{tail.p(), dead.p(), pooled.p(), bp.p()};
+    std::printf("attention block        8K cells, us old/new:");
+    for (int n : {1, 2, 4, 5, 6, 8}) {
+        const double a = micros(24, [&](int i) {
+            const size_t l = i % L;
+            k::before_mmvf_multi(x.p(), N, wik.p() + l * ID * N, key.p(), ID, N, ID, n, g_st);
+            k::before_mmvf_multi(x.p(), N, wk.p() + l * KO * N, kc.p(), KO, N, KO, n, g_st);
+            k::before_mmvf_multi(x.p(), N, wv.p() + l * KO * N, vc.p(), KO, N, KO, n, g_st);
+            k::native_qsa_rms_norm_weighted(kc.p(), u.kn.p(), kc.p(), HD, n * u.NKV, EPS, g_st);
+            k::native_rope_apply(kc.p(), kc.p(), n * u.NKV, HD, 64, scaling, pq.p(), g_st);
+            k::copy_from_mapped(snap.p(), tail.p(), 3 * ID, g_st);
+            k::kv_append_steps(kp.p(), vp.p(), table.p(), steps.p(), k::kStepCount, kc.p(), vc.p(), KO, n, u.s, g_st, nullptr);
+            k::native_qsa_indexer_append_steps(key.p(), steps.p() + k::kStepPos, k::kStepCount, n, 0, u.kin.p(), EPS, ib, u.s, max_cells, scaling, g_st);
+            k::before_mmvf_multi(x.p(), N, wq.p() + l * QO * N, qfull.p(), QO, N, QO, n, g_st);
+            k::copy_rows_strided(q.p(), qfull.p(), (int64_t) n * u.NH, HD, 2 * HD, g_st);
+            k::native_qsa_rms_norm_weighted(q.p(), u.qn.p(), q.p(), HD, n * u.NH, EPS, g_st);
+            k::native_rope_apply(q.p(), q.p(), n * u.NH, HD, 64, scaling, pq.p(), g_st);
+            k::before_mmvf_multi(x.p(), N, wiq.p() + l * IO * N, qi.p(), IO, N, IO, n, g_st);
+            k::native_qsa_rms_norm_weighted(qi.p(), u.qin.p(), qi.p(), ID, n * u.IQ, EPS, g_st);
+            k::native_rope_apply(qi.p(), qi.p(), n * u.IQ, ID, 64, scaling, pq.p(), g_st);
+            k::before_select_scores(pooled.p(), dead.p(), qi.p(), steps.p(), n, max_blocks, u.s, scores.p(), g_st, -1);
+            k::before_select_topk(scores.p(), steps.p(), n, max_blocks, cap, u.s, ids.p(), g_st, -1);
+            k::qsa_decode_attn_batch(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), attn.p(), n, g_st);
+            k::native_qsa_gate_apply(attn.p(), qfull.p(), o0.p(), n * u.NH, HD, g_st);
+            k::before_mmvf_multi(o0.p(), AO, wo.p() + l * N * AO, bo.p(), N, AO, N, n, g_st);
+        });
+        const double b = micros(24, [&](int i) {
+            const size_t l = i % L;
+            k::DecPart w[5];
+            auto part = [&](k::DecPart& d, const uint16_t* wt, float* y, int o) { d.w = wt; d.y = y; d.ldy = o; d.n_out = o; };
+            part(w[0], wq.p() + l * QO * N, qfull.p(), QO); part(w[1], wk.p() + l * KO * N, kc.p(), KO); part(w[2], wv.p() + l * KO * N, vc.p(), KO);
+            part(w[3], wiq.p() + l * IO * N, qi.p(), IO); part(w[4], wik.p() + l * ID * N, key.p(), ID);
+            k::dec_products(w, 5, x.p(), N, N, n, g_st);
+            k::DecAttnPrepare d;
+            d.q_full = qfull.p(); d.q_norm = u.qn.p(); d.q = q.p(); d.qi = qi.p(); d.qi_norm = u.qin.p(); d.k = kc.p(); d.k_norm = u.kn.p(); d.v = vc.p(); d.k_pool = kp.p(); d.v_pool = vp.p();
+            d.page_table = table.p(); d.key = key.p(); d.key_norm = u.kin.p(); d.indexer = ib; d.tail_copy = snap.p(); d.steps = steps.p(); d.max_cells = max_cells;
+            k::dec_attn_prepare(d, n, EPS, u.s, scaling, g_st);
+            k::dec_block_scores(pooled.p(), dead.p(), qi.p(), steps.p(), n, max_blocks, scores.p(), g_st);
+            k::dec_block_topk(scores.p(), steps.p(), n, max_blocks, cap, ids.p(), g_st);
+            k::qsa_decode_attn_gated(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), qfull.p(), o1.p(), n, g_st);
+            k::DecPart o;
+            part(o, wo.p() + l * N * AO, bo.p(), N);
+            k::dec_products(&o, 1, o1.p(), AO, AO, n, g_st);
+        });
+        std::printf("  T%d %.1f/%.1f", n, a, b);
+    }
+    std::printf("\n");
+}
 }  // namespace
 
+void prepare_checks() {
+    k::native_qsa_set_enabled(true); k::native_rope_set_enabled(true); k::native_qsa_indexer_set_enabled(true);
+    const Setup u;
+    prepare(u, 4096, true, {0, 1, 2, 3, 5, 8, 1022, 4091});
+    if (!g_fail) prepare(u, 262144, false, {0, 40000, 131069, 262136});
+}
 void selection_checks() { const Setup u; selection(u); }
+void attend_checks() {
+    k::native_qsa_set_enabled(true); k::native_rope_set_enabled(true); k::native_qsa_indexer_set_enabled(true);
+    const Setup u;
+    attend(u);
+}

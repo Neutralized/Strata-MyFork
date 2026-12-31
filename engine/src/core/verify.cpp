@@ -46,6 +46,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dec_attention.hpp"
 #include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/dec_recurrent.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -2844,6 +2845,42 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
+                // RDNA, BF16 projections and an fp16 K/V (dec_products.hpp, dec_attention.hpp): all products of the layer's input in one launch,
+                // then the norms, the rotations and the appends of K, V and the indexer's keys in one (a batch: one for each slot's rows)
+#ifdef STRATA_WITH_LOOP
+                const bool qsa_loop = has_qsa_l;
+#else
+                const bool qsa_loop = false;
+#endif
+                const bool attn_joined = !qsa_loop && !br && !sidem && !side_proj && native_qsa_enabled() && native_rope_enabled() && wq->native_type == 30 &&
+                                         wk->native_type == 30 && wv->native_type == 30 && wo->native_type == 30 && st.k_pool != nullptr && !st.kv_q4 && !st.kv_int8 &&
+                                         !st.kv_hybrid && !st.kv_rot && (!st.host.present() || st.host.k_pool != nullptr) && dec_products_ok(N) && dec_products_ok(NH * HD);
+                if (attn_joined) {
+                    DecPart p[5];
+                    auto part = [&](DecPart& d, const void* w, float* y, int64_t o) { d.w = (const uint16_t*) w; d.y = y + (size_t) tb * o; d.ldy = o; d.n_out = (int) o; };
+                    part(p[0], wq->native_data, qfull_, NH * 2 * HD); part(p[1], wk->native_data, kcur_, NKV * HD); part(p[2], wv->native_data, vcur_, NKV * HD);
+                    part(p[3], wiq->data, qidx_, IQ * ID); part(p[4], wik->data, idx_raw, ID);
+                    dec_products(p, 5, xm, N, N, n, cs);
+                    stamp(l, 7, grp); stamp(l, 8, grp);
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        t = batch_rec_ ? run_end(first, te, true) : te;
+                        const QsaState& sx = batch_rec_ ? slot_ss(first).qsa_states[qi] : st;
+                        DecAttnPrepare a;
+                        a.q_full = qfull_ + (size_t) first * NH * 2 * HD; a.q_norm = (const float*) wqn->data; a.q = qcur_ + (size_t) first * NH * HD;
+                        a.qi = qidx_ + (size_t) first * IQ * ID; a.qi_norm = (const float*) wiqn->data;
+                        a.k = kcur_ + (size_t) first * NKV * HD; a.k_norm = (const float*) wkn->data; a.v = vcur_ + (size_t) first * NKV * HD;
+                        a.k_pool = sx.k_pool; a.v_pool = sx.v_pool; a.page_table = sx.page_table; a.host = sx.host;
+                        a.key = idx_raw + (size_t) first * ID; a.key_norm = (const float*) wikn->data;
+                        a.indexer = {sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                        // the tail the commit starts from: a sequence's first rows of the window only
+                        if (batch_rec_) a.tail_copy = keep_rows ? nullptr : tail_snap_b_ + ((size_t) brow_[first] * nQall + qi) * TS;
+                        else a.tail_copy = grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr;
+                        a.steps = step_ + (size_t) first * kStepCount; a.max_cells = sx.max_cells;
+                        if (!dec_attn_prepare(a, t - first, EPS, s, rope_scaling(), cs)) { err = "verify: the joined attention does not take this window"; return false; }
+                    }
+                    stamp(l, 9, grp);
+                } else {
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), xm);
@@ -2939,7 +2976,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!side_proj && !q_chain(cs)) return false;
                     if (!sidem) idx_query(cs);
                 }
+                }   // attn_joined
                 stamp(l, 10, grp);
+                bool gated = false;   // the attention's last launch applied the output gate
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -3102,7 +3141,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                if (attn_joined && !split_attn)
+                    gated = qsa_decode_attn_gated(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_, s,
+                                                  attn_scratch_ + (size_t) tb * attn_scratch_floats_, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD, n, cs);
+                if (!gated && !(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
@@ -3114,7 +3156,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                if (gated) {
+                } else if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
                 for (int t = tb; t < te; ++t) {

@@ -14,7 +14,9 @@ using namespace dt;
 void shared_expert_checks();   // dec_layers.cu
 void recurrent_checks();
 void recurrent_block_time();
+void prepare_checks();   // dec_attention_parity.cu
 void selection_checks();
+void attend_checks();
 
 namespace {
 constexpr auto& G = strata::core::kCompiledGeometry;
@@ -127,7 +129,9 @@ int main(int argc, char** argv) {
     if (part.empty() || part == "products") products();
     if (part.empty() || part == "shared") shared_expert_checks();
     if (part.empty() || part == "recurrent") { recurrent_checks(); recurrent_block_time(); }
+    if (part.empty() || part == "prepare") prepare_checks();
     if (part.empty() || part == "selection") selection_checks();
+    if (part.empty() || part == "attend") attend_checks();
     ck(cudaStreamDestroy(g_st), "destroy");
     std::printf("dec_parity: %s\n", g_fail == 0 ? "all passed" : "FAILED");
     return g_fail == 0 ? 0 : 1;

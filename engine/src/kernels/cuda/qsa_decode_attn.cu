@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "dec_lanes.cuh"
+
 namespace strata::kernels {
 namespace {
 
@@ -878,6 +880,33 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
+#if STRATA_DEC_AMD
+/// attn_merge_v2_kernel and the output gate behind it: out = attn * sigmoid(raw), raw the second 256 values of the head's row in q_full.
+template <int U>
+__global__ void __launch_bounds__(HD) attn_merge_gate_kernel(const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
+                                                             int n_chunks, const int32_t* __restrict__ steps, const float* __restrict__ q_full, float* __restrict__ out,
+                                                             long long scratch_stride) {
+    const size_t query = blockIdx.y;
+    const int width = __ldg(steps + query * kStepCount + kStepWidth);
+    const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+    const int h = blockIdx.x, d = threadIdx.x;
+    const size_t base = (size_t) (h / G) * (size_t) n_chunks * G + (size_t) (h % G);   // chunk c of this head: base + c * G
+    const float* pm = part_m + query * (size_t) scratch_stride + base;
+    const float* pl = part_l + query * (size_t) scratch_stride + base;
+    const float* pa = part_acc + query * (size_t) scratch_stride + base * HD + (size_t) d;
+    const float raw = q_full[((query * gridDim.x + h) * 2 + 1) * HD + d];
+    const int n_full = n_act - n_act % U;
+    float M = -FLT_MAX;
+    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+    float L = 0.0f, acc = 0.0f;
+    for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+    if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+    const float attn = L > 0.0f ? acc / L : 0.0f;
+    out[(query * gridDim.x + h) * HD + d] = attn * (1.0f / (1.0f + expf(-raw)));
+}
+#endif
+
 #if defined(STRATA_HIP_GFX906)
 // The compat backend can target other architectures. Check the calling thread's current device,
 // caching only its last ordinal so a layer split or another thread cannot reuse the wrong answer.
@@ -1158,6 +1187,29 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::fprintf(stderr, "qsa_decode_attn_batch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+bool qsa_decode_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
+                           float* scratch, const float* q_full, float* out, int64_t n_q, void* stream) {
+#if STRATA_DEC_AMD
+    if (n_q < 1 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || !q_full || !out ||
+        n_q > 65535 || !attn_merge_v2())
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    attn_merge_gate_kernel<kMergeU><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
+        scratch, part_m, part_m + (size_t) n_chunks * s.n_head, n_chunks, steps, q_full, out, (long long) qsa_decode_attn_scratch_floats(cap, s));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_gated: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
