@@ -362,6 +362,15 @@ inline bool route_window_on() {
     return on;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// the recurrence writes the q8_1 image that a quantized ssm_out reads: one launch less a layer, the same bytes (gdn_parity).  AMD: up to 5
+// rows, where that is the faster form; STRATA_QFUSE=1: always
+inline bool g_qfuse_gdn(int rows) {
+#if defined(STRATA_USE_HIP)
+    if (rows <= 5) return true;
+#endif
+    (void) rows;
+    return g_qfuse();
+}
 #ifdef STRATA_Q4_OPT
 // qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
 #define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() && !strata::core::q4_opt_enabled())
@@ -2434,13 +2443,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
-                                    (g_qfuse() && wout->native_type != 30) ? (void*) xq_ : nullptr);
+                                    (g_qfuse_gdn(te) && wout->native_type != 30) ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
+                // g_qfuse_gdn: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it.
                 // STRATA_DENSE_BF16: a BF16 ssm_out reads y_ itself, no q8_1 image
                 if (wout->native_type == 30) il_ready = false;
-                else if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                else if (!g_qfuse_gdn(te) || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
 #ifdef STRATA_WITH_LOOP
