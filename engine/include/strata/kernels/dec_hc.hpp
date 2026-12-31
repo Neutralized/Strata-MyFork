@@ -1,4 +1,4 @@
-// dec_hc.hpp - the hyper-connection read of a decode window in two launches, a token's bits the same at every window width.
+// dec_hc.hpp - the hyper-connection read of a decode window in two launches (7 and 8 tokens: four), a token's bits the same at every width.
 //
 // For 4 streams, n_embd in whole 512s, a low rank in whole 32s and BF16 projections (Qwen4-35B: 2,048 and 256, Flash-Next: 2,560 and 320).
 // RDNA only; the Nano shape does not have it.

@@ -1,13 +1,15 @@
 // dec_attention.cu - see dec_attention.hpp.
 //
 // Blocks of 256 threads (8 waves), a thread for each dimension of a head: block 0 appends the window's indexer keys in order; then a block for
-// each query head, one for each K/V head, one for each two indexer query heads.  A head's length is the sum of its waves' sums through local
-// memory; a thread of a rotated dimension reads its partner's input itself, so the pair needs no second exchange.
+// each query head, one for each K/V head, one for each two indexer query heads.  A part that is left out has no blocks.  A head's length is the
+// sum of its waves' sums through local memory; a thread of a rotated dimension reads its partner's input itself, so the pair needs no second
+// exchange.
 #include "strata/kernels/dec_attention.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 #include "dec_lanes.cuh"
 #include "strata/kernels/f16_bits.hpp"
@@ -23,7 +25,7 @@ static_assert(HD == strata::core::kCompiledGeometry.head_dim && ID == strata::co
 
 struct ApArgs {
     DecAttnPrepare a;
-    int n, heads, kv_heads, idx_heads, page_size, max_cells;
+    int n, heads, kv_heads, idx_heads, page_size, max_cells;   // heads: 0 for a part that is left out
     float eps, theta_scale;
     RopeKernelArgs rope;
     const int32_t* mtab;
@@ -95,8 +97,7 @@ __global__ void __launch_bounds__(HD) dec_attn_prepare_kernel(const ApArgs p) {
     __shared__ float sums[HD / 32];
     const int d = threadIdx.x, lane = d & 31, w = d >> 5;
     int b = blockIdx.x;
-    if (b == 0) { append_keys(p, sums); return; }
-    b -= 1;
+    if (p.a.key != nullptr && b-- == 0) { append_keys(p, sums); return; }
     const auto steps = lanes::global_mem(p.a.steps);
     const int nq = p.n * p.heads, nkv = p.n * p.kv_heads;
     if (b >= nq + nkv) {   // two indexer query heads, in place
@@ -146,20 +147,21 @@ bool dec_attn_prepare(const DecAttnPrepare& a, int n, float eps, const QsaShapes
     if (n < 1 || !stream || s.head_dim != HD || s.idx_dim != ID || s.idx_block != CELLS || s.n_rot != ROT || s.page_size < 1 || a.max_cells < 1 || a.max_cells > INT32_MAX ||
         !(eps > 0.0f) || rope_scaling_invalid(scaling) != nullptr)
         return false;
-    for (const void* ptr : {(const void*) a.q_full, (const void*) a.q_norm, (const void*) a.q, (const void*) a.qi, (const void*) a.qi_norm, (const void*) a.k, (const void*) a.k_norm,
-                            (const void*) a.v, (const void*) a.k_pool, (const void*) a.v_pool, (const void*) a.page_table, (const void*) a.key, (const void*) a.key_norm,
-                            (const void*) a.indexer.tail, (const void*) a.indexer.dead, (const void*) a.indexer.pooled, (const void*) a.indexer.block_pos, (const void*) a.steps})
-        if (ptr == nullptr) return false;
+    auto all = [](std::initializer_list<const void*> l) { for (const void* x : l) if (x == nullptr) return false; return true; };
+    if (!a.steps || !(a.q_full || a.k || a.qi || a.key) || (a.q_full && !all({a.q_norm, a.q})) || (a.k && !all({a.k_norm, a.v, a.k_pool, a.v_pool, a.page_table})) ||
+        (a.qi && !a.qi_norm) || (a.key && !all({a.key_norm, a.indexer.tail, a.indexer.dead, a.indexer.pooled, a.indexer.block_pos})))
+        return false;
     if (a.host.present() && (a.host.k_pool == nullptr || a.host.v_pool == nullptr)) return false;   // another format's copy
     ApArgs p;
     p.a = a;
-    p.n = n; p.heads = (int) s.n_head; p.kv_heads = (int) s.n_head_kv; p.idx_heads = (int) s.idx_n_head; p.page_size = (int) s.page_size; p.max_cells = (int) a.max_cells;
+    p.n = n; p.page_size = (int) s.page_size; p.max_cells = (int) a.max_cells;
+    p.heads = a.q_full ? (int) s.n_head : 0; p.kv_heads = a.k ? (int) s.n_head_kv : 0; p.idx_heads = a.qi ? (int) s.idx_n_head : 0;
     p.eps = eps;
     p.theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     p.rope = scaling.kernel_args(ROT);
     p.mtab = mrope_table();
     p.tab = rope_table_for(scaling);
-    const unsigned blocks = 1u + (unsigned) (n * (p.heads + p.kv_heads) + (n * p.idx_heads + 1) / 2);
+    const unsigned blocks = (a.key ? 1u : 0u) + (unsigned) (n * (p.heads + p.kv_heads) + (n * p.idx_heads + 1) / 2);
     dec_attn_prepare_kernel<<<blocks, HD, 0, (cudaStream_t) stream>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "dec_attn_prepare: %s\n", cudaGetErrorString(e)); std::exit(1); }

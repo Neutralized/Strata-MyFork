@@ -35,6 +35,7 @@ void draft_input_products(const void* w_hidden, const void* w_emb, const float* 
 void draft_combine(const float* parts, const float* weights, const float* gate, float* out, void* stream);
 
 /// The most probable token of one row of logits (the lower index of equals), its softmax probability, and what the next step starts from.
+/// The probability is 0 where a logit is NaN or +inf or none is above -inf.
 struct DraftPick {
     const float* logits = nullptr;
     int n = 0;

@@ -303,15 +303,17 @@ private:
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    /// with_q (one row): the attention's query is made together with its key and value; record_rest(q_done) then skips it.
+    /// with_q (one row): the attention's query is made together with its key and value where the layer is joined (q_have_).
     bool record_front(int T, int row0, cudaStream_t cs, std::string& err, bool with_q = false);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
-    bool record_rest(int step_row, cudaStream_t cs, std::string& err, bool q_done = false);
+    bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     void record_coupled_sample(const int32_t* step, cudaStream_t cs);
 #if !defined(STRATA_NANO)
+    /// Norms, rotations and appends of the attention's inputs in one launch: K and V of T rows, row 0's query.  False: not recorded.
+    bool record_prepare(int T, const int32_t* step, bool with_q, bool with_kv, cudaStream_t cs);
     void record_joined_end(cudaStream_t cs);    ///< the joined layer behind its attention: router, experts, last read, head
-    void record_pick(int j, cudaStream_t cs);   ///< draft j of a joined step and what step j + 1 starts from
+    bool record_pick(int j, cudaStream_t cs, std::string& err);   ///< draft j of a joined step and what step j + 1 starts from
 #endif
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
@@ -337,6 +339,8 @@ private:
     /// The layer in joined launches from F32 activations (draft_kernels.hpp): projections, experts and head Q8_0, the shared expert's three
     /// matrices one blob of the experts' layout.  Decided by bind().
     bool joined_ = false;
+    enum { kNoQuery, kQueryProduct, kQueryReady };
+    int q_have_ = kNoQuery;   ///< what record_front has made of row 0's query: nothing, its product (qfull_), the normed and rotated one (qcur_) too
     const uint8_t* shared_blob_ = nullptr;
     float* sh_gate_ = nullptr;
     void* pick_scratch_ = nullptr;

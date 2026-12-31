@@ -144,7 +144,7 @@ __device__ __forceinline__ float key_value(uint64_t k) {
     return __uint_as_float(u & 0x80000000u ? u ^ 0x80000000u : ~u);
 }
 // Each block reads its logits once for their maximum and once for the sum of their exponentials below it; the last block to finish brings the
-// sums to the common maximum: sum of exp(l - m) = sum over blocks of exp(m_b - m) * sum_b.
+// sums to the common maximum: sum of exp(l - m) = sum over blocks of exp(m_b - m) * sum_b.  A NaN stays in the sum: the probability is then 0.
 __global__ void __launch_bounds__(PT) draft_pick_kernel(const DraftPick a, int per_block) {
     __shared__ uint64_t keys[PT / 32];
     __shared__ float sums[PT / 32];
@@ -163,15 +163,13 @@ __global__ void __launch_bounds__(PT) draft_pick_kernel(const DraftPick a, int p
     }
     key = block_max<PT / 32>(key, keys);
     float s = 0.0f;
-    if (key != 0) {
-        const float m = key_value(key);
-        for (int v = lo + 4 * th; v < hi; v += 4 * PT) {
-            if (v + 4 <= hi) {
-                const float4 l = load4(a.logits, v / 4);
-                s += (__expf(l.x - m) + __expf(l.y - m)) + (__expf(l.z - m) + __expf(l.w - m));
-            } else
-                for (int e = v; e < hi; ++e) s += __expf(a.logits[e] - m);
-        }
+    const float m = key != 0 ? key_value(key) : 0.0f;   // nothing above -inf in the block: its sum is 0, or NaN
+    for (int v = lo + 4 * th; v < hi; v += 4 * PT) {
+        if (v + 4 <= hi) {
+            const float4 l = load4(a.logits, v / 4);
+            s += (__expf(l.x - m) + __expf(l.y - m)) + (__expf(l.z - m) + __expf(l.w - m));
+        } else
+            for (int e = v; e < hi; ++e) s += __expf(a.logits[e] - m);
     }
     s = block_sum<PT / 32>(s, sums);
     PickScratch* const w = (PickScratch*) a.scratch;
@@ -187,14 +185,14 @@ __global__ void __launch_bounds__(PT) draft_pick_kernel(const DraftPick a, int p
     const uint64_t mine = th < nb ? ((const volatile uint64_t*) w->key)[th] : 0ull;
     const float part = th < nb ? ((const volatile float*) w->sum)[th] : 0.0f;
     key = block_max<PT / 32>(mine, keys);
-    const float total = block_sum<PT / 32>(mine != 0 ? __expf(key_value(mine) - key_value(key)) * part : 0.0f, sums);
+    const float total = block_sum<PT / 32>(mine != 0 ? __expf(key_value(mine) - key_value(key)) * part : part, sums);
     if (th != 0) return;
     w->counter = 0;
     const int i = key != 0 ? (int) ~(uint32_t) key : 0;   // nothing above -inf: the first
     const int32_t tok = a.table != nullptr ? a.table[i] : i;
     const int32_t f = a.force != nullptr ? lanes::global_mem((const volatile int32_t*) a.force)[a.j] : -1;
     *a.tok = f >= 0 ? f : tok;
-    lanes::global_mem((volatile float*) a.prob)[a.j] = 1.0f / total;
+    lanes::global_mem((volatile float*) a.prob)[a.j] = total > 0.0f && total < INFINITY ? 1.0f / total : 0.0f;
     __threadfence_system();
     lanes::global_mem((volatile int32_t*) a.out)[a.j] = tok;
 #if defined(__HIPCC__)

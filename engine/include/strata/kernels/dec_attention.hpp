@@ -1,4 +1,5 @@
-// dec_attention.hpp - the attention block of a decode window between its products and its block scores, in one launch.
+// dec_attention.hpp - the attention block of a decode window between its products and its block scores, in one launch.  An attention over
+// every cell (the MTP drafter's) uses it without the indexer's parts.
 //
 // For the family of qsa.hpp: query heads and K/V heads of 256, indexer keys of 128 with one key per 4 cells, 64 rotated dimensions, K and V
 // stored as fp16.  RDNA only (dec_lanes.cuh); the Nano shape does not have it.
@@ -14,6 +15,7 @@
 namespace strata::kernels {
 
 /// What the launch reads and writes for n rows of one sequence (row t's cell: steps[t * kStepCount + kStepPos]).
+/// Four parts, each left out where its first pointer is null: the queries (q_full), K and V (k), the indexer's queries (qi) and its keys (key).
 struct DecAttnPrepare {
     const float* q_full = nullptr;   ///< [n][n_head][512]: a head's query, then its gate
     const float* q_norm = nullptr;

@@ -1184,6 +1184,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft*, int, std::string& err) { err
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dec_attention.hpp"
 #include "strata/kernels/draft_kernels.hpp"
 #include "strata/kernels/q8_experts.hpp"
 #include "strata/kernels/q8_products.hpp"
@@ -2356,7 +2357,21 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const bool full = step_row0 >= 0;
     if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
     if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err, full)) return false;
-    return !full || record_rest(step_row0, cs, err, joined_);
+    return !full || record_rest(step_row0, cs, err);
+}
+
+bool MtpDrafter::record_prepare(int T, const int32_t* step, bool with_q, bool with_kv, cudaStream_t cs) {
+    using namespace strata::kernels;
+    const bool fp16 = st_.k_pool != nullptr && !st_.kv_q4 && !st_.kv_int8 && !st_.kv_hybrid && !st_.kv_rot && (!st_.host.present() || st_.host.k_pool != nullptr);
+    if (!joined_ || !fp16 || !native_rope_enabled()) return false;
+    DecAttnPrepare a;
+    if (with_q) { a.q_full = qfull_; a.q_norm = f32("self_attn.q_norm.weight"); a.q = qcur_; }
+    if (with_kv) {
+        a.k = kcur_; a.k_norm = f32("self_attn.k_norm.weight"); a.v = vcur_;
+        a.k_pool = st_.k_pool; a.v_pool = st_.v_pool; a.page_table = st_.page_table; a.host = st_.host;
+    }
+    a.steps = step; a.max_cells = st_.max_cells;
+    return dec_attn_prepare(a, T, EPS, shapes_of(*g_), rope_scaling(), cs);
 }
 
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err, bool with_q) {
@@ -2372,6 +2387,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
     const void* wp_k_proj = wq("self_attn.k_proj.weight", wt_k_proj);
     const void* wp_v_proj = wq("self_attn.v_proj.weight", wt_v_proj);
+    q_have_ = kNoQuery;
     try {
         // ---- the two input branches
         const WeightRef* we = wt_->find("token_embd.weight");
@@ -2440,6 +2456,12 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             const Q8Part p[3] = {{wp_k_proj, mixed_, N, kcur_, NKV * HD, (int) (NKV * HD), T}, {wp_v_proj, mixed_, N, vcur_, NKV * HD, (int) (NKV * HD), T},
                                  {wq("self_attn.q_proj.weight", wt_q), mixed_, N, qfull_, NH * 2 * HD, (int) (NH * 2 * HD), 1}};
             q8_products(p, with_q ? 3 : 2, N, cs);
+            if (with_q) q_have_ = kQueryProduct;
+            if (record_prepare(T, step, with_q, true, cs)) {
+                if (with_q) q_have_ = kQueryReady;
+                g_mp.stamp(4, cs);
+                return true;
+            }
         } else {
             if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
             native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
@@ -2560,7 +2582,7 @@ void MtpDrafter::record_joined_end(cudaStream_t cs) {
     g_mp.stamp(14, cs);
 }
 
-bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, bool q_done) {
+bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
     const ModelGeometry& g = *g_;
@@ -2578,12 +2600,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, bo
     const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);   // #783 PR-f
     try {
         // ---- dense attention over every cell
-        if (joined_ && !q_done) {
+        if (joined_ && q_have_ == kNoQuery) {
             const Q8Part p{wp_q_proj, mixed_, N, qfull_, NH * 2 * HD, (int) (NH * 2 * HD), T};
             q8_products(&p, 1, N, cs);
         } else if (!joined_) native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
-        if (fuse_nr) {
+        if (q_have_ == kQueryReady || record_prepare(T, step, true, false, cs)) {
+        } else if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
         } else {
@@ -2815,13 +2838,19 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, bo
     return true;
 }
 
-void MtpDrafter::record_pick(int j, cudaStream_t cs) {
+bool MtpDrafter::record_pick(int j, cudaStream_t cs, std::string& err) {
     strata::kernels::DraftPick p;
     p.logits = head_logits_; p.n = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_); p.table = dhead_ != nullptr ? dvocab_ : nullptr;
     p.R = R_; p.R_next = Rin_; p.R_words = g_->hc * g_->n_embd;
     p.tok = tok_; p.force = force_on_ ? m_force_ : nullptr; p.out = m_out_; p.prob = m_prob_; p.j = j; p.scratch = pick_scratch_;
-    strata::kernels::draft_pick(p, cs);
+    try {
+        strata::kernels::draft_pick(p, cs);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
     g_mp.stamp(15, cs);
+    return true;
 }
 
 namespace {
@@ -2896,11 +2925,11 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
-        ok = record_rest(ra, cs_, err, joined_ && T == 1);
+        ok = record_rest(ra, cs_, err);
         coupled_rec_ = false;
     }
     const bool pick = ok && joined_ && !coupled;
-    if (pick) record_pick(0, cs_);
+    if (pick) ok = record_pick(0, cs_, err);
     else if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
@@ -2929,7 +2958,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     step_in_ = nullptr;
     coupled_rec_ = false;
     const bool pick = ok && joined_ && !coupled;
-    if (pick) record_pick(j, cs_);
+    if (pick) ok = record_pick(j, cs_, err);
     else if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
