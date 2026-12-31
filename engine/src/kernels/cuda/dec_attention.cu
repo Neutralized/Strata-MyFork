@@ -13,6 +13,8 @@
 
 #include "dec_lanes.cuh"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_fp8.hpp"
+#include "strata/kernels/kv_q8.hpp"
 
 namespace strata::kernels {
 #if STRATA_DEC_AMD
@@ -93,6 +95,36 @@ __device__ __forceinline__ void append_keys(const ApArgs& p, float* sums) {
     }
 }
 
+/// A cell's K (key) and V (value) of one head as int8: kv_append_q8_kernel's arithmetic, a scale for each two waves
+constexpr int GROUPS = HD / KV_Q8_GROUP;
+static_assert(KV_Q8_GROUP == 64);
+__device__ __forceinline__ void store_int8(const ApArgs& p, long long page_row, long long host_row, float key, float value) {
+    __shared__ float peak[2][HD / 32];
+    const int d = threadIdx.x, w = d >> 5, g = d / KV_Q8_GROUP;
+    const float x[2] = {key, value}, top[2] = {lanes::lane_fmax(fabsf(key)), lanes::lane_fmax(fabsf(value))};
+    if ((d & 31) == 0) { peak[0][w] = top[0]; peak[1][w] = top[1]; }
+    lanes::lds_barrier();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint16_t scale = f16_from_f32(fmaxf(peak[i][w & ~1], peak[i][w | 1]) / 127.0f);
+        const float s = f32_from_f16(scale);   // the codes belong to the stored scale
+        int q = 0;
+        if (s > 0.0f) {
+            q = __float2int_rn(x[i] / s);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        if (page_row >= 0) {
+            lanes::global_mem(i ? p.a.v_q : p.a.k_q)[page_row * HD + d] = (int8_t) q;
+            if (d % KV_Q8_GROUP == 0) lanes::global_mem(i ? p.a.v_scale : p.a.k_scale)[page_row * GROUPS + g] = scale;
+        }
+        if (p.a.host.k_q != nullptr) {
+            lanes::global_mem(i ? p.a.host.v_q : p.a.host.k_q)[host_row * HD + d] = (int8_t) q;
+            if (d % KV_Q8_GROUP == 0) lanes::global_mem(i ? p.a.host.v_scale : p.a.host.k_scale)[host_row * GROUPS + g] = scale;
+        }
+    }
+}
+
+template <bool INT8>
 __global__ void __launch_bounds__(HD) dec_attn_prepare_kernel(const ApArgs p) {
     __shared__ float sums[HD / 32];
     const int d = threadIdx.x, lane = d & 31, w = d >> 5;
@@ -127,6 +159,12 @@ __global__ void __launch_bounds__(HD) dec_attn_prepare_kernel(const ApArgs p) {
     const float y = rotated(p, pos, d, scale * mine * g[d], d < ROT ? scale * other * g[partner(d)] : 0.0f);
     if (!kv) { lanes::global_mem(p.a.q)[(size_t) row * HD + d] = y; return; }
     // the cell's K and V: its page of the card's pool when it has one, and the host's copy
+    if constexpr (INT8) {
+        const int h = row - t * per;
+        const long long block = pos / p.page_size, cell = pos % p.page_size, page = lanes::global_mem(p.a.page_table)[block];
+        store_int8(p, page < 0 ? -1 : (page * per + h) * p.page_size + cell, (block * per + h) * p.page_size + cell, y, lanes::global_mem(p.a.v)[(size_t) row * HD + d]);
+        return;
+    }
     const uint16_t kh = f16_from_f32(y), vh = f16_from_f32(lanes::global_mem(p.a.v)[(size_t) row * HD + d]);
     const int h = row - t * per;
     const long long block = pos / p.page_size, cell = pos % p.page_size, page = lanes::global_mem(p.a.page_table)[block];
@@ -148,10 +186,12 @@ bool dec_attn_prepare(const DecAttnPrepare& a, int n, float eps, const QsaShapes
         !(eps > 0.0f) || rope_scaling_invalid(scaling) != nullptr)
         return false;
     auto all = [](std::initializer_list<const void*> l) { for (const void* x : l) if (x == nullptr) return false; return true; };
-    if (!a.steps || !(a.q_full || a.k || a.qi || a.key) || (a.q_full && !all({a.q_norm, a.q})) || (a.k && !all({a.k_norm, a.v, a.k_pool, a.v_pool, a.page_table})) ||
+    const bool int8 = a.k != nullptr && a.k_pool == nullptr;
+    if (!a.steps || !(a.q_full || a.k || a.qi || a.key) || (a.q_full && !all({a.q_norm, a.q})) || (a.k && !all({a.k_norm, a.v, a.page_table})) ||
+        (a.k && !(int8 ? all({a.k_q, a.v_q, a.k_scale, a.v_scale}) && !kv_fp8_enabled() : a.v_pool != nullptr)) ||
         (a.qi && !a.qi_norm) || (a.key && !all({a.key_norm, a.indexer.tail, a.indexer.dead, a.indexer.pooled, a.indexer.block_pos})))
         return false;
-    if (a.host.present() && (a.host.k_pool == nullptr || a.host.v_pool == nullptr)) return false;   // another format's copy
+    if (a.host.present() && !(int8 ? all({a.host.k_q, a.host.v_q, a.host.k_scale, a.host.v_scale}) : all({a.host.k_pool, a.host.v_pool}))) return false;   // another format's copy
     ApArgs p;
     p.a = a;
     p.n = n; p.page_size = (int) s.page_size; p.max_cells = (int) a.max_cells;
@@ -162,7 +202,8 @@ bool dec_attn_prepare(const DecAttnPrepare& a, int n, float eps, const QsaShapes
     p.mtab = mrope_table();
     p.tab = rope_table_for(scaling);
     const unsigned blocks = (a.key ? 1u : 0u) + (unsigned) (n * (p.heads + p.kv_heads) + (n * p.idx_heads + 1) / 2);
-    dec_attn_prepare_kernel<<<blocks, HD, 0, (cudaStream_t) stream>>>(p);
+    if (int8) dec_attn_prepare_kernel<true><<<blocks, HD, 0, (cudaStream_t) stream>>>(p);
+    else dec_attn_prepare_kernel<false><<<blocks, HD, 0, (cudaStream_t) stream>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "dec_attn_prepare: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;

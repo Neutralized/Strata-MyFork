@@ -2,7 +2,7 @@
 // every cell (the MTP drafter's) uses it without the indexer's parts.
 //
 // For the family of qsa.hpp: query heads and K/V heads of 256, indexer keys of 128 with one key per 4 cells, 64 rotated dimensions, K and V
-// stored as fp16.  RDNA only (dec_lanes.cuh); the Nano shape does not have it.
+// stored as fp16 or int8 (kv_q8.hpp).  RDNA only (dec_lanes.cuh); the Nano shape does not have it.
 #pragma once
 
 #include <cstdint>
@@ -25,10 +25,14 @@ struct DecAttnPrepare {
     const float* k = nullptr;        ///< [n][n_head_kv][256]: normed, rotated and stored as the cell's K
     const float* k_norm = nullptr;
     const float* v = nullptr;        ///< [n][n_head_kv][256]: stored as the cell's V
-    uint16_t* k_pool = nullptr;
+    uint16_t* k_pool = nullptr;      ///< an fp16 K/V: its two pools ...
     uint16_t* v_pool = nullptr;
+    int8_t* k_q = nullptr;           ///< ... or an int8 one's codes and scales, as kv_append_q8_steps writes them
+    int8_t* v_q = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
     const int32_t* page_table = nullptr;
-    KvHostPools host;                ///< the streamed K/V's copy in the host's memory (fp16), or none
+    KvHostPools host;                ///< the streamed K/V's copy in the host's memory (the same format), or none
     const float* key = nullptr;      ///< [n][128]: the indexer's keys, appended to ...
     const float* key_norm = nullptr;
     QsaIndexerBuffers indexer;       ///< ... these, as native_qsa_indexer_append_steps does

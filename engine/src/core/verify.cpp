@@ -48,6 +48,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dec_attention.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/q8_products.hpp"
 #include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/dec_recurrent.hpp"
@@ -2201,7 +2202,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return w != nullptr && w->native_data != nullptr && w->native_type == type;
         };
         const auto bf16_proj = [&](const char* suffix) { return stored(suffix, 30); };
-        // RDNA (dec_recurrent.hpp; any window, any batch): a recurrent block whose projections are all BF16 or Q8_0 runs in joined
+        // RDNA (dec_recurrent.hpp, dec_attention.hpp; any window, any batch): a mixer whose projections are all BF16 or Q8_0 runs in joined
         // launches, which read F32 rows throughout
 #ifdef STRATA_WITH_LOOP
         const bool gdn_loop = loop_on && (loop_adapter().has_gdn_lora(pass, l) || loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
@@ -2214,7 +2215,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool gdn_joined = !is_qsa_layer(g, l) && !gdn_mk && !gdn_loop && !br && !sidem && !side_proj && !self_commit && !keep_rows && n <= 8 && te <= 16 &&
                                 dec_products_ok(N) && f32_proj(v.get("attn_qkv.weight"), N) && f32_proj(v.get("attn_gate.weight"), N) &&
                                 f32_proj(v.get("ssm_out.weight"), ZV);
-        const bool attn_in_f32 = gdn_joined ||
+        bool attn_joined = false;
+        if (is_qsa_layer(g, l)) {   // an fp16 K/V, or an int8 one (not --kv fp8, whose bytes are others in the same layout)
+#ifdef STRATA_WITH_LOOP
+            const QsaState& st = ss.qsa_states[stp.qsa_slot];
+            const bool qsa_loop = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) || loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
+                                              loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) || loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
+#else
+            const QsaState& st = ss.qsa_states[qsa_idx[(size_t) l]];
+            const bool qsa_loop = false;
+#endif
+            const bool kv_f16 = !st.kv_int8 && st.k_pool != nullptr && (!st.host.present() || st.host.k_pool != nullptr);
+            const bool kv_i8 = st.kv_int8 && st.k_q != nullptr && !strata::kernels::kv_fp8_enabled() && (!st.host.present() || st.host.k_q != nullptr);
+            attn_joined = (kv_f16 || kv_i8) && !st.kv_q4 && !st.kv_hybrid && !st.kv_rot && !qsa_loop && !br && !sidem && !side_proj && native_qsa_enabled() &&
+                          native_rope_enabled() && dec_products_ok(N) && f32_proj(v.get("attn_q.weight"), N) && f32_proj(v.get("attn_k.weight"), N) &&
+                          f32_proj(v.get("attn_v.weight"), N) && f32_proj(v.get("attn_output.weight"), NH * HD);
+        }
+        const bool attn_in_f32 = gdn_joined || attn_joined ||
                                  (is_qsa_layer(g, l) ? bf16_proj("attn_q.weight") && bf16_proj("attn_k.weight") && bf16_proj("attn_v.weight")
                                                      : bf16_proj("attn_qkv.weight") && bf16_proj("attn_gate.weight"));
         // ... and nothing reads the MoE input's when the routed experts take F32 rows and the shared expert is BF16
@@ -2623,7 +2640,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 // STRATA_DENSE_BF16: BF16 q, k and v read xm itself, so no q8_1 image when none of them needs one
-                if (wq->native_type == 30 && wk->native_type == 30 && wv->native_type == 30) { if (!q8_attn) il_ready = false; }
+                if (attn_in_f32) { if (!q8_attn) il_ready = false; }
                 else if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -2911,22 +2928,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
-                // RDNA, BF16 projections and an fp16 K/V (dec_products.hpp, dec_attention.hpp): all products of the layer's input in one launch,
-                // then the norms, the rotations and the appends of K, V and the indexer's keys in one (a batch: one for each slot's rows)
-#ifdef STRATA_WITH_LOOP
-                const bool qsa_loop = has_qsa_l;
-#else
-                const bool qsa_loop = false;
-#endif
-                const bool attn_joined = !qsa_loop && !br && !sidem && !side_proj && native_qsa_enabled() && native_rope_enabled() && wq->native_type == 30 &&
-                                         wk->native_type == 30 && wv->native_type == 30 && wo->native_type == 30 && st.k_pool != nullptr && !st.kv_q4 && !st.kv_int8 &&
-                                         !st.kv_hybrid && !st.kv_rot && (!st.host.present() || st.host.k_pool != nullptr) && dec_products_ok(N) && dec_products_ok(NH * HD);
+                // attn_joined: all products of the layer's input in one launch (two with Q8_0 matrices beside the indexer's BF16 ones), then the norms,
+                // the rotations and the appends of K, V and the indexer's keys in one (a batch: one for each slot's rows)
                 if (attn_joined) {
-                    DecPart p[5];
-                    auto part = [&](DecPart& d, const void* w, float* y, int64_t o) { d.w = (const uint16_t*) w; d.y = y + (size_t) tb * o; d.ldy = o; d.n_out = (int) o; };
-                    part(p[0], wq->native_data, qfull_, NH * 2 * HD); part(p[1], wk->native_data, kcur_, NKV * HD); part(p[2], wv->native_data, vcur_, NKV * HD);
-                    part(p[3], wiq->data, qidx_, IQ * ID); part(p[4], wik->data, idx_raw, ID);
-                    dec_products(p, 5, xm, N, N, n, cs);
+                    F32Products in;
+                    in.add(wq, qfull_ + (size_t) tb * NH * 2 * HD, NH * 2 * HD);
+                    in.add(wk, kcur_ + (size_t) tb * NKV * HD, NKV * HD);
+                    in.add(wv, vcur_ + (size_t) tb * NKV * HD, NKV * HD);
+                    in.bf16(wiq->data, qidx_ + (size_t) tb * IQ * ID, IQ * ID);
+                    in.bf16(wik->data, idx_raw + (size_t) tb * ID, ID);
+                    in.run(xm, N, n, cs);
                     stamp(l, 7, grp); stamp(l, 8, grp);
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2936,7 +2947,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         a.q_full = qfull_ + (size_t) first * NH * 2 * HD; a.q_norm = (const float*) wqn->data; a.q = qcur_ + (size_t) first * NH * HD;
                         a.qi = qidx_ + (size_t) first * IQ * ID; a.qi_norm = (const float*) wiqn->data;
                         a.k = kcur_ + (size_t) first * NKV * HD; a.k_norm = (const float*) wkn->data; a.v = vcur_ + (size_t) first * NKV * HD;
-                        a.k_pool = sx.k_pool; a.v_pool = sx.v_pool; a.page_table = sx.page_table; a.host = sx.host;
+                        if (sx.kv_int8) { a.k_q = sx.k_q; a.v_q = sx.v_q; a.k_scale = sx.k_scale; a.v_scale = sx.v_scale; }
+                        else { a.k_pool = sx.k_pool; a.v_pool = sx.v_pool; }
+                        a.page_table = sx.page_table; a.host = sx.host;
                         a.key = idx_raw + (size_t) first * ID; a.key_norm = (const float*) wikn->data;
                         a.indexer = {sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                         // the tail the commit starts from: a sequence's first rows of the window only
@@ -3234,9 +3247,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
+                if (attn_joined) {
+                    il_ready = false;
+                    F32Products out;
+                    out.add(wo, bo_ + tb * N, N);
+                    out.run(attn32_ + (size_t) tb * NH * HD, NH * HD, n, cs);
+                } else {
                 if (wo->native_type == 30) il_ready = false;   // STRATA_DENSE_BF16: a BF16 attn_output reads attn32_ itself
                 else quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N, attn32_ + (size_t) tb * NH * HD);
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
