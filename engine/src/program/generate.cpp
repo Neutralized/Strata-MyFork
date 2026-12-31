@@ -22153,11 +22153,7 @@ int main(int argc, char** argv) {
             auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e) -> bool {
                 strata::core::progress_at("reading the prompt (pipelined verify windows), from token", a);
                 if (!pl_prepare(e)) return false;
-#if defined(STRATA_NANO)
                 for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false, false);   // reaches stage 1 (set_next)
-#else
-                for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false);   // reaches stage 1 (set_next)
-#endif
                 struct Restore {
                     strata::core::Verifier* v[2];
                     ~Restore() { v[0]->set_head_sampling(true); v[1]->set_head_sampling(true); }
@@ -22282,17 +22278,9 @@ int main(int argc, char** argv) {
                 // every token is committed and the picks are discarded: no head sampling (see set_head_sampling)
                 struct NoHeadSampling {
                     strata::core::Verifier& v;
-#if defined(STRATA_NANO)
                     NoHeadSampling(strata::core::Verifier& x, bool logits) : v(x) { v.set_head_sampling(false, logits); }
-#else
-                    explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
-#endif
                     ~NoHeadSampling() { v.set_head_sampling(true); }
-#if defined(STRATA_NANO)
                 } no_head_sampling(ver, std::getenv("STRATA_LOGPOS") != nullptr);
-#else
-                } no_head_sampling(ver);
-#endif
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
                 pp_exact = true;   // between windows the session is exactly at `a`
                 for (int64_t q = a; q < b;) {

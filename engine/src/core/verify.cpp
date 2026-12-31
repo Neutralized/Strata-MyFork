@@ -875,6 +875,10 @@ Verifier::~Verifier() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    for (auto& tab : exec_read_)
+        for (auto& row : tab)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {   // (the loaded visit's graphs are exec_ / exec_nr_ above)
         if ((int) v == cyc_loaded_) continue;
@@ -3347,7 +3351,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
 #endif
-                              !cvec().covers(g.n_layers - 1);
+                              !cvec().covers(g.n_layers - 1) && !read_rec_;   // (a read's window leaves the rows written)
 #ifdef STRATA_WITH_LOOP
     auto post = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];
@@ -3694,6 +3698,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     }
 
+    if (read_rec_) {   // a read's window (headless()): nobody takes logits or picks.  #879 looks at the head's input: finite rows give finite logits
+        stamp(g.n_layers, 0, 0);
+        if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(R_, T, (int) (HC * N), m_nf_, cs);
+        stamp(g.n_layers, 1, 0);
+        if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+        return true;
+    }
+
     // ---- the head, T columns, and the argmax of each.  The final mixer and the head matvec take at most
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
@@ -3932,9 +3944,36 @@ void Verifier::refresh_ar() {
     }
 }
 
+// A read's windows whose logits nobody takes: the last stage ends them at the head's input.  Not with a loop adapter (its graph sets
+// are swapped per request) nor with the dumps that read the logits.
+bool Verifier::headless() const {
+    static const bool dumps = std::getenv("STRATA_LOGITS_DUMP") != nullptr || std::getenv("STRATA_DBG_NAN") != nullptr;
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded()) return false;
+#endif
+    return !head_logits_wanted_ && !read_off_ && !dumps && last_stage();
+}
+
+// The T-token window's graph without the head.  False: there is no room for one more graph; no other graph is freed for it
+bool Verifier::capture_read(int T) {
+    struct Rec {
+        bool &rec, &keep;
+        const bool keep0;
+        Rec(bool& r, bool& k) : rec(r), keep(k), keep0(k) { rec = keep = true; }
+        ~Rec() { rec = false; keep = keep0; }
+    } rec(read_rec_, no_window_eviction_);
+    std::string why;
+    if (capture(T, why)) return true;
+    (void) cudaGetLastError();
+    read_off_ = true;
+    std::fprintf(stderr, "strata verify: the %d-token window's graph without the head was not made (%s): prompt windows compute it\n", T, why.c_str());
+    return false;
+}
+
 bool Verifier::capture(int T, std::string& err) {
+    if (!read_rec_ && headless() && capture_read(T)) return true;
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    cudaGraphExec_t& exec_t = read_rec_ ? exec_read_[ar_off_ ? 1 : 0][sel_long_][T] : ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -4459,8 +4498,8 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const OnDevice on_device(device_);
     prelaunched_ = 0;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
-    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    cudaGraphExec_t exec_t = T < 1 || T > max_t_ ? nullptr : window_exec(T);   // #871: the variant the previous stage refreshed
+    if (exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const Clock::time_point t0 = Clock::now();
@@ -4633,7 +4672,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    bool& graph_launched = window_launched(T);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -4705,7 +4744,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+        launch_o.emplace(window_exec(T), cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
@@ -4724,7 +4763,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
+        const cudaError_t le = cudaGraphLaunch(window_exec(T), cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
@@ -5154,6 +5193,10 @@ void Verifier::megakernel_off() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& tab : exec_read_)
+        for (auto& row : tab)
+            for (auto& e : row)
+                if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {
         if ((int) v == cyc_loaded_) { cyc_graphs_[v] = CycGraphs{}; continue; }
@@ -5990,6 +6033,14 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                     ++dropped;
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
+            for (int v = 0; v < 2; ++v) {
+                if (exec_read_[v][s][t] != nullptr) {
+                    (void) cudaGraphExecDestroy(exec_read_[v][s][t]);
+                    exec_read_[v][s][t] = nullptr;
+                    ++dropped;
+                }
+                launched_read_[v][s][t] = false;
+            }
         }
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) drop_bank(cyc_graphs_[v], (int) v != cyc_loaded_);
@@ -6838,6 +6889,10 @@ bool Verifier::capture_all(std::string& err) {
         sel_long_ = sl;
         for (int T = 1; T <= max_t_; ++T)
             if (!capture(T, err)) return false;
+#ifdef STRATA_WITH_LOOP
+        if (!strata::kernels::loop_adapter().loaded())
+#endif
+        for (int T = 1; T <= max_t_ && last_stage() && !read_off_; ++T) (void) capture_read(T);   // a prompt's windows
     }
     sel_long_ = 0;
     if (!capture_commit(err)) return false;
@@ -6963,7 +7018,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
-    cudaGraphExec_t exec = exec_[sl][T];
+    cudaGraphExec_t exec = headless() && exec_read_[0][sl][T] != nullptr ? exec_read_[0][sl][T] : exec_[sl][T];
     const cudaError_t le = cudaGraphLaunch(exec, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = launch_failed((int) le, T, pos0); return false; }
