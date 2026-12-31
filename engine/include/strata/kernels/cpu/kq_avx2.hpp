@@ -17,6 +17,13 @@ void kq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void kq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);
 
+/// Q8_0 rows (n a multiple of 32) times F32 activations, every product and sum in F32: ff[t][r] = silu(gate_r . x[t]) * (up_r . x[t]) and
+/// out[t][r] = w_r . x[t], rows [r0, r1), any nt; a token's result does not depend on the others.  The rows `ahead` further on are requested
+/// meanwhile (row_prefetch.hpp; 0 = none).
+void q8f32_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const float* const* x, int nt, float* const* ff, int r0, int r1,
+                   int ahead, int hint);
+void q8f32_rows(const uint8_t* w, size_t row_bytes, int n, const float* const* x, int nt, float* const* out, int r0, int r1, int ahead, int hint);
+
 /// out[r] = w_r . x for BF16 rows (bits), fp32 x: the routing-aware prefetch's router (an estimate only).
 void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float* out);
 /// The same for `nt` <= 8 tokens (x: nt rows of cols, cols % 8 == 0), out[t * rows + r].

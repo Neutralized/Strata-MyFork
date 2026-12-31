@@ -1184,6 +1184,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft*, int, std::string& err) { err
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q8_experts.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -1605,6 +1606,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+                expert_layout_.act_f32 = strata::kernels::q8_experts_f32(expert_layout_);
                 if (f_blob > 0 && f_blob != expert_layout_.bytes) {
                     err = "mtp: experts.txt blob_bytes (" + std::to_string(f_blob) + ") does not match layout (" +
                           std::to_string(expert_layout_.bytes) + ")";
@@ -2611,9 +2613,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
-            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                  (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+            if (!expert_layout_.act_f32) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                                  expert_layout_.act_f32 ? (const void*) mixed_ : (const void*) hit_xq_, hit_scratch_, parts_, cs);
         } else {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);

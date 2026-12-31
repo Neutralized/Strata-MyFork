@@ -56,6 +56,7 @@ struct NativeExpertLayout {
     const float* d_signs = nullptr;
     int8_t down_by_neuron = -1;         // MXFP4: the form of the down weights, 0 rows, 1 by neuron (NativeFmt::down_by_neuron);
                                         // the caller says it, unset is refused
+    bool act_f32 = false;               // the activations are F32 rows, not q8_1 blocks (q8_experts.hpp; where q8_experts_f32 says so)
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:
@@ -80,7 +81,7 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
 
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
-/// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.
+/// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.  L.act_f32: x_q8_1 holds F32 rows instead.
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
 /// not have.  The results do not depend on it.

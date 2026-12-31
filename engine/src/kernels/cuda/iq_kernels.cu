@@ -6,6 +6,7 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/nano_experts.hpp"
+#include "strata/kernels/q8_experts.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -7123,6 +7124,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+    if (L.act_f32) {   // two launches: gate, up and SwiGLU; down
+        if (!q8_experts_f32(L)) { std::fprintf(stderr, "native_expert_grouped: no kernels from F32 activations for types %d / %d\n", L.gu_type, L.d_type); std::exit(1); }
+        const int64_t gy = grid_groups > 0 && grid_groups < cap_groups ? grid_groups : cap_groups;
+        float* h = (float*) scratch;
+        if (g_exp_phase != 2) q8_expert_gate_up(L, grp_ptr, grp_start, n_groups, ent_tok, gy, (const float*) x_q8_1, h, stream);
+        if (g_exp_phase == 0 || g_exp_phase == 2) q8_expert_down(L, grp_ptr, grp_start, n_groups, ent_dst, gy, h, out, stream);
+        return;
+    }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
     // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
     if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
