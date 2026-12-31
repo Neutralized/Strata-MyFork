@@ -135,7 +135,19 @@ void prepare(const Setup& u, int64_t max_cells, bool host, const std::vector<int
             same(a.pooled, b.pooled, a.pooled.n, at + "pooled keys"); same(a.snap, b.snap, a.snap.n, at + "tail's copy"); same(a.block_pos, b.block_pos, 1, at + "block position");
             same(a.kp, b.kp, a.kp.n, at + "K"); same(a.vp, b.vp, a.vp.n, at + "V");
             if (host && (std::memcmp(a.hk, b.hk, a.host * 2) || std::memcmp(a.hv, b.hv, a.host * 2))) fail(at + "the host's copy");
-            ++launches;
+            if (++launches == 1) {   // the control: one value of V with the other sign is seen in V alone, in the card's pool and in the host's copy
+                auto v = vc;
+                size_t i = 0;
+                for (size_t d = 1; d < 64; ++d) if (std::fabs(v[d]) > std::fabs(v[i])) i = d;   // the largest of its scale's 64: the scale stays
+                v[i] = -v[i];
+                b.vc.put(v);
+                if (!k::dec_attn_prepare(p, n, EPS, u.s, scaling, g_st)) fail("prepare: not launched");
+                sync();
+                const size_t dv = differ(a.vp.get(), b.vp.get(), b.vp.n), dk = differ(a.kp.get(), b.kp.get(), b.kp.n);
+                size_t hv = 0, hk = 0;
+                for (size_t c = 0; host && c < a.host; ++c) { hv += a.hv[c] != b.hv[c]; hk += a.hk[c] != b.hk[c]; }
+                if (dv != 1 || dk != 0 || hv != (host ? 1u : 0u) || hk != 0) fail(at + "the control saw " + std::to_string(dv) + " V, " + std::to_string(dk) + " K, host " + std::to_string(hv) + ", " + std::to_string(hk));
+            }
             if (g_fail > 8) return;
         }
     for (const Buf<float>* x : {&b.q, &b.qi, &b.tail, &b.dead, &b.pooled, &b.snap}) x->guards("prepare");
@@ -335,6 +347,19 @@ void attend(const Setup& u, bool int8) {
             replay([&] { if (!k::qsa_decode_attn_gated(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), qfull.p(), o1.p(), n, g_st)) fail("attention: not launched"); });
             same(o0, o1, o0.n, "attention, " + std::to_string(n_kv) + " cells, " + std::to_string(n) + " queries");
         }
+    }
+    {   // the control: one gate value of the last token with the other sign
+        const auto full = qfull.get();
+        auto g = full;
+        size_t i = g.size() - HD;
+        for (size_t d = i; d < g.size(); ++d) if (std::fabs(g[d]) > std::fabs(g[i])) i = d;
+        g[i] = -g[i];
+        qfull.put(g);
+        if (!k::qsa_decode_attn_gated(q.p(), p, ids.p(), steps.p(), cap, u.s, scratch.p(), qfull.p(), o1.p(), T, g_st)) fail("attention: not launched");
+        sync();
+        const size_t d = differ(o0.get(), o1.get(), o0.n);
+        if (d != 1) fail("attention: the control saw " + std::to_string(d));
+        qfull.put(full);
     }
     o1.guards("attention"); scratch.guards("attention scratch");
     std::printf("attention with gate, %s K/V: the same bits%s\n  us old/new:", int8 ? "int8" : "fp16", g_fail ? "  (FAILED)" : "");
