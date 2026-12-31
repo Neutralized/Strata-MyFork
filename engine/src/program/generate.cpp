@@ -26049,7 +26049,8 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                             (unsigned long long) look,
+                             (double) miss * (double) strata::kernels::kv_block_bytes(strata::core::qsa_shapes(g), strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()])) / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
 #if defined(STRATA_NANO)
