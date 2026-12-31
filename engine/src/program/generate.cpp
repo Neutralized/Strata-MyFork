@@ -22418,11 +22418,16 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
+            // The prompt paths' own copy machinery (page-locked blobs by DMA, the others through the Stager) gives the experts back; the
+            // queued copies (refill_issue) stay for a sealed cache and for the switches that ask for them.
 #if defined(STRATA_NANO)
-#if defined(STRATA_NANO)
-            // STRATA_NANO_REFILL_FAST=0: the queued copies (refill_issue) in place of the prompt paths' own copy machinery.  That
-            // machinery ignores STRATA_REFILL_PARTS and STRATA_REFILL_BLOCKING; a sealed cache takes the queued copies.
+            // STRATA_NANO_REFILL_FAST=0: the queued copies; that machinery ignores STRATA_REFILL_PARTS and STRATA_REFILL_BLOCKING.
             static const bool refill_fast_env = [] { const char* v = std::getenv("STRATA_NANO_REFILL_FAST"); return v == nullptr || v[0] != '0'; }();
+#elif defined(STRATA_GPU_METAL)
+            static const bool refill_fast_env = false;   // (its prompt path has no copy stream)
+#else
+            static const bool refill_fast_env = !refill_parts && !refill_blocking();
+#endif
             auto refill_fast_ok = [&] {
                 if (!refill_fast_env || refill_serial) return false;
                 for (const PfPart& p : pf_parts)
@@ -22435,7 +22440,11 @@ int main(int argc, char** argv) {
             // table keeps them missing, and their pages stay, until the job is joined on this thread (refill, or refill_settle before
             // a loan is looked at again).  One entry per part, written on that stage's thread during a read and looked at here only
             // when no read runs; the futures join when the request's scope ends on any other way out.
+#if defined(STRATA_NANO)
             static const bool refill_early = [] { const char* v = std::getenv("STRATA_NANO_REFILL_EARLY"); return v == nullptr || v[0] != '0'; }();
+#else
+            static const bool refill_early = true;
+#endif
             // the lent slots hold their experts again: scrub, copy, wait (any thread; nothing else may use the part's loan).  A part
             // without a device of its own runs on this thread's: a new thread starts on device 0.
             int home_dev = 0;
@@ -22443,7 +22452,11 @@ int main(int argc, char** argv) {
             auto refill_copy = [&g, home_dev](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev >= 0 ? p.dev : home_dev);
                 if (p.cache != nullptr && p.first_now >= 0 && (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e))) return false;
+#if defined(STRATA_NANO)
                 return p.sp->nano_refill(*p.cache, p.lent, g.n_expert, e);
+#else
+                return p.sp->refill_slots(*p.cache, p.lent, g.n_expert, e);
+#endif
             };
             // ...and the tables say so (this thread; res_upload follows)
             auto refill_commit = [&](PfPart& p) {
@@ -22490,8 +22503,6 @@ int main(int argc, char** argv) {
                     };
                 }
             };
-#endif
-#endif
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
@@ -22499,11 +22510,10 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
 #if !defined(STRATA_NANO)
                 strata::prefill::Prefill::set_request_kv(0, 0);   // (the next lend says its own)
-#endif
-#if defined(STRATA_NANO)
-#if defined(STRATA_NANO)
+#else
                 strata::prefill::Prefill::set_nano_request_rows(0);   // (the next lend says its own)
                 strata::prefill::Prefill::set_nano_request_end(0);
+#endif
                 // every stage at once, each through its prompt path's own copy machinery (Stager threads + pinned ring, pinned blobs
                 // by DMA) instead of one thread's pageable copies stage after stage; a stage whose early job runs or is done keeps it
                 const bool fast = n_parts > 0 && refill_fast_ok();
@@ -22546,8 +22556,6 @@ int main(int argc, char** argv) {
                                      early_note.c_str());
                     return true;
                 }
-#endif
-#endif
                 if (n_parts > 1 && !refill_serial) {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -22583,9 +22591,9 @@ int main(int argc, char** argv) {
                 // slots' prompts share the layout, which then keeps the whole context's)
                 strata::prefill::Prefill::set_request_kv(o.batch <= 1 ? n : 0, tokens);
 #endif
-#if defined(STRATA_NANO)
-#if defined(STRATA_NANO)
                 if (!refill_settle(e)) return false;   // (no loan is looked at while a job still gives one back)
+#if defined(STRATA_NANO)
+#if defined(STRATA_NANO)
                 strata::prefill::Prefill::set_nano_request_rows(tokens);   // the loan prices this read's own rows
                 strata::prefill::Prefill::set_nano_request_end(n);
 #endif
@@ -23678,8 +23686,6 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
-#if defined(STRATA_NANO)
-#if defined(STRATA_NANO)
                 EarlyArm early_arm;
                 if (!win) {   // the loan's last use is this part when every later one goes through the windows
                     bool last_use = true;
@@ -23687,8 +23693,6 @@ int main(int argc, char** argv) {
                         if (c > a0) { last_use = last_use && windows_ok(a0, c); a0 = c; }
                     if (last_use) arm_early(early_arm, to);
                 }
-#endif
-#endif
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
                 if (trace) {

@@ -8,9 +8,7 @@
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
-#if defined(STRATA_NANO)
 #include "strata/core/split_pin.hpp"
-#endif
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -4285,99 +4283,6 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 #endif
 }
 
-#if !defined(STRATA_NANO)
-namespace {
-// STRATA_SPLIT_PIN_LAST_GIB: the copy laid out again.  The blobs `head` names (indices into `offsets`, each in the copy, in that
-// order) are packed at its start in slices of at most `slice` bytes that no blob crosses, each starting on an `align` boundary:
-// first the PLANNED slices, while their bytes stay within `cap` (each slice rounded up to whole 4 KiB pages: the slices together
-// stay within `cap`), then SPARE slices with the rest of `head`, which take the budget of a planned slice that is not registered
-// (split_pin_register).  Every other blob of the copy follows in its old order from the next boundary.  The slices' [start,
-// end) go to `slices`, the planned ones first (`planned` of them); returns the copy's new size.  Only the offsets move: the
-// blobs, their count and the bytes per layer are those of the old plan (plus at most `align` per slice of padding).
-uint64_t split_pin_relayout(int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes, std::vector<uint64_t>& offsets,
-                            const std::vector<size_t>& head, uint64_t cap, uint64_t slice, uint64_t align,
-                            std::vector<std::pair<uint64_t, uint64_t>>& slices, size_t& planned) {
-    const uint64_t none = detail::kNoCacheComplement;
-    auto up = [&](uint64_t x) { return (x + align - 1) / align * align; };
-    std::vector<uint64_t> next(offsets.size(), none);
-    // `spent`: the planned slices' bytes plus one 4 KiB page per slice, the most its registration rounds up
-    constexpr uint64_t kPage = 4096;
-    uint64_t at = 0, s0 = 0, spent = kPage;
-    auto place = [&](bool capped) {
-        for (const size_t i : head) {
-            if (i >= offsets.size() || offsets[i] == none || next[i] != none) continue;
-            const uint64_t b = layer_blob_bytes[i / (size_t) n_expert];
-            if (b == 0 || b > slice) continue;
-            const bool new_slice = at > s0 && at + b - s0 > slice;   // the slice is full: the next one starts on a boundary
-            const uint64_t need = b + (new_slice ? kPage : 0);
-            if (capped && (spent > cap || need > cap - spent)) continue;
-            if (new_slice) {
-                slices.emplace_back(s0, at);
-                at = s0 = up(at);
-            }
-            next[i] = at;
-            at += b;
-            spent += need;
-        }
-        if (at > s0) {
-            slices.emplace_back(s0, at);
-            at = s0 = up(at);
-        }
-    };
-    place(true);
-    planned = slices.size();
-    place(false);   // the spares: the rest of the head, colder first-come
-    std::vector<size_t> rest;
-    for (size_t i = 0; i < offsets.size(); ++i)
-        if (offsets[i] != none && next[i] == none) rest.push_back(i);
-    std::sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return offsets[a] < offsets[b]; });
-    at = up(at);
-    for (const size_t i : rest) {
-        next[i] = at;
-        at += layer_blob_bytes[i / (size_t) n_expert];
-    }
-    offsets.swap(next);
-    return at;
-}
-
-// STRATA_SPLIT_PIN_LAST_GIB: which slices to register, in order, each rounded up to whole 4 KiB pages, while the registered total
-// stays within `cap`.  try_one(k, bytes) registers slice k: 0 done, 1 refused by #3431's alias check (skipped: the next slice takes
-// its budget), 2 refused otherwise (the end).  Returns the registered slices in order; `skipped` and `stopped` say what happened.
-template <class Try>
-std::vector<size_t> split_pin_register(const std::vector<std::pair<uint64_t, uint64_t>>& slices, uint64_t cap, Try try_one,
-                                       size_t& skipped, bool& stopped, uint64_t& used) {
-    std::vector<size_t> reg;
-    skipped = 0;
-    stopped = false;
-    used = 0;
-    for (size_t k = 0; k < slices.size(); ++k) {
-        const uint64_t len = (slices[k].second - slices[k].first + 4095) / 4096 * 4096;
-        if (len > cap - used) break;   // the budget is full
-        const int r = try_one(k, len);
-        if (r == 0) {
-            reg.push_back(k);
-            used += len;
-        } else if (r == 1) {
-            ++skipped;
-        } else {
-            stopped = true;
-            break;
-        }
-    }
-    return reg;
-}
-
-// STRATA_SPLIT_PIN_LAST_GIB: the registered slice [start[k], end[k]) that holds all of [off, off + len), or -1 (a skipped slice,
-// a blob outside every slice)
-int64_t split_pin_slice_of(const std::vector<uint64_t>& start, const std::vector<uint64_t>& end, uint64_t off, uint64_t len) {
-    const auto it = std::upper_bound(start.begin(), start.end(), off);
-    if (it == start.begin()) return -1;
-    const size_t k = (size_t) (it - start.begin()) - 1;
-    return off + len <= end[k] ? (int64_t) k : -1;
-}
-}  // namespace
-
-#endif
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
@@ -4719,10 +4624,8 @@ bool FileExpertSource::pin_cache_complement(
     // decode PCIe share on the lent slots' copies stay behind: that share reads only experts no GPU holds.
     constexpr uint64_t kSplitPinSlice = 512ull << 20, kSplitPinAlign = 64ull << 10;
     std::vector<std::pair<uint64_t, uint64_t>> split_slices;
-#if defined(STRATA_NANO)
     std::vector<size_t> split_head;   // the order, and how many at its front are lent slots' copies
     size_t split_lent = 0;
-#endif
     size_t split_planned = 0;   // the first split_planned slices fill the cap; the rest are spares (split_pin_relayout)
     uint64_t split_cap = split_pin ? split_pin_cap_ : 0;
     uint64_t split_used = 0;    // bytes registered (page-rounded), at most split_cap
@@ -4751,30 +4654,11 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     if (split_pin && split_cap >= kSplitPinAlign && bytes > 0) {
-#if defined(STRATA_NANO)
         static_assert(kSplitPinNone == detail::kNoCacheComplement);
         split_head = split_pin_order(n_expert_, split_pin_lb_, std::min(split_pin_le_, n_layers_), offsets, split_gpu_less,
                                      split_pin_decode_ ? decltype(stage_lend_regions_){} : stage_lend_regions_, rank, split_lent);
         if (!split_head.empty())
             bytes = split_pin_relayout(n_expert_, layer_blob_bytes_, offsets, split_head, split_cap, kSplitPinSlice, kSplitPinAlign,
-#else
-        std::vector<size_t> head;
-        std::vector<uint8_t> in_head(offsets.size(), 0);
-        auto take = [&](int64_t l, int64_t e) {
-            if (l < split_pin_lb_ || l >= split_pin_le_ || l >= n_layers_ || e < 0 || e >= n_expert_) return;
-            const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
-            if (i < offsets.size() && split_gpu_less[i] && offsets[i] != kNoComplement && !in_head[i]) {
-                in_head[i] = 1;
-                head.push_back(i);
-            }
-        };
-        if (rank != nullptr)
-            for (const auto& pr : *rank) take(pr.first, pr.second);
-        for (int64_t l = split_pin_lb_; l < split_pin_le_ && l < n_layers_; ++l)
-            for (int64_t e = 0; e < n_expert_; ++e) take(l, e);
-        if (!head.empty())
-            bytes = split_pin_relayout(n_expert_, layer_blob_bytes_, offsets, head, split_cap, kSplitPinSlice, kSplitPinAlign,
-#endif
                                        split_slices, split_planned);
     }
     std::vector<size_t> split_reg;   // the slices registered (indices into split_slices)
@@ -5140,21 +5024,13 @@ bool FileExpertSource::pin_cache_complement(
             uint64_t planned_bytes = 0;
             for (size_t k = 0; k < split_planned; ++k) planned_bytes += (split_slices[k].second - split_slices[k].first + 4095) / 4096 * 4096;
             std::fprintf(stderr, "FileExpertSource: STRATA_SPLIT_PIN_LAST_GIB: %zu of %zu slices registered for device %d (%.2f of %.2f "
-#if defined(STRATA_NANO)
                                  "GiB: %zu experts, %zu of them the copies of lent slots, the others the hottest of layers %lld-%lld no GPU holds), "
                                  "%zu skipped%s%s%s%s%s\n",
-#else
-                                 "GiB: the hottest experts of layers %lld-%lld no GPU holds), %zu skipped%s%s%s%s%s\n",
-#endif
                          split_reg.size(), split_planned, split_pin_dev_id_, (double) split_used / 1073741824.0,
-#if defined(STRATA_NANO)
                          (double) planned_bytes / 1073741824.0,
                          split_pin_registered(split_head, split_head.size(), offsets, split_slices, split_reg),
                          split_pin_registered(split_head, split_lent, offsets, split_slices, split_reg),
                          (long long) split_pin_lb_, (long long) (split_pin_le_ - 1), skipped,
-#else
-                         (double) planned_bytes / 1073741824.0, (long long) split_pin_lb_, (long long) (split_pin_le_ - 1), skipped,
-#endif
                          skipped > 0 ? " (GPU alias collision, #3431; the first: " : "", skipped > 0 ? skip_why.c_str() : "",
                          skipped > 0 ? (spares > 0 ? "; spare slices took their budget)" : ")") : "",
                          stopped ? "; stopped: " : "", stopped ? why.c_str() : "");

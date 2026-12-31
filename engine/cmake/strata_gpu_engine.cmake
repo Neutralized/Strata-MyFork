@@ -1302,6 +1302,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(kv_stream_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})   # (kv_append, gate_attn)
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
+  # The refill of the prompt path's lent slots (GPU, synthetic, no model); it holds prefill.cpp itself, to reach what a refill uses.
+  if(NOT STRATA_ARCH_NANO)
+    add_executable(refill_slots_test EXCLUDE_FROM_ALL tests/prefill/refill_slots_test.cpp)
+    target_include_directories(refill_slots_test PRIVATE ${_strata_gpu_include_directories} src/prefill)
+    target_compile_definitions(refill_slots_test PRIVATE $<TARGET_PROPERTY:strata_prefill,COMPILE_DEFINITIONS>)
+    target_link_libraries(refill_slots_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  endif()
+
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
   add_executable(kv_window_parity src/kernels/kv_window_parity.cpp)

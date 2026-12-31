@@ -89,6 +89,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/nano/prompt_experts.hpp"   // CopyGroups, copy_ready_first: every shape's copies
 #if defined(STRATA_NANO)
 #include "strata/kernels/nano_experts.hpp"
 #include "strata/nano/act16.hpp"
@@ -96,7 +97,6 @@
 #include "strata/nano/layer_api.hpp"
 #include "strata/nano/place_rows.hpp"
 #include "strata/nano/program_hooks.hpp"
-#include "strata/nano/prompt_experts.hpp"
 #include "strata/nano/prompt_layout.hpp"
 #include "strata/nano/scratch.hpp"
 #include "strata/nano/state.hpp"
@@ -1287,7 +1287,12 @@ struct Stager {
                     std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
                     std::abort();
                 }
-                for (int i = j; i < j + k; ++i) state[(size_t) i].ready.store(1, std::memory_order_release);
+                for (int i = j; i < j + k; ++i) {
+                    state[(size_t) i].ready.store(1, std::memory_order_release);
+#if defined(STRATA_ATOMIC_WAIT) && !defined(STRATA_NANO)
+                    state[(size_t) i].ready.notify_all();   // (nap)
+#endif
+                }
             }
             active.fetch_sub(1, std::memory_order_acq_rel);
         }
@@ -1342,6 +1347,17 @@ struct Stager {
         while (!state[(size_t) j].ready.load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
+#if !defined(STRATA_NANO)
+    /// The caller has every blob before job j queued and waits for this one: sleeps until its copy is done where the ring's threads sleep
+    /// too (stager_sleep), else gives the time slice away once.  Up to CopyGroups::size - 1 of the queued copies have no end yet: in a ring
+    /// where job j may need one of their buffers it does not sleep, for nobody would end them.
+    void nap(int j) {
+#if defined(STRATA_ATOMIC_WAIT)
+        if (stager_sleep() && kRing - batch >= strata::nano::CopyGroups{}.size) { state[(size_t) j].ready.wait(0, std::memory_order_acquire); return; }
+#endif
+        std::this_thread::yield();
+    }
+#endif
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
         cudaEventRecord(dma_done[j % kRing], copy);
@@ -1733,6 +1749,25 @@ struct Prefill::Impl {
     bool fused_bufs = false;
     int64_t tail_req = -1;   // the MMQ tail (tokens) the fused layout was carved for: -1 = stream_all_min() - 1 (start-up, the way back); relayout's `tail`
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
+#if !defined(STRATA_NANO)
+    // One event for a group of copies on `copy` (CopyGroups has the reason and the numbers), taken in turn: an event comes round again after
+    // kEnds groups, far more than the ring's buffers can wait for.
+    cudaEvent_t copy_end[strata::nano::CopyGroups::kEnds] = {};
+    int64_t copy_ends = 0;
+    /// Ends the ring's jobs [from, to) (none: page-locked blobs) with event `e`; if its record failed they are done before this returns.
+    bool end_copies(cudaEvent_t e, int from, int to) {
+        const bool recorded = cudaEventRecord(e, copy) == cudaSuccess;
+        if (!recorded) (void) cudaStreamSynchronize(copy);
+        if (to > from) stager->issued_upto(from, to, e);
+        return recorded;
+    }
+    /// End `e` is done (or failed: the copies' own calls report that).  Leaves the thread's last error as it was.
+    bool copies_landed(int e) const {
+        if (cudaPeekAtLastError() != cudaSuccess || cudaEventQuery(copy_end[e]) != cudaErrorNotReady) return true;
+        (void) cudaGetLastError();
+        return false;
+    }
+#endif
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
@@ -2101,6 +2136,11 @@ void Prefill::release() {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
     }
+#if !defined(STRATA_NANO)
+    impl_->stager.reset();   // its threads wait on copy_end
+    for (cudaEvent_t& e : impl_->copy_end)
+        if (e) { (void) cudaEventDestroy(e); e = nullptr; }
+#endif
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
 #ifdef STRATA_WITH_LOOP
@@ -2833,6 +2873,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
+#if !defined(STRATA_NANO)
+    for (cudaEvent_t& e : m.copy_end)   // (the ring's threads wait on them, asleep where they sleep)
+        if (cudaEventCreateWithFlags(&e, stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync) : cudaEventDisableTiming) != cudaSuccess) ok = false;
+#endif
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
@@ -3358,6 +3402,74 @@ bool Prefill::idle(std::string& err) {
     }
     return true;
 }
+
+#if !defined(STRATA_NANO)
+bool Prefill::refill_slots(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent, int64_t n_expert, std::string& err) {
+    if (lent.empty()) return true;
+    Impl& m = *impl_;
+    const core::OnDevice on(m.device);
+    if (m.src == nullptr || m.stager == nullptr || m.copy == nullptr) { err = "prefill: refill without an expert source"; return false; }
+    if (!idle(err)) return false;   // the prompt's kernels and copies use the lent memory
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    struct Blob { const uint8_t* src; uint8_t* dst; size_t bytes; };
+    std::vector<Blob> ring, pin;   // through the Stager; page-locked
+    std::vector<Stager::Job> js;
+    std::vector<std::pair<uint8_t*, size_t>> pads;   // what ExpertCache::fill_slot_queued zeroes behind a blob smaller than its slot
+    for (const auto& [i, slot] : lent) {
+        const int32_t l = (int32_t) (i / n_expert), e = (int32_t) (i % n_expert);
+        Blob b{nullptr, cache.device_slot(slot), (size_t) lay.blob_bytes(l)};
+        const size_t cap = cache.slot_capacity(slot);
+        if (b.dst == nullptr || b.bytes == 0 || b.bytes > cap || b.bytes > (size_t) MAXBLOB()) {
+            err = "prefill: refill: slot " + std::to_string(slot) + " is outside the cache or too small for layer " + std::to_string(l) + "'s experts";
+            return false;
+        }
+        if (b.bytes < cap) pads.emplace_back(b.dst + b.bytes, std::min<size_t>(512, cap - b.bytes));
+        const bool pinned = m.src->pinned(l, e), transient = !pinned && m.src->transient(l, e);
+        if (!transient && (b.src = m.src->blob_stable(l, e)) == nullptr) { err = "prefill: refill: expert source has no blob"; return false; }
+        if (pinned) { pin.push_back(b); continue; }
+        ring.push_back(b);
+        js.push_back(transient ? Stager::Job{nullptr, b.bytes, m.src, l, e} : Stager::Job{b.src, b.bytes});
+    }
+    const int n_ring = (int) ring.size(), n_pin = (int) pin.size();
+    if (n_ring > 0) m.stager->start(std::move(js));
+    strata::nano::CopyGroups groups;
+    groups.head = groups.tail = m.copy_ends;
+    int ring_n = 0, ring_open = 0;   // the ring's blobs queued, the first of them without an end
+    auto done = [&](int e) { return m.copies_landed(e); };
+    auto end_group = [&] {
+        const bool recorded = m.end_copies(m.copy_end[groups.close()], ring_open, ring_n);
+        ring_open = ring_n;
+        m.copy_ends = groups.head;
+        return recorded;
+    };
+    auto put = [&](const Blob& b, const uint8_t* from) {
+        ++groups.queued;
+        return cudaMemcpyAsync(b.dst, from, b.bytes, cudaMemcpyHostToDevice, m.copy) == cudaSuccess;
+    };
+    bool ok = strata::nano::copy_ready_first(
+        n_ring, n_pin, [&](int j) { return m.stager->ready(j); }, [&] { return groups.room(done); },
+        [&](int j) {
+            const bool queued = put(ring[(size_t) j], m.stager->wait(j));
+            ring_n = j + 1;
+            return (ring_n == n_ring || groups.full() ? end_group() : true) && queued;
+        },
+        [&](int i) {
+            const bool queued = put(pin[(size_t) i], pin[(size_t) i].src);
+            return (ring_n < n_ring && groups.full() ? end_group() : true) && queued;
+        },
+        [&] {
+            if (groups.open() && !groups.pending(done)) return end_group();
+            m.stager->nap(ring_n);   // (the page-locked blobs in flight last longer than the wait for one of the ring's)
+            return true;
+        });
+    if (ring_n > ring_open) (void) end_group();   // (only after a failure)
+    if (n_ring > 0) m.stager->finish();
+    for (size_t k = 0; ok && k < pads.size(); ++k) ok = cudaMemsetAsync(pads[k].first, 0, pads[k].second, m.copy) == cudaSuccess;
+    if (cudaStreamSynchronize(m.copy) != cudaSuccess) ok = false;
+    if (!ok) err = std::string("prefill: refill copies: ") + cudaGetErrorString(cudaGetLastError());
+    return ok;
+}
+#endif
 
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
@@ -8875,6 +8987,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
     }
+#if !defined(STRATA_NANO)
+    if (next_ != nullptr && on_stage_done && stopped_at_ < 0) on_stage_done(pos0 + n);   // (this stage's streams are idle: synchronized above)
+#endif
     return true;
 }
 
