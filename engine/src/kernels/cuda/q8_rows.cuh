@@ -1,5 +1,5 @@
 // q8_rows.cuh - rows of Q8_0 weights (34 bytes for 32 values: the fp16 scale, then int8) times F32 activations, the weights exact and every
-// product and sum in F32.  What the kernels for such weights share (q8_experts.cu).
+// product and sum in F32.  What the kernels for such weights share (q8_experts.cu, q8_products.cu, draft_kernels.cu).
 //
 // Such a launch reads its weights once and waits for them, so it needs many 16-byte loads in flight.  A lane holds one block (32 weights) of a
 // row at a time; the lanes' parts are added by lanes::tsum, whose bits do not depend on how many sums the wave makes at once.

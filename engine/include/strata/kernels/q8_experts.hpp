@@ -23,5 +23,9 @@ void q8_expert_gate_up(const NativeExpertLayout& L, const unsigned long long* gr
 /// out [*][n_embd] = down h, row ent_dst[e] for entry e.
 void q8_expert_down(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, int64_t grid_groups, const float* h, float* out, void* stream);
+/// The same two launches for one row of x and k + 1 experts whose addresses need no plan: the experts ids[i] of a table of blobs at `base`,
+/// then the blob at `extra` (the shared expert of a drafter layer has their shape).  h [k + 1][n_ff], out [k + 1][n_embd].
+void q8_experts_row_gate_up(const int32_t* ids, int k, const uint8_t* base, const uint8_t* extra, const float* x, float* h, void* stream);
+void q8_experts_row_down(const int32_t* ids, int k, const uint8_t* base, const uint8_t* extra, const float* h, float* out, void* stream);
 
 }  // namespace strata::kernels
