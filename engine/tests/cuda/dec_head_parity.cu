@@ -1,8 +1,8 @@
-// dec_parity's check of the output head: dec_head.cu and native_mmvq against doubles, a token at every window width, microseconds.
+// dec_parity's check of the output head: q8_products and native_mmvq against doubles, a token at every window width, microseconds.
 #include "dec_parity.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/kernels/dec_head.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q8_products.hpp"
 
 namespace k = strata::kernels;
 using namespace dt;
@@ -27,23 +27,25 @@ void head_checks() {
     Buf<uint8_t> dw(w), xq((size_t) T * XB);
     Buf<float> x(rows((size_t) T * N, 1.0f)), y((size_t) T * OUT);
     k::native_quantize_q8_1(x.p(), xq.p(), N, T, g_st); sync();
-    const auto xi = xq.get();
+    const auto xf = x.get();
     std::vector<double> ref((size_t) T * OUT);
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < OUT; ++r) {
             double s = 0;
             for (int b = 0; b < B; ++b) {
-                const uint8_t* wb = &w[r * RB + (size_t) b * 34]; const uint8_t* xb = &xi[t * XB + (size_t) b * 36];
-                uint16_t a, c; std::memcpy(&a, wb, 2); std::memcpy(&c, xb, 2);
-                int sum = 0;
-                for (int i = 0; i < 32; ++i) sum += (int) (int8_t) wb[2 + i] * (int) (int8_t) xb[4 + i];
-                s += (double) half(a) * (double) half(c) * sum;
+                const uint8_t* wb = &w[r * RB + (size_t) b * 34];
+                uint16_t d; std::memcpy(&d, wb, 2);
+                for (int i = 0; i < 32; ++i) s += (double) half(d) * (double) (int8_t) wb[2 + i] * (double) xf[(size_t) t * N + (size_t) b * 32 + i];
             }
             ref[(size_t) t * OUT + r] = s;
         }
+    auto head = [&](const uint8_t* weights, float* out, int rows, int n) {   // the verify window's call
+        k::Q8Part p; p.w = weights; p.x = x.at(0, (size_t) n * N); p.ldx = N; p.y = out; p.ldy = rows; p.n_out = rows; p.T = n;
+        k::q8_products(&p, 1, N, g_st);
+    };
     auto run = [&](bool now, int n) {
         if (!now) k::native_mmvq(8, dw.at(0, OUT * RB), xq.at(0, n * XB), y.at(0, (size_t) n * OUT), N, OUT, n, g_st);
-        else if (!k::dec_head(dw.at(0, OUT * RB), xq.at(0, n * XB), y.at(0, (size_t) n * OUT), N, OUT, n, g_st)) fail("head: not launched");
+        else head(dw.at(0, OUT * RB), y.at(0, (size_t) n * OUT), OUT, n);
     };
     run(false, T); sync();
     const auto old = y.get();
@@ -74,12 +76,12 @@ void head_checks() {
     for (size_t at = 0; at < big.n; at += w.size()) ck(cudaMemcpy(big.p() + at, dw.p(), std::min(w.size(), big.n - at), cudaMemcpyDeviceToDevice), "copy");
     Buf<float> yb((size_t) T * V);
     std::printf("%-22s %.0f MB, us old/new:", "head", (double) big.n / 1e6);
-    for (int n : {1, 2, 4, 5, 6, 8}) {
+    for (int n : {1, 2, 3, 4, 5, 6, 8}) {
         double us[2];
         for (int v = 0; v < 2; ++v)
             us[v] = micros(4, [&](int) {
                 if (v == 0) k::native_mmvq(8, big.p(), xq.at(0, n * XB), yb.at(0, (size_t) n * V), N, V, n, g_st);
-                else (void) k::dec_head(big.p(), xq.at(0, n * XB), yb.at(0, (size_t) n * V), N, V, n, g_st);
+                else head(big.p(), yb.at(0, (size_t) n * V), V, n);
             });
         std::printf("  T%d %.0f/%.0f", n, us[0], us[1]);
     }

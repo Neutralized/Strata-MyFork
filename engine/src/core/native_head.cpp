@@ -5,6 +5,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q8_products.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
@@ -340,6 +341,14 @@ bool NativeHead::to_host(std::string& err) {
     return true;
 }
 
+bool NativeHead::f32_rows() const {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    return loaded() && type_ == 8 && !is_split() && strata::kernels::q8_products_ok(n_in_);
+#else
+    return false;
+#endif
+}
+
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
     if (!loaded() || !mixed || !logits || !stream) {
         err = "native head requires loaded weights, device buffers and an explicit stream";
@@ -367,7 +376,11 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "native head wait ev_done");
             return true;
         }
-        if (type_ == 13) {
+        if (f32_rows()) {
+            strata::kernels::Q8Part p;
+            p.w = weights_; p.x = mixed; p.y = logits; p.n_out = (int) n_out_;
+            strata::kernels::q8_products(&p, 1, n_in_, stream);
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

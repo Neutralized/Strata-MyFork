@@ -27,5 +27,9 @@ void q8_expert_down(const NativeExpertLayout& L, const unsigned long long* grp_p
 /// then the blob at `extra` (the shared expert of a drafter layer has their shape).  h [k + 1][n_ff], out [k + 1][n_embd].
 void q8_experts_row_gate_up(const int32_t* ids, int k, const uint8_t* base, const uint8_t* extra, const float* x, float* h, void* stream);
 void q8_experts_row_down(const int32_t* ids, int k, const uint8_t* base, const uint8_t* extra, const float* h, float* out, void* stream);
+/// Both launches for the n <= kQ8Blobs experts of a short prompt, blobs[i] on the card: expert i has the entries [start[i], start[i + 1]), `start` on
+/// the card; entry e reads the row ent_tok[e] of x and writes the rows e of h [*][n_ff] and out [*][n_embd].
+inline constexpr int kQ8Blobs = 128;
+void q8_experts_blobs(const uint8_t* const* blobs, int n, const int32_t* start, const int32_t* ent_tok, const float* x, float* h, float* out, void* stream);
 
 }  // namespace strata::kernels
