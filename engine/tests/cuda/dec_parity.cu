@@ -12,6 +12,8 @@ void before_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y,
 namespace k = strata::kernels;
 using namespace dt;
 void shared_expert_checks();   // dec_layers.cu
+void recurrent_checks();
+void recurrent_block_time();
 
 namespace {
 constexpr auto& G = strata::core::kCompiledGeometry;
@@ -123,6 +125,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking), "stream");
     if (part.empty() || part == "products") products();
     if (part.empty() || part == "shared") shared_expert_checks();
+    if (part.empty() || part == "recurrent") { recurrent_checks(); recurrent_block_time(); }
     ck(cudaStreamDestroy(g_st), "destroy");
     std::printf("dec_parity: %s\n", g_fail == 0 ? "all passed" : "FAILED");
     return g_fail == 0 ? 0 : 1;

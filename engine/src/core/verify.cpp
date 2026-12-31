@@ -46,6 +46,8 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dec_products.hpp"
+#include "strata/kernels/dec_recurrent.hpp"
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -2262,6 +2264,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
                                     wout->native_type == 8;
+                // RDNA, BF16 projections (dec_products.hpp, dec_recurrent.hpp; any window, any batch): the block in three launches - every
+                // product of the layer's input; the convolution with the recurrence, its norm and its gate; the output projection
+#ifdef STRATA_WITH_LOOP
+                const bool gdn_loop = has_gdn_l || has_ab_l;
+#else
+                const bool gdn_loop = false;
+#endif
+                const bool joined = !use_mk && !gdn_loop && !br && !sidem && !side_proj && !self_commit && !keep_rows && n <= 8 && te <= 16 &&
+                                    wqkv->native_type == 30 && wg->native_type == 30 && wout->native_type == 30 && dec_products_ok(N) && dec_products_ok(ZV);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -2276,6 +2287,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::mk_gdn_dense(mka, n, cs);
                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
                     il_ready = false;
+                } else if (joined) {
+                    DecPart p[4];
+                    p[0].w = (const uint16_t*) wqkv->native_data; p[0].y = qkv + (size_t) tb * C; p[0].ldy = C; p[0].n_out = (int) C;
+                    p[1].w = (const uint16_t*) wg->native_data; p[1].y = z_ + (size_t) tb * ZV; p[1].ldy = ZV; p[1].n_out = (int) ZV;
+                    p[2].w = (const uint16_t*) wa->data; p[2].out = kDecSoftplus; p[2].a = (const float*) wdt->data; p[2].b = (const float*) wsa->data;
+                    p[2].y = gate + (size_t) tb * HV; p[2].ldy = HV; p[2].n_out = (int) HV;
+                    p[3].w = (const uint16_t*) wb->data; p[3].out = kDecSigmoid;
+                    p[3].y = beta + (size_t) tb * HV; p[3].ldy = HV; p[3].n_out = (int) HV;
+                    dec_products(p, 4, xm, N, N, n, cs);
+                    stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp);
+                    DecRecurrentArgs ra;
+                    ra.qkv = qkv; ra.conv = (const float*) wc->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.z = z_;
+                    ra.gamma = (const float*) wnm->data; ra.y = y_; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
+                    DecRecurrent rg[kDecRecurrentGroups];
+                    int ng = 0;
+                    if (batch_rec_) {   // the neighbouring rows of one slot are its tokens in order
+                        for (int t = tb; t < te; ++ng) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            SessionState& sx = slot_ss(first);
+                            const float* sst = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                            rg[ng].state = sst; rg[ng].history = sst + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            rg[ng].first = first; rg[ng].n = t - first;
+                        }
+                    } else {   // a second token group replays the first one's rows: the state is untouched until the commit
+                        rg[0].state = state; rg[0].history = conv; rg[0].first = 0; rg[0].n = te;
+                        ra.out_begin = tb;
+                        ng = 1;
+                    }
+                    if (!dec_recurrent(rg, ng, ra, cs)) { err = "verify: the joined recurrence does not take this window"; return false; }
+                    stamp(l, 6, grp);
+                    il_ready = false;
+                    mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below

@@ -2,6 +2,8 @@
 #include "dec_parity.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/dec_products.hpp"
+#include "strata/kernels/dec_recurrent.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -67,4 +69,228 @@ void shared_expert_checks() {
     std::printf("%-22s us old/new:", "");
     for (int T : {1, 2, 4, 5, 6, 8}) std::printf("  T%d %.1f/%.1f", T, micros(64, [&](int) { old(T); }), micros(64, [&](int) { now(T); }));
     std::printf("\n");
+}
+
+void recurrent_checks() {
+    const int S = 128, HK = (int) G.ssm_k_heads, HV = (int) G.ssm_v_heads, C = S * (2 * HK + HV), ZV = S * HV, MT = 16;
+    const float EPS = 1e-6f;
+    const size_t SF = (size_t) S * HV * S;   // the state's values; the history follows it, as in the session
+    // one more state for the groups
+    auto make = [&](std::vector<float>& s) {
+        s = rows(SF + (size_t) C * 3, 0.05f);
+        std::normal_distribution<float> d(0.0f, 1.0f);
+        for (size_t i = SF; i < s.size(); ++i) s[i] = d(g_rng);
+    };
+    std::vector<float> s0, s1;
+    make(s0); make(s1);
+    const auto qkv = rows((size_t) MT * C, 1.0f), conv = rows((size_t) C * 4, 0.4f), z = rows((size_t) MT * ZV, 1.0f);
+    std::vector<float> gamma(S), gate((size_t) MT * HV), beta((size_t) MT * HV);
+    std::uniform_real_distribution<float> un(0.0f, 1.0f);
+    for (auto& v : gamma) v = 0.5f + un(g_rng);
+    for (auto& v : gate) v = -0.2f * un(g_rng);
+    for (auto& v : beta) v = un(g_rng);
+    // the block in doubles: outputs of all rows from state s
+    auto reference = [&](const std::vector<float>& s, int first, int n) {
+        std::vector<double> y((size_t) n * ZV), h((size_t) n * C), st(SF);
+        for (int c = 0; c < C; ++c)
+            for (int t = 0; t < n; ++t) {
+                double a = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const int src = t + j;
+                    a += (double) conv[(size_t) c * 4 + j] * (src < 3 ? s[SF + (size_t) c * 3 + src] : qkv[(size_t) (first + src - 3) * C + c]);
+                }
+                h[(size_t) t * C + c] = a * sig(a);
+            }
+        for (int t = 0; t < n; ++t)
+            for (int b = 0; b < 2 * HK; ++b) {
+                double ss = 0;
+                for (int j = 0; j < S; ++j) ss += h[(size_t) t * C + b * S + j] * h[(size_t) t * C + b * S + j];
+                for (int j = 0; j < S; ++j) h[(size_t) t * C + b * S + j] /= std::sqrt(ss + (double) EPS);
+            }
+        for (size_t i = 0; i < SF; ++i) st[i] = s[i];
+        for (int hd = 0; hd < HV; ++hd) {
+            const int qh = STRATA_GDN_QH(hd, HK, HV);
+            for (int t = 0; t < n; ++t) {
+                const double *q = &h[(size_t) t * C + qh * S], *kk = &h[(size_t) t * C + (HK + qh) * S], *v = &h[(size_t) t * C + (2 * HK + hd) * S];
+                const double g = std::exp((double) gate[(size_t) (first + t) * HV + hd]), be = beta[(size_t) (first + t) * HV + hd];
+                double ss = 0;
+                std::vector<double> o(S);
+                for (int j = 0; j < S; ++j) {
+                    double kv = 0;
+                    for (int r = 0; r < S; ++r) kv += st[((size_t) r * HV + hd) * S + j] * kk[r];
+                    const double d = (v[j] - g * kv) * be;
+                    double a = 0;
+                    for (int r = 0; r < S; ++r) { double& x = st[((size_t) r * HV + hd) * S + j]; x = g * x + kk[r] * d; a += x * q[r]; }
+                    o[j] = a / std::sqrt((double) S);
+                    ss += o[j] * o[j];
+                }
+                for (int j = 0; j < S; ++j)
+                    y[(size_t) t * ZV + hd * S + j] = o[j] / std::sqrt(ss / S + (double) EPS) * gamma[j] * sig(z[(size_t) (first + t) * ZV + hd * S + j]);
+            }
+        }
+        return y;
+    };
+    Buf<float> d0(s0), d1(s1), dq(qkv), dc(conv), dz(z), dg(gate), db(beta), dm(gamma), h0((size_t) MT * C), h1((size_t) MT * C), y0((size_t) MT * ZV), y1((size_t) MT * ZV);
+    Buf<int32_t> keep(1);
+    k::DecRecurrentArgs a;
+    a.qkv = dq.p(); a.conv = dc.p(); a.h = h1.p(); a.gate = dg.p(); a.beta = db.p(); a.z = dz.p(); a.gamma = dm.p(); a.y = y1.p(); a.h_k = HK; a.h_v = HV; a.eps = EPS;
+    auto group = [&](const Buf<float>& s, int first, int n) {
+        k::DecRecurrent r;
+        // the rows a launch reads and writes: [first, first + n) of every buffer, the whole state and history
+        dq.at((size_t) (first + n - 1) * C, C); h1.at((size_t) (first + n - 1) * C, C); dz.at((size_t) (first + n - 1) * ZV, ZV); y1.at((size_t) (first + n - 1) * ZV, ZV);
+        dg.at((size_t) (first + n - 1) * HV, HV); s.at(0, SF + (size_t) C * 3);
+        r.state = s.p(); r.history = s.p() + SF; r.first = first; r.n = n;
+        return r;
+    };
+    auto old = [&](const Buf<float>& s, int n, int begin) {
+        k::gdn_conv_l2_multi(s.p() + SF, dq.p(), dc.p(), h0.p(), C, 2 * HK, EPS, n - begin, g_st, begin, false);
+        k::gdn_step_norm_multi(s.p(), h0.p(), C, dg.p(), db.p(), dz.p(), dm.p(), EPS, y0.p(), HK, HV, n, nullptr, g_st, begin, nullptr);
+    };
+    auto now = [&](const std::vector<k::DecRecurrent>& r, int begin) {
+        a.out_begin = begin;
+        if (!k::dec_recurrent(r.data(), (int) r.size(), a, g_st)) fail("recurrence: not launched");
+    };
+    y1.fill(); h1.fill();
+    now({group(d0, 0, 1)}, 0);   // the smallest first
+    sync();
+    old(d0, 8, 0); now({group(d0, 0, 8)}, 0);
+    sync();
+    const std::vector<double> ref = reference(s0, 0, 16);
+    const auto all = y1.get(), hall = h1.get();
+    std::vector<double> r8(ref.begin(), ref.begin() + (size_t) 8 * ZV);
+    line("recurrence", err(y0.get(), r8, r8.size()), err(all, r8, r8.size()));
+    {   // k and v of the commit
+        const auto ho = h0.get();
+        size_t d = 0;
+        float m = 0;
+        for (int t = 0; t < 8; ++t) for (int c = HK * S; c < C; ++c) { const size_t i = (size_t) t * C + c; d += std::memcmp(&ho[i], &hall[i], 4) != 0; m = std::max(m, std::fabs(ho[i] - hall[i])); }
+        std::printf("%-22s k and v for the commit: %zu of %d differ from the old launch, at most %.1e\n", "", d, 8 * (C - HK * S), m);
+        if (m > 1e-6f * 40) fail("recurrence: k / v");
+    }
+    for (int T = 1; T <= 8; ++T) {
+        y1.fill(); h1.fill();
+        replay([&] { now({group(d0, 0, T)}, 0); });
+        const auto y = y1.get(), h = h1.get();
+        if (differ(y, all, (size_t) T * ZV)) fail("recurrence: a token differs at T = " + std::to_string(T));
+        for (int t = 0; t < T; ++t) if (std::memcmp(&h[(size_t) t * C + HK * S], &hall[(size_t) t * C + HK * S], (size_t) (C - HK * S) * 4)) fail("recurrence: k / v differ at T = " + std::to_string(T));
+        uint32_t v; std::memcpy(&v, &y[(size_t) T * ZV], 4);
+        if (v != 0xA5A5A5A5u) fail("recurrence: a row past the window was written");
+    }
+    // a window's second token group: rows [begin, n) behind the replayed ones, up to 16 rows
+    y1.fill(); h1.fill();
+    now({group(d0, 0, 8)}, 0); sync();
+    now({group(d0, 0, 16)}, 8); sync();
+    const auto y16 = y1.get(), h16 = h1.get();
+    if (differ(y16, all, (size_t) 8 * ZV)) fail("recurrence: the second group changed the first one's rows");
+    old(d0, 16, 8); sync();
+    { const auto o = y0.get(); const std::vector<float> oo(o.begin() + (size_t) 8 * ZV, o.end()), nn(y16.begin() + (size_t) 8 * ZV, y16.end());
+      const std::vector<double> rr(ref.begin() + (size_t) 8 * ZV, ref.end());
+      line("recurrence, rows 8-15", err(oo, rr, rr.size()), err(nn, rr, rr.size())); }
+    for (int b : {1, 3, 7}) {
+        y1.fill();
+        now({group(d0, 0, b)}, 0); now({group(d0, 0, 8)}, b); sync();
+        if (differ(y1.get(), all, (size_t) 8 * ZV)) fail("recurrence: groups split at " + std::to_string(b) + " differ");
+    }
+    {   // several states, uneven rows
+        std::vector<float> want((size_t) 8 * ZV), wh((size_t) 8 * C);
+        const int f[4] = {0, 1, 4, 6}, c[4] = {1, 3, 2, 2};
+        y1.fill(); h1.fill();
+        for (int i = 0; i < 4; ++i) now({group(i & 1 ? d1 : d0, f[i], c[i])}, 0);
+        sync();
+        want = head(y1.get(), want.size()); wh = head(h1.get(), wh.size());
+        y1.fill(); h1.fill();
+        now({group(d0, f[0], c[0]), group(d1, f[1], c[1]), group(d0, f[2], c[2]), group(d1, f[3], c[3])}, 0);
+        sync();
+        if (differ(y1.get(), want, want.size()) || differ(h1.get(), wh, wh.size())) fail("recurrence: states in one launch differ from their own launches");
+    }
+    {   // a token after another in one window, against two windows with the commit between them
+        Buf<float> live(s0);
+        std::vector<float> chain;
+        keep.put({1});
+        for (int t = 0; t < 8; ++t) {
+            k::DecRecurrent r;
+            r.state = live.p(); r.history = live.p() + SF; r.first = t; r.n = 1;
+            now({r}, 0);
+            k::gdn_commit_layers(live.p(), 0, (int64_t) SF, dq.p() + (size_t) t * C, 0, h1.p() + (size_t) t * C, 0, dg.p() + (size_t) t * HV, db.p() + (size_t) t * HV, 0, C, HK, HV, 8, 1, keep.p(), g_st);
+            sync();
+        }
+        const size_t d = differ(y1.get(), all, (size_t) 8 * ZV);
+        std::printf("%-22s one window of 8 against 8 windows with commits: %zu of %d values differ\n", "", d, 8 * ZV);
+        if (d) fail("recurrence: the commit's state is not the window's");
+    }
+    {   // the control: one state value changed
+        auto s2 = s0;
+        s2[(size_t) 5 * ZV + 7 * S + 11] *= 1.001f;
+        Buf<float> d2(s2);
+        now({group(d2, 0, 8)}, 0); sync();
+        const size_t d = differ(y1.get(), all, (size_t) 8 * ZV);
+        if (d == 0 || d > (size_t) 8 * S) fail("recurrence: the control saw " + std::to_string(d));
+    }
+    d0.guards("state"); h1.guards("h"); y1.guards("y"); dq.guards("qkv"); dz.guards("z");
+    std::printf("%-22s us old/new:", "");
+    for (int T : {1, 2, 4, 5, 6, 8}) {
+        Buf<float>* s[2] = {&d0, &d1};
+        const double o = micros(64, [&](int i) { old(*s[i & 1], T, 0); }), b = micros(64, [&](int i) { now({group(*s[i & 1], 0, T)}, 0); });
+        std::printf("  T%d %.1f/%.1f", T, o, b);
+    }
+    std::printf("\n");
+}
+
+/// the whole block: 6 launches against 3
+void recurrent_block_time() {
+    const int S = 128, N = (int) G.n_embd, HK = (int) G.ssm_k_heads, HV = (int) G.ssm_v_heads, C = S * (2 * HK + HV), ZV = S * HV;
+    const size_t SF = (size_t) S * HV * S;
+    if (!k::dec_products_ok(ZV)) return;
+    const int L = 6;   // layers: more weights than the caches hold
+    Buf<uint16_t> wq(weights((size_t) L * C * N, 0.02f)), wz(weights((size_t) L * ZV * N, 0.02f)), wo(weights((size_t) L * N * ZV, 0.02f)), wa(weights((size_t) HV * N, 0.02f)), wb(weights((size_t) HV * N, 0.02f));
+    Buf<float> st(rows((size_t) L * (SF + (size_t) C * 3), 0.05f)), x(rows((size_t) 8 * N, 1.0f)), qkv((size_t) 8 * C), h((size_t) 8 * C), z((size_t) 8 * ZV), y((size_t) 8 * ZV), bo((size_t) 8 * N),
+        gate((size_t) 8 * HV), beta((size_t) 8 * HV), conv(rows((size_t) C * 4, 0.4f)), dt(rows(HV, 1.0f)), sa(std::vector<float>(HV, -0.05f)), gm(std::vector<float>(S, 1.0f));
+    std::printf("%-22s us old/new:", "recurrent block");
+    for (int T : {1, 2, 4, 5, 6, 8}) {
+        const double o = micros(48, [&](int i) {
+            const int l = i % L;
+            const float* s = st.p() + (size_t) l * (SF + (size_t) C * 3);
+            k::before_mmvf_multi(x.p(), N, wq.p() + (size_t) l * C * N, qkv.p(), C, N, C, T, g_st);
+            k::gdn_conv_l2_multi(s + SF, qkv.p(), conv.p(), h.p(), C, 2 * HK, 1e-6f, T, g_st, 0, false);
+            k::gdn_ab_multi(x.p(), wa.p(), wb.p(), dt.p(), sa.p(), gate.p(), beta.p(), N, HV, T, g_st);
+            k::before_mmvf_multi(x.p(), N, wz.p() + (size_t) l * ZV * N, z.p(), ZV, N, ZV, T, g_st);
+            k::gdn_step_norm_multi(const_cast<float*>(s), h.p(), C, gate.p(), beta.p(), z.p(), gm.p(), 1e-6f, y.p(), HK, HV, T, nullptr, g_st, 0, nullptr);
+            k::before_mmvf_multi(y.p(), ZV, wo.p() + (size_t) l * N * ZV, bo.p(), N, ZV, N, T, g_st);
+        });
+        const double b = micros(48, [&](int i) {
+            const int l = i % L;
+            const float* s = st.p() + (size_t) l * (SF + (size_t) C * 3);
+            k::DecPart p[4];
+            p[0].w = wq.p() + (size_t) l * C * N; p[0].y = qkv.p(); p[0].ldy = C; p[0].n_out = C;
+            p[1].w = wz.p() + (size_t) l * ZV * N; p[1].y = z.p(); p[1].ldy = ZV; p[1].n_out = ZV;
+            p[2].w = wa.p(); p[2].out = k::kDecSoftplus; p[2].a = dt.p(); p[2].b = sa.p(); p[2].y = gate.p(); p[2].ldy = HV; p[2].n_out = HV;
+            p[3].w = wb.p(); p[3].out = k::kDecSigmoid; p[3].y = beta.p(); p[3].ldy = HV; p[3].n_out = HV;
+            k::dec_products(p, 4, x.p(), N, N, T, g_st);
+            k::DecRecurrentArgs a;
+            a.qkv = qkv.p(); a.conv = conv.p(); a.h = h.p(); a.gate = gate.p(); a.beta = beta.p(); a.z = z.p(); a.gamma = gm.p(); a.y = y.p(); a.h_k = HK; a.h_v = HV; a.eps = 1e-6f;
+            k::DecRecurrent r;
+            r.state = s; r.history = s + SF; r.n = T;
+            k::dec_recurrent(&r, 1, a, g_st);
+            k::DecPart out;
+            out.w = wo.p() + (size_t) l * N * ZV; out.y = bo.p(); out.ldy = N; out.n_out = N;
+            k::dec_products(&out, 1, y.p(), ZV, ZV, T, g_st);
+        });
+        std::printf("  T%d %.1f/%.1f", T, o, b);
+    }
+    std::printf("\n");
+    // the gates of the joined launch against their own: errors against doubles
+    {
+        const auto xv = x.get(); const auto a = wa.get(), b = wb.get(); const auto dv = dt.get(), sv = sa.get();
+        std::vector<double> xd(xv.begin(), xv.end()), ra, rb;
+        product_ref(a, xd, N, HV, 8, ra); product_ref(b, xd, N, HV, 8, rb);
+        for (int t = 0; t < 8; ++t) for (int r = 0; r < HV; ++r) { double& v = ra[(size_t) t * HV + r]; v = std::log1p(std::exp(v + dv[r])) * sv[r]; rb[(size_t) t * HV + r] = sig(rb[(size_t) t * HV + r]); }
+        k::gdn_ab_multi(x.p(), wa.p(), wb.p(), dt.p(), sa.p(), gate.p(), beta.p(), N, HV, 8, g_st); sync();
+        const Err a0 = err(gate.get(), ra, ra.size()), b0 = err(beta.get(), rb, rb.size());
+        k::DecPart p[2];
+        p[0].w = wa.p(); p[0].out = k::kDecSoftplus; p[0].a = dt.p(); p[0].b = sa.p(); p[0].y = gate.p(); p[0].ldy = HV; p[0].n_out = HV;
+        p[1].w = wb.p(); p[1].out = k::kDecSigmoid; p[1].y = beta.p(); p[1].ldy = HV; p[1].n_out = HV;
+        k::dec_products(p, 2, x.p(), N, N, 8, g_st); sync();
+        line("gate", a0, err(gate.get(), ra, ra.size()), 1.1);   // 256 values: the comparison is that coarse
+        line("beta", b0, err(beta.get(), rb, rb.size()), 1.1);
+    }
 }
