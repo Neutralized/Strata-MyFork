@@ -12,6 +12,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dt {
@@ -71,12 +72,40 @@ inline std::vector<uint16_t> weights(size_t n, float s) {
     for (auto& v : w) v = bf16(d(g_rng));
     return w;
 }
+inline double half(uint16_t h) {   // finite values only
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const double v = e ? std::ldexp((double) (m | 1024), e - 25) : std::ldexp((double) m, -24);
+    return h & 0x8000 ? -v : v;
+}
+/// rows of n_in Q8_0 weights: codes of a normal distribution, a block's largest near 127, scales of 0.0002 .. 0.0005
+inline std::vector<uint8_t> q8_weights(size_t rows, int n_in) {
+    static const std::vector<int8_t> codes = [] {
+        std::normal_distribution<float> d(0.0f, 45.0f);
+        std::vector<int8_t> c(1 << 20);
+        for (auto& v : c) v = (int8_t) std::lround(std::max(-127.0f, std::min(127.0f, d(g_rng))));
+        return c;
+    }();
+    std::vector<uint8_t> w(rows * n_in / 32 * 34);
+    for (size_t b = 0; b < w.size() / 34; ++b) {
+        const uint32_t r = g_rng();
+        const uint16_t d = (uint16_t) (0x0A80 + (r & 0x3FF));
+        std::memcpy(&w[b * 34], &d, 2);
+        std::memcpy(&w[b * 34 + 2], &codes[(r >> 10) % (codes.size() - 32)], 32);
+    }
+    return w;
+}
 /// hidden rows: most values small, some channels large (as the model's are)
 inline std::vector<float> rows(size_t n, float s) {
     std::normal_distribution<float> d(0.0f, s);
     std::vector<float> x(n);
     for (size_t i = 0; i < n; ++i) x[i] = d(g_rng) * (g_rng() % 97 == 0 ? 12.0f : 1.0f);
     return x;
+}
+
+/// b filled with v again and again
+template <typename T>
+inline void repeat(const Buf<T>& b, const std::vector<T>& v) {
+    for (size_t at = 0; at < b.n; at += v.size()) ck(cudaMemcpy(b.at(at, v.size()), v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
 }
 
 /// rms and largest error of `got` against `ref`, both relative to the rms of ref
@@ -152,5 +181,11 @@ inline double micros(int n, const std::function<void(int)>& f) {
     }
     ck(cudaGraphExecDestroy(x), "destroy"); ck(cudaGraphDestroy(g), "destroy");
     return best;
+}
+/// old and new in turn, the best of each: one pass differs from the next by up to 8 us
+inline std::pair<double, double> turns(int n, const std::function<void(int)>& before, const std::function<void(int)>& now) {
+    double a = 1e30, b = 1e30;
+    for (int r = 0; r < 4; ++r) { a = std::min(a, micros(n, before)); b = std::min(b, micros(n, now)); }
+    return {a, b};
 }
 }  // namespace dt

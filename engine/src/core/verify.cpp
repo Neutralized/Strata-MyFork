@@ -664,6 +664,33 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     return true;
 }
 
+/// A dense projection of `n_in` inputs that a window's joined launches take from the F32 rows: BF16 (dec_products.hpp) or Q8_0 (q8_products.hpp)
+bool f32_proj(const WeightRef* w, int64_t n_in) {
+    return w != nullptr && w->native_data != nullptr &&
+           ((w->native_type == 30 && strata::kernels::dec_products_ok(n_in)) || (w->native_type == 8 && strata::kernels::q8_products_ok(n_in)));
+}
+/// The products of n F32 rows with BF16 and Q8_0 matrices: one launch for each of the two formats.  y [n][n_out].
+struct F32Products {
+    strata::kernels::DecPart b[strata::kernels::kDecParts];
+    strata::kernels::Q8Part q[strata::kernels::kQ8Parts];
+    int nb = 0, nq = 0;
+    strata::kernels::DecPart& bf16(const void* w, float* y, int64_t n_out) {
+        strata::kernels::DecPart& p = b[nb++];
+        p.w = (const uint16_t*) w; p.y = y; p.ldy = n_out; p.n_out = (int) n_out;
+        return p;
+    }
+    void add(const WeightRef* w, float* y, int64_t n_out) {
+        if (w->native_type == 30) { bf16(w->native_data, y, n_out); return; }
+        strata::kernels::Q8Part& p = q[nq++];
+        p.w = w->native_data; p.y = y; p.ldy = n_out; p.n_out = (int) n_out;
+    }
+    void run(const float* x, int64_t n_in, int n, void* stream) {
+        for (int i = 0; i < nq; ++i) { q[i].x = x; q[i].ldx = n_in; q[i].T = n; }
+        if (nq > 0) strata::kernels::q8_products(q, nq, n_in, stream);
+        if (nb > 0) strata::kernels::dec_products(b, nb, x, n_in, n_in, n, stream);
+    }
+};
+
 }  // namespace
 
 namespace {
@@ -2167,14 +2194,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             pending = false;
         }
-        // STRATA_DENSE_BF16: when every projection that reads this layer's attention input is BF16, nothing reads its q8_1 image,
-        // so the hyper-connection read does not write one (gfx12 has STRATA_QFUSE_HC on by default)
-        const auto bf16_proj = [&](const char* suffix) {
+        // When every projection that reads this layer's mixer input takes F32 rows (STRATA_DENSE_BF16, or the joined launches below), nothing reads
+        // its q8_1 image, so the hyper-connection read does not write one (gfx12 has STRATA_QFUSE_HC on by default)
+        const auto stored = [&](const char* suffix, int type) {
             const WeightRef* w = v.get(suffix);
-            return w != nullptr && w->native_data != nullptr && w->native_type == 30;
+            return w != nullptr && w->native_data != nullptr && w->native_type == type;
         };
-        const bool attn_in_bf16 = is_qsa_layer(g, l) ? bf16_proj("attn_q.weight") && bf16_proj("attn_k.weight") && bf16_proj("attn_v.weight")
-                                                     : bf16_proj("attn_qkv.weight") && bf16_proj("attn_gate.weight");
+        const auto bf16_proj = [&](const char* suffix) { return stored(suffix, 30); };
+        // RDNA (dec_recurrent.hpp; any window, any batch): a recurrent block whose projections are all BF16 or Q8_0 runs in joined
+        // launches, which read F32 rows throughout
+#ifdef STRATA_WITH_LOOP
+        const bool gdn_loop = loop_on && (loop_adapter().has_gdn_lora(pass, l) || loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                                          loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
+#else
+        const bool gdn_loop = false;
+#endif
+        const bool gdn_mk = !is_qsa_layer(g, l) && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers && next_ == nullptr && !batch_rec_ && tb == 0 &&
+                            stored("attn_qkv.weight", 8) && stored("attn_gate.weight", 8) && stored("ssm_out.weight", 8);   // the megakernel's (use_mk below)
+        const bool gdn_joined = !is_qsa_layer(g, l) && !gdn_mk && !gdn_loop && !br && !sidem && !side_proj && !self_commit && !keep_rows && n <= 8 && te <= 16 &&
+                                dec_products_ok(N) && f32_proj(v.get("attn_qkv.weight"), N) && f32_proj(v.get("attn_gate.weight"), N) &&
+                                f32_proj(v.get("ssm_out.weight"), ZV);
+        const bool attn_in_f32 = gdn_joined ||
+                                 (is_qsa_layer(g, l) ? bf16_proj("attn_q.weight") && bf16_proj("attn_k.weight") && bf16_proj("attn_v.weight")
+                                                     : bf16_proj("attn_qkv.weight") && bf16_proj("attn_gate.weight"));
         // ... and nothing reads the MoE input's when the routed experts take F32 rows and the shared expert is BF16
         const bool moe_in_f32 = strata::kernels::cpu::expert_layout().native && q8_experts_f32(strata::kernels::cpu::expert_layout().fmt[(size_t) l]) &&
                                 bf16_proj("ffn_gate_shexp.weight") && bf16_proj("ffn_up_shexp.weight");
@@ -2192,7 +2234,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (qcnt_ != nullptr && !(half == 0 ? attn_in_bf16 : moe_in_f32)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                if (qcnt_ != nullptr && !(half == 0 ? attn_in_f32 : moe_in_f32)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
@@ -2295,15 +2337,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
                                     wout->native_type == 8;
-                // RDNA, BF16 projections (dec_products.hpp, dec_recurrent.hpp; any window, any batch): the block in three launches - every
-                // product of the layer's input; the convolution with the recurrence, its norm and its gate; the output projection
-#ifdef STRATA_WITH_LOOP
-                const bool gdn_loop = has_gdn_l || has_ab_l;
-#else
-                const bool gdn_loop = false;
-#endif
-                const bool joined = !use_mk && !gdn_loop && !br && !sidem && !side_proj && !self_commit && !keep_rows && n <= 8 && te <= 16 &&
-                                    wqkv->native_type == 30 && wg->native_type == 30 && wout->native_type == 30 && dec_products_ok(N) && dec_products_ok(ZV);
+                // gdn_joined: the block in three launches (four with Q8_0 matrices, whose products do not share one with the BF16 gates) - every product
+                // of the layer's input; the convolution with the recurrence, its norm and its gate; the output projection
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -2318,15 +2353,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::mk_gdn_dense(mka, n, cs);
                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
                     il_ready = false;
-                } else if (joined) {
-                    DecPart p[4];
-                    p[0].w = (const uint16_t*) wqkv->native_data; p[0].y = qkv + (size_t) tb * C; p[0].ldy = C; p[0].n_out = (int) C;
-                    p[1].w = (const uint16_t*) wg->native_data; p[1].y = z_ + (size_t) tb * ZV; p[1].ldy = ZV; p[1].n_out = (int) ZV;
-                    p[2].w = (const uint16_t*) wa->data; p[2].out = kDecSoftplus; p[2].a = (const float*) wdt->data; p[2].b = (const float*) wsa->data;
-                    p[2].y = gate + (size_t) tb * HV; p[2].ldy = HV; p[2].n_out = (int) HV;
-                    p[3].w = (const uint16_t*) wb->data; p[3].out = kDecSigmoid;
-                    p[3].y = beta + (size_t) tb * HV; p[3].ldy = HV; p[3].n_out = (int) HV;
-                    dec_products(p, 4, xm, N, N, n, cs);
+                } else if (gdn_joined) {
+                    F32Products in;
+                    in.add(wqkv, qkv + (size_t) tb * C, C);
+                    in.add(wg, z_ + (size_t) tb * ZV, ZV);
+                    DecPart& pa = in.bf16(wa->data, gate + (size_t) tb * HV, HV);
+                    pa.out = kDecSoftplus; pa.a = (const float*) wdt->data; pa.b = (const float*) wsa->data;
+                    in.bf16(wb->data, beta + (size_t) tb * HV, HV).out = kDecSigmoid;
+                    in.run(xm, N, n, cs);
                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp);
                     DecRecurrentArgs ra;
                     ra.qkv = qkv; ra.conv = (const float*) wc->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.z = z_;
@@ -2350,7 +2384,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!dec_recurrent(rg, ng, ra, cs)) { err = "verify: the joined recurrence does not take this window"; return false; }
                     stamp(l, 6, grp);
                     il_ready = false;
-                    mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
+                    F32Products out;
+                    out.add(wout, bo_ + tb * N, N);
+                    out.run(y_ + (size_t) tb * ZV, ZV, n, cs);
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below

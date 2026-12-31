@@ -1,7 +1,7 @@
 // q8_products.hpp - Q8_0 matrices times F32 rows, several matrices of one width in one launch.  The activations stay F32 (no q8_1 blocks), so
 // a value is within about 3e-7 of the exact product, where int8 activations give 1e-2.
 //
-// Generic: widths of 512, 2,048, 2,560 and 4,096 (add one in q8_products), any number of rows.  Not in the Nano shape.
+// Generic: widths of 512, 2,048, 2,560, 4,096 and 6,144 (add one in q8_products), any number of rows.  Not in the Nano shape.
 #pragma once
 
 #include <cstdint>

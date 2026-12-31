@@ -7,14 +7,6 @@
 namespace k = strata::kernels;
 using namespace dt;
 
-namespace {
-float half(uint16_t h) {   // finite values only
-    const int e = (h >> 10) & 31, m = h & 1023;
-    const float v = e ? std::ldexp((float) (m | 1024), e - 25) : std::ldexp((float) m, -24);
-    return h & 0x8000 ? -v : v;
-}
-}  // namespace
-
 void head_checks() {
     const int N = (int) strata::core::kCompiledGeometry.n_embd, B = N / 32, T = 8, OUT = 4099;   // the last block of rows is not full
     const size_t RB = (size_t) B * 34, XB = (size_t) B * 36;

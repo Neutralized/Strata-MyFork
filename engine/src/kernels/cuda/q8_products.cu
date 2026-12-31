@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "dec_lanes.cuh"
 #include "q8_rows.cuh"
 
 namespace strata::kernels {
@@ -12,6 +13,7 @@ namespace {
 using namespace q8;
 constexpr int WAVES = 4;
 struct Args { Q8Part p[kQ8Parts]; int end[kQ8Parts]; };   // end: the first block behind the part
+__host__ __device__ constexpr int side_rows(int T) { return T <= 2 ? 4 : 8; }   // rows a wave of q8_side_kernel: fewer reads of the activations
 
 template <int BLOCKS, int R>
 __global__ void __launch_bounds__(WAVES * 32) q8_products_kernel(const Args a) {
@@ -55,9 +57,121 @@ void launch(Args& a, int n, cudaStream_t s) {
     if (R == 2) q8_products_kernel<BLOCKS, 2><<<(unsigned) end, WAVES * 32, 0, s>>>(a);
     else q8_products_kernel<BLOCKS, 4><<<(unsigned) end, WAVES * 32, 0, s>>>(a);
 }
+
+#if STRATA_DEC_AMD
+#pragma clang fp contract(off)
+// Flash-Next's widths.  A lane takes 8 weights beside its neighbour's, so the wave reads its activations as whole cache lines (a block a lane reads
+// 32 lines a load, again in each wave: several tokens then cost more than the weights' bytes do), and each token count has its own kernel (one for all
+// takes the registers of the widest, and fewer waves fit the card).  The order of a sum follows from the width alone.
+struct Eight { uint32_t w[2]; };
+__device__ __forceinline__ Eight load8(Weights p) {
+    typedef uint32_t u2 __attribute__((ext_vector_type(2), aligned(1)));
+    const u2 v = *(const STRATA_GLOBAL_MEM u2*) p;
+    return {{v.x, v.y}};
+}
+__device__ __forceinline__ float dot8(const Eight& c, const dec::F32x4& a, const dec::F32x4& b) {
+    const int v = (int) c.w[0], u = (int) c.w[1];
+    float t = (float) ((v << 24) >> 24) * a.x;
+    t = fmaf((float) ((v << 16) >> 24), a.y, t); t = fmaf((float) ((v << 8) >> 24), a.z, t); t = fmaf((float) (v >> 24), a.w, t);
+    t = fmaf((float) ((u << 24) >> 24), b.x, t); t = fmaf((float) ((u << 16) >> 24), b.y, t); t = fmaf((float) ((u << 8) >> 24), b.z, t);
+    return fmaf((float) (u >> 24), b.w, t);
+}
+/// acc[m * R + r] += the lane's part of row r times the activations m: LANES * 8 weights a step, U steps in flight.  rows: from the lane's first block
+template <int BLOCKS, int LANES, int U, int M, int R>
+__device__ __forceinline__ void add_side(const Weights (&rows)[R], const float* activations, int64_t ldx, int lane, float (&acc)[M * R]) {
+    constexpr int STEP = LANES / 4;   // blocks
+    static_assert(BLOCKS % (STEP * U) == 0);
+    const auto x = lanes::global_mem(activations) + lane * 8;
+#pragma unroll 1
+    for (int k = 0; k < BLOCKS; k += STEP * U) {
+        Eight q[U][R];
+        uint32_t d[U][R];
+        dec::F32x4 v[U][M][2];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const Weights w = rows[r] + (k + u * STEP) * BLOCK;
+                d[u][r] = *(const STRATA_GLOBAL_MEM uint16_t*) w;
+                q[u][r] = load8(w + 2 + (lane & 3) * 8);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const auto at = x + m * ldx + (k + u * STEP) * 32;
+                v[u][m][0] = dec::load<dec::F32x4>(at); v[u][m][1] = dec::load<dec::F32x4>(at + 4);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = scale_of(d[u][r]);
+#pragma unroll
+                for (int m = 0; m < M; ++m) acc[m * R + r] = fmaf(s, dot8(q[u][r], v[u][m][0], v[u][m][1]), acc[m * R + r]);
+            }
+    }
+}
+template <int BLOCKS, int T>
+__global__ void __launch_bounds__(WAVES * 32) q8_side_kernel(const Args a) {
+    constexpr int R = side_rows(T), U = T <= 2 || T > 6 ? 1 : 2, G = 4, P = lanes::pow2_ceil(T * G), SH = lanes::tshift<P>();
+    const int lane = threadIdx.x & 31;
+    int i = 0, b = (int) blockIdx.x;
+#pragma unroll 1
+    while (b >= a.end[i]) ++i;
+    if (i > 0) b -= a.end[i - 1];
+    const Q8Part& p = a.p[i];
+    const int r0 = (b * WAVES + (threadIdx.x >> 5)) * R, n_out = p.n_out;
+    if (r0 >= n_out) return;
+    Weights rows[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) rows[r] = (Weights) p.w + (size_t) (r0 + r < n_out ? r0 + r : r0) * (BLOCKS * BLOCK) + (lane >> 2) * BLOCK;   // past the end: a row that exists
+    float acc[T * R] = {};
+    add_side<BLOCKS, 32, U, T, R>(rows, p.x, p.ldx, lane, acc);
+#pragma unroll
+    for (int g = 0; g < R; g += G) {
+        float v[P] = {};
+#pragma unroll
+        for (int j = 0; j < T * G; ++j) v[j] = acc[j / G * R + g + j % G];
+        const float s = lanes::tsum<P>(v, lane);
+        const int j = lane >> SH, r = r0 + g + j % G;
+        if ((lane & ((1 << SH) - 1)) == 0 && j < T * G && r < n_out) lanes::global_mem(p.y)[(size_t) (j / G) * p.ldy + r] = s;
+    }
+}
+template <int BLOCKS, int T>
+void side_launch(Args& a, int n, cudaStream_t s) {
+    int end = 0;
+    for (int i = 0; i < n; ++i) a.end[i] = end += (a.p[i].n_out + WAVES * side_rows(T) - 1) / (WAVES * side_rows(T));
+    q8_side_kernel<BLOCKS, T><<<(unsigned) end, WAVES * 32, 0, s>>>(a);
+}
+/// f<T>() for up to 8 rows of activations at a time: f(first row, T)
+template <typename F>
+void in_eights(int n, const F& f) {
+    for (int t = 0; t < n; t += 8) switch (n - t) {
+        case 1: f(t, std::integral_constant<int, 1>{}); break;
+        case 2: f(t, std::integral_constant<int, 2>{}); break;
+        case 3: f(t, std::integral_constant<int, 3>{}); break;
+        case 4: f(t, std::integral_constant<int, 4>{}); break;
+        case 5: f(t, std::integral_constant<int, 5>{}); break;
+        case 6: f(t, std::integral_constant<int, 6>{}); break;
+        case 7: f(t, std::integral_constant<int, 7>{}); break;
+        default: f(t, std::integral_constant<int, 8>{}); break;
+    }
+}
+template <int BLOCKS>
+void launch_side(const Q8Part* parts, int n, cudaStream_t s) {
+    for (int i = 1; i < n; ++i)
+        if (parts[i].T != parts[0].T) { for (int j = 0; j < n; ++j) launch_side<BLOCKS>(parts + j, 1, s); return; }
+    in_eights(parts[0].T, [&](int t, auto count) {
+        Args a{};
+        for (int i = 0; i < n; ++i) { a.p[i] = parts[i]; a.p[i].x += (size_t) t * parts[i].ldx; a.p[i].y += (size_t) t * parts[i].ldy; }
+        side_launch<BLOCKS, decltype(count)::value>(a, n, s);
+    });
+}
+
+#endif
 }  // namespace
 
-bool q8_products_ok(int64_t n_in) noexcept { return n_in == 512 || n_in == 2048 || n_in == 2560 || n_in == 4096; }
+bool q8_products_ok(int64_t n_in) noexcept { return n_in == 512 || n_in == 2048 || n_in == 2560 || n_in == 4096 || n_in == 6144; }
 void q8_products(const Q8Part* parts, int n, int64_t n_in, void* stream) {
     bool ok = parts != nullptr && n >= 1 && n <= kQ8Parts && q8_products_ok(n_in);
     Args a{};
@@ -71,7 +185,13 @@ void q8_products(const Q8Part* parts, int n, int64_t n_in, void* stream) {
     switch (n_in) {
         case 512: launch<16>(a, n, s); break;
         case 2048: launch<64>(a, n, s); break;
+#if STRATA_DEC_AMD
+        case 2560: launch_side<80>(parts, n, s); break;
+        case 6144: launch_side<192>(parts, n, s); break;
+#else
         case 2560: launch<80>(a, n, s); break;
+        case 6144: launch<192>(a, n, s); break;
+#endif
         default: launch<128>(a, n, s); break;
     }
     const cudaError_t e = cudaGetLastError();
