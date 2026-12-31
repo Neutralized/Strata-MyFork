@@ -1360,10 +1360,8 @@ private:
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
     std::vector<Exchange> staged_;
-#if defined(STRATA_NANO)
     std::vector<uint8_t> staged_in_, staged_q_;   ///< an expert / a buffer that is part of `staged_` (stage_exchange, clear_staged)
     void clear_staged();
-#endif
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     void fs_hold_staged(bool hold);
     std::vector<size_t> soft_in_;             ///< soft_commit_exchanges: per `out` index, the `in` whose place it will take (SIZE_MAX: none)

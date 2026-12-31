@@ -1,9 +1,7 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
-#if defined(STRATA_NANO)
 #include "strata/core/profile_rank.hpp"
-#endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -231,15 +229,12 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         return false;
     }
     std::fclose(f);
-#if defined(STRATA_NANO)
     // every pair checked and widened in one pass; the first one out of range is looked for only when there is one
     const uint16_t* const pairs = raw.data();
     std::pair<int32_t, int32_t>* const to = ranked.data();
     const uint32_t top_l = (uint32_t) std::clamp<int64_t>(n_layers, 0, 65536), top_e = (uint32_t) std::clamp<int64_t>(n_expert, 0, 65536);
     uint32_t outside = 0;
-#endif
     for (uint32_t i = 0; i < n_ranked; ++i) {
-#if defined(STRATA_NANO)
         const uint32_t l = pairs[(size_t) i * 2], e = pairs[(size_t) i * 2 + 1];
         outside |= (uint32_t) (l >= top_l) | (uint32_t) (e >= top_e);
         to[i].first = (int32_t) l;
@@ -248,19 +243,12 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     for (uint32_t i = 0; outside != 0 && i < n_ranked; ++i) {
         const int32_t l = ranked[(size_t) i].first, e = ranked[(size_t) i].second;
         if (l >= n_layers || e >= n_expert) {
-#else
-        const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
-#endif
             char buf[256];
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range",
                           i, l, e);
             err = buf;
             return false;
         }
-#if !defined(STRATA_NANO)
-        ranked[(size_t) i] = {l, e};
-#endif
     }
     slots = (int64_t) want;
     return true;
@@ -270,33 +258,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior) {
-#if defined(STRATA_NANO)
     return rank_profile(n_layers, n_expert, resident, heat, prior);
-#else
-    const size_t n = (size_t) (n_layers * n_expert);
-    std::vector<int64_t> prior_rank(n, INT64_MAX);
-    for (size_t r = 0; r < prior.size(); ++r) {
-        const auto [l, e] = prior[r];
-        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
-            int64_t& pr = prior_rank[(size_t) (l * n_expert + e)];
-            if (pr == INT64_MAX) pr = (int64_t) r;
-        }
-    }
-    std::vector<int64_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
-    auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-        if (res(a) != res(b)) return res(a);
-        if (ht(a) != ht(b)) return ht(a) > ht(b);
-        if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
-        return a < b;
-    });
-    std::vector<std::pair<int32_t, int32_t>> ranked(n);
-    for (size_t r = 0; r < n; ++r)
-        ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
-    return ranked;
-#endif
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
