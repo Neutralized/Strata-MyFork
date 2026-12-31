@@ -78,7 +78,9 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// The waits of this file end after 1.2 s on Windows, where the driver resets a card after 2 s: *err (mapped, may be null) becomes 1 and the
+/// kernels behind the wait work on what is there.  The host checks the word when the window has ended.
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, uint32_t* err = nullptr);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
 /// value the window computes is unchanged.  A no-op on HIP.
@@ -104,8 +106,9 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).  AMD: 16 bytes a
 /// load where dst and src begin on 16 (a mapped read crosses the link whatever its size).
+/// A wait that gave up (see wait_flag_ge) leaves zeros in dst: an empty plan.
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
-                               void* stream);
+                               void* stream, uint32_t* err = nullptr);
 
 /// A front stage's hand-off (the overlapped split's, STRATA_SPLIT_OVERLAP, and a pipelined window's): dst (mapped) = [a (na) |
 /// b (nb) | c (nc)], then the LAST block to finish raises *flag = 1 (mapped) after a system fence, so the next stage's GPU can
@@ -134,7 +137,7 @@ void count_nonfinite_rows(const float* x, int T, int64_t per, uint32_t* out, voi
 /// wait_flag_ge, also writing the GPU's clock (ns, gpu_stamp's) as the kernel starts into *t_in and as it returns
 /// into *t_out (either may be null): the verify window's PCIe-share balance, at no extra launch.
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
-                          void* stream);
+                          void* stream, uint32_t* err = nullptr);
 /// the GPU's %globaltimer (ns) into buf[i] (a one-thread kernel: the verify window's stage profiler).  Inside a PDL
 /// stretch (pdl.hpp) the stamp passes the early launch on, so a profiled window keeps the chain it measures.
 void gpu_stamp(unsigned long long* buf, int i, void* stream);
@@ -176,7 +179,7 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
-void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
+void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream, uint32_t* err = nullptr);
 /// copy_i32_from_mapped unless *skip == value.
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream);

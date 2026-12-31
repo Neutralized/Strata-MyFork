@@ -16,6 +16,7 @@
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/pdl.hpp"
 #include "lane_ops.cuh"
+#include "host_wait.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1481,21 +1482,8 @@ __device__ __forceinline__ unsigned long long strata_now_ns() {
     return t;
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-#if defined(__HIPCC__) && defined(_WIN32)
-    // Windows WDDM enforces a strict 2,000 ms TdrDelay; cap a single spin to 1,200 ms so an extreme
-    // host/NVMe stall never resets the display driver.
-    constexpr unsigned long long kWddmTdrEscapeNs = 1'200'000'000ull;
-    const unsigned long long t0 = strata_now_ns();
-    uint32_t iter = 0;
-    while (*flag < value) {
-        strata_spin_pause();
-        if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kWddmTdrEscapeNs) break;
-    }
-#else
-    while (*flag < value) strata_spin_pause();
-#endif
-    __threadfence_system();
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, volatile uint32_t* err) {
+    host_wait(flag, value, err);
 }
 
 // the overlapped split's hand-off wait, bounded: spin until *flag >= value, or give up after timeout_ns (0: never),
@@ -1558,10 +1546,9 @@ __global__ void handoff_publish4_kernel(float4* __restrict__ dst, const float4* 
 
 // wait_flag_ge, with the GPU's clock as it arrives (t_in) and as it leaves (t_out), either may be null
 __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint32_t value, volatile unsigned long long* t_in,
-                                            volatile unsigned long long* t_out) {
+                                            volatile unsigned long long* t_out, volatile uint32_t* err) {
     if (t_in != nullptr) *t_in = strata_now_ns();
-    while (*flag < value) strata_spin_pause();
-    __threadfence_system();
+    host_wait(flag, value, err);
     if (t_out != nullptr) *t_out = strata_now_ns();
 }
 }  // namespace
@@ -2312,10 +2299,9 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
     __syncthreads();
     if (i == 0) *skip = ring;
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip, volatile uint32_t* err) {
     if (*skip == value) return;
-    while (*flag < value) strata_spin_pause();
-    __threadfence_system();
+    host_wait(flag, value, err);
 }
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
                                        const uint32_t* skip, uint32_t value) {
@@ -2433,8 +2419,8 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
     }
     check("route_tail_renorm");
 }
-void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
-    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream, uint32_t* err) {
+    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip, err);
     check("wait_flag_ge_or");
 }
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
@@ -2469,18 +2455,17 @@ __device__ __forceinline__ void copy_mapped_i32(int32_t* __restrict__ dst, const
     for (int i = first + threadIdx.x; i < n; i += blockDim.x) dst[i] = lanes::global_mem(src)[i];
 }
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
-                                     const volatile int32_t* src, int n) {
-    if (threadIdx.x == 0) {
-        while (*flag < value) strata_spin_pause();
-        __threadfence_system();
-    }
+                                     const volatile int32_t* src, int n, volatile uint32_t* err) {
+    __shared__ int came;
+    if (threadIdx.x == 0) came = host_wait(flag, value, err);
     __syncthreads();
-    copy_mapped_i32(dst, src, n);
+    if (came) copy_mapped_i32(dst, src, n);
+    else for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = 0;   // an empty plan: the host may be writing this one, its addresses are not usable
 }
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
-                               void* stream) {
-    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+                               void* stream, uint32_t* err) {
+    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n, err);
     check("wait_copy_i32_from_mapped");
 }
 
@@ -2552,8 +2537,8 @@ void wait_handoff_rows(const uint32_t* flag, uint32_t value, uint32_t* err, floa
     check("wait_handoff_rows");
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, uint32_t* err) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err);
     check("wait_flag_ge");
 }
 
@@ -2598,8 +2583,8 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
 }
 
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
-                          void* stream) {
-    wait_flag_ge_stamped_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, t_in, t_out);
+                          void* stream, uint32_t* err) {
+    wait_flag_ge_stamped_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, t_in, t_out, err);
     check("wait_flag_ge_stamped");
 }
 

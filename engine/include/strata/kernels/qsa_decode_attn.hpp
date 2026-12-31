@@ -101,5 +101,7 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+/// dec_select_reserve (dec_select.hpp) for the decode attention over int8 keys (v_q4: values in Q4_0): 2,060 bytes of scratch a lane.
+bool qsa_decode_attn_reserve(bool v_q4, void* stream);
 
 }  // namespace strata::kernels

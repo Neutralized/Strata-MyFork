@@ -941,6 +941,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(iq_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(iq_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME iq_multi_parity COMMAND iq_multi_parity)
+  # the kernels that wait for the host: the limit, the error word, the empty plan (tests/cuda/host_wait_test.cu), on request
+  add_executable(host_wait_test EXCLUDE_FROM_ALL tests/cuda/host_wait_test.cu)
+  target_include_directories(host_wait_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  target_link_libraries(host_wait_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   # the grouped experts of a window on the weights of a model file: bits, error, time (tests/cuda/experts_parity.cu), on request
   add_executable(experts_parity EXCLUDE_FROM_ALL tests/cuda/experts_parity.cu)
   target_include_directories(experts_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})

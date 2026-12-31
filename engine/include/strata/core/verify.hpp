@@ -643,7 +643,8 @@ private:
     }
     /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
-    bool sel_reserved_ = false;         ///< cs_ owns the scratch memory of the window's selection (dec_select_reserve)
+    bool scratch_reserved_ = false;     ///< cs_ owns the scratch memory a window's kernels need
+    bool reserve_scratch(std::string& err);
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     // STRATA_GRAPH_PRIO (record_window / capture): the captured tails of the priority streams at their joins and the
     // main stream's tails at their forks, so that a capture that dropped the stream priorities can be repaired per
@@ -766,6 +767,7 @@ private:
     uint32_t* herr_d_ = nullptr;
     uint32_t* hdrop_h_ = nullptr;        ///< STRATA_TEST_HANDOFF_DROP: the writing stage withholds its flag (mapped)
     uint32_t* hdrop_d_ = nullptr;
+    bool flag_wait_failed(std::string& err) const; ///< a wait for the host gave up in the last window (word 1 of the three flags)
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off

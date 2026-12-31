@@ -1453,4 +1453,28 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
     }
 }
 
+bool qsa_decode_attn_reserve(bool v_q4, void* stream) {
+#if defined(__HIPCC__)
+    if (!lane_cell_attn()) return true;
+    // one block whose selection is empty: it writes its G maxima and sums and returns
+    const cudaStream_t st = (cudaStream_t) stream;
+    constexpr size_t kBytes = kStepCount * sizeof(int32_t) + 2 * G * sizeof(float);
+    int32_t* step = nullptr;
+    if (cudaMalloc(&step, kBytes) != cudaSuccess) { cudaGetLastError(); return false; }
+    bool ok = cudaMemsetAsync(step, 0, kBytes, st) == cudaSuccess;
+    if (ok) {
+        float* const m = (float*) (step + kStepCount);
+        if (v_q4) attn_chunk_kernel<3, true><<<1, THREADS, 0, st>>>(m, QsaAttnPools{}, step, step, 1, 1, 1.0f, m, m, m + G, 1, 1, 0LL);
+        else attn_chunk_kernel<1, true><<<1, THREADS, 0, st>>>(m, QsaAttnPools{}, step, step, 1, 1, 1.0f, m, m, m + G, 1, 1, 0LL);
+        ok = cudaGetLastError() == cudaSuccess;
+    }
+    ok = cudaStreamSynchronize(st) == cudaSuccess && ok;
+    cudaFree(step);
+    return ok;
+#else
+    (void) v_q4; (void) stream;
+    return true;
+#endif
+}
+
 }  // namespace strata::kernels
