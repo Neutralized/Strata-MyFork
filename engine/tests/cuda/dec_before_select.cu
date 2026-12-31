@@ -1,0 +1,23 @@
+// qsa_select.cu as the decode window used it before dec_select.cu, under names of its own.
+#define STRATA_SELECT_BEFORE
+#define qsa_block_scores_slots before_select_scores_slots
+#define qsa_block_scores_slot_groups before_select_scores_slot_groups
+#define qsa_block_scores_rows before_select_scores_rows
+#define qsa_block_scores_tc before_select_scores_tc
+#define qsa_block_scores_long before_select_scores_long
+#define qsa_block_scores_two_pass before_select_scores_two_pass
+#define qsa_block_scores before_select_scores
+#define qsa_block_topk_ref before_select_topk_ref
+#define qsa_block_topk_cluster before_select_topk_cluster
+#define qsa_block_topk_split before_select_topk_split
+#define qsa_block_topk_long before_select_topk_long
+#define qsa_block_topk before_select_topk
+#define qsa_topk_multi_scratch_ints before_select_topk_multi_scratch_ints
+#define qsa_two_pass_on before_select_two_pass_on
+#define qsa_two_pass_check_on before_select_two_pass_check_on
+#define qsa_two_pass_min_blocks before_select_two_pass_min_blocks
+#define qsa_two_pass_scratch_bytes before_select_two_pass_scratch_bytes
+#define qsa_two_pass_keys before_select_two_pass_keys
+#define qsa_two_pass_check before_select_two_pass_check
+#define qsa_two_pass_stats before_select_two_pass_stats
+#include "../../src/kernels/cuda/qsa_select.cu"

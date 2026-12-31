@@ -1,6 +1,7 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
+#include "strata/kernels/dec_select.hpp"
 #include "strata/core/geometry.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -2200,6 +2201,9 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO) && !defined(STRATA_SELECT_BEFORE)
+        if (dec_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, scores, stream)) return;   // the same bits
+#endif
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
         static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
@@ -3079,6 +3083,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO) && !defined(STRATA_SELECT_BEFORE)
+    if (active_blocks <= 0 && dec_block_topk(scores, steps, nq, max_blocks, cap, ids, stream)) return;   // decode; the same ids
+#endif
     // Turing prefill (the `counted` bound) above ~90K cells (22,528 blocks): the wide kernel, which reads the keys
     // coalesced, instead of the register kernel's uncoalesced per-thread runs (PR #743: 131K, 1.03 -> 0.75 ms); the
     // same ids.  STRATA_TOPK_STREAM=0 restores the register kernel there.
