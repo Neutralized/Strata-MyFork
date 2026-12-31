@@ -1,17 +1,24 @@
 // tests/cuda/experts_parity.cu - the grouped experts of a verify window on real weights: experts of one layer of a model file, plans as a
 // window has them (T tokens x K experts, part of them shared between the tokens), activations with a few very large dimensions.
 //
+//   experts_parity combine
 //   experts_parity <model.gguf> <layer> [layer ..]
 //
-// Per layer and token count: the decode-once kernels against the per-column ones (bit for bit), a hash of the output (to compare two builds)
+// combine: the end of the experts (the wait for the CPU's rows, the card's rows, the weighted sum) in one launch against the launches it
+// stands for, bit for bit.  Per layer and token count: the decode-once kernels against the per-column ones (bit for bit), a hash of the output (to compare two builds)
 // and microseconds a call.  The plans follow each other so that a call finds none of its weights in the card's cache, as in a window.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +26,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -140,17 +148,121 @@ void layer(Bench& b, const strata::GgufFile& f, int l, std::mt19937& rng) {
         const bool same = std::memcmp(a.data(), c.data(), a.size() * 4) == 0;
         if (!same) ++g_fail;
         const double all = b.time([&] { quant(); call(false, 0); });
-        std::printf("  T %d: %4.1f experts %5.1f MB  %s, hash %016llx;  %6.1f us a call = %3.0f GB/s (gate/up %.1f, + SwiGLU %.1f, down %.1f); per column %.1f\n", T, b.mb * 1e6 / L.bytes, b.mb,
-                    same ? "same bits as per column" : "FAIL: other bits", fnv(c), all, b.mb / all * 1e3, b.time([&] { call(false, 3); }), b.time([&] { call(false, 1); }), b.time([&] { call(false, 2); }),
+        std::printf("  T %d: %4.1f experts %5.1f MB  %s, hash %016llx;  %6.1f us a call = %3.0f GB/s (gate/up, SwiGLU %.1f, down %.1f); per column %.1f\n", T, b.mb * 1e6 / L.bytes, b.mb,
+                    same ? "same bits as per column" : "FAIL: other bits", fnv(c), all, b.mb / all * 1e3, b.time([&] { call(false, 1); }), b.time([&] { call(false, 2); }),
                     b.time([&] { quant(); call(true, 0); }));
     }
     cudaFree(b.blobs);
+}
+
+// ---- the end of the experts
+void combine_test() {
+    constexpr int TX = k::kVerifyMaxT, R = TX * K;
+    cudaStream_t s;
+    CK(cudaStreamCreate(&s));
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    auto fill = [&](std::vector<float>& v) {
+        for (auto& f : v) { const uint32_t r = rng(); f = r % 16 == 0 ? -0.0f : r % 16 == 1 ? 0.0f : r % 97 == 2 ? nd(rng) * 1e30f : nd(rng); }
+    };
+    float *cpu = nullptr, *hits = dalloc<float>((size_t) R * KE), *parts = dalloc<float>((size_t) R * KE), *w = dalloc<float>(R), *sh = dalloc<float>((size_t) TX * KE),
+          *out = dalloc<float>((size_t) (TX + 1) * KE);   // one row more: nothing may be written there
+    uint32_t* flag = nullptr;
+    CK(cudaHostAlloc((void**) &cpu, (size_t) R * KE * 4, cudaHostAllocMapped));
+    CK(cudaHostAlloc((void**) &flag, 64, cudaHostAllocMapped));
+    float* dcpu = nullptr; uint32_t* dflag = nullptr;
+    CK(cudaHostGetDevicePointer((void**) &dcpu, cpu, 0));
+    CK(cudaHostGetDevicePointer((void**) &dflag, flag, 0));
+    int32_t *dst = dalloc<int32_t>(R), *count = dalloc<int32_t>(1);
+    std::vector<float> hv((size_t) R * KE), cv(hv.size()), wv(R), sv((size_t) TX * KE);
+    fill(hv); fill(cv); fill(sv);
+    for (auto& f : wv) f = std::fabs(nd(rng));
+    up(hits, hv.data(), hv.size()); up(w, wv.data(), wv.size()); up(sh, sv.data(), sv.size());
+    std::memcpy(cpu, cv.data(), cv.size() * 4);
+    uint32_t seq = 1;
+    *flag = 0;
+    auto old = [&](int n, uint32_t v) {
+        k::copy_rows_from_mapped_after(dflag, v, parts, dcpu, (int64_t) n * K, KE, dst, count, s);
+        if (n > 1) k::native_moe_combine_multi_hits_added(parts, hits, dst, count, w, sh, out, KE, K, n, s);
+        else { k::moe_hit_add(parts, hits, dst, count, (int64_t) n * K, KE, s); k::native_moe_combine(parts, w, sh, out, KE, K, s); }
+    };
+    auto now = [&](int n, uint32_t v) { k::native_moe_combine_cpu_rows(dflag, v, dcpu, hits, dst, count, w, sh, out, KE, K, n, s); };
+    auto get = [&](auto&& f, int n, bool late) {
+        CK(cudaMemsetAsync(out, 0xff, (size_t) (TX + 1) * KE * 4, s));
+        CK(cudaStreamSynchronize(s));
+        if (late) std::memset(cpu, 0xff, cv.size() * 4);   // the CPU's rows and then the flag come after the launch
+        else *flag = seq;
+        f(n, seq);
+        if (late) {
+            CK(cudaStreamQuery(s) == cudaErrorNotReady ? cudaSuccess : cudaErrorInvalidValue);
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            std::memcpy(cpu, cv.data(), cv.size() * 4);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            *(volatile uint32_t*) flag = seq;
+        }
+        CK(cudaStreamSynchronize(s));
+        ++seq;
+        std::vector<float> o((size_t) (TX + 1) * KE);
+        CK(cudaMemcpy(o.data(), out, o.size() * 4, cudaMemcpyDeviceToHost));
+        return o;
+    };
+    auto same = [](const std::vector<float>& a, const std::vector<float>& b) { return std::memcmp(a.data(), b.data(), a.size() * 4) == 0; };
+    int cases = 0, bad = 0;
+    for (int n = 1; n <= TX; ++n) {
+        if (!k::native_moe_combine_cpu_rows_supported(dcpu, hits, sh, out, KE, K, n)) { std::printf("combine: not supported at n %d\n", n); ++g_fail; return; }
+        for (int c = 0; c < 8; ++c) {
+            std::vector<int32_t> rows(n * K), d(R, 0x7fffffff);   // what lies behind *count is not an entry
+            for (int i = 0; i < n * K; ++i) rows[i] = i;
+            std::shuffle(rows.begin(), rows.end(), rng);
+            const int32_t nh = c == 0 ? 0 : c == 1 ? n * K : c == 2 ? 1 : c == 3 ? n * K - 1 : (int32_t) (rng() % (uint32_t) (n * K + 1));
+            std::copy(rows.begin(), rows.begin() + nh, d.begin());
+            up(dst, d.data(), d.size()); up(count, &nh, 1);
+            const auto a = get(old, n, false), b = get(now, n, c % 2 == 0);
+            ++cases;
+            if (!same(a, b)) { ++bad; std::printf("  n %d, %d of %d rows on the card: other bits\n", n, nh, n * K); }
+            for (int i = 0; i < KE; ++i) { uint32_t u; std::memcpy(&u, &b[(size_t) n * KE + i], 4); if (u != 0xffffffffu) { ++bad; std::printf("  n %d: wrote behind its rows\n", n); break; } }
+        }
+    }
+    // the comparison sees one row taken from the other side
+    int32_t d[K]; for (int i = 0; i < K; ++i) d[i] = i;
+    int32_t nh = 4;
+    up(dst, d, K); up(count, &nh, 1);
+    const auto a = get(old, 1, false);
+    nh = 5; up(count, &nh, 1);
+    const bool seen = !same(a, get(now, 1, false));
+    if (!seen) ++bad;
+    std::printf("combine: %d cases, n 1 .. %d: %s; control %s\n", cases, TX, bad ? "FAIL" : "same bits", seen ? "seen" : "NOT SEEN");
+    g_fail += bad;
+    *flag = 0xffffffffu;
+    for (int n : {1, 2, 3, 5}) {
+        nh = n * K * 5 / 8;
+        std::vector<int32_t> r(n * K);
+        for (int i = 0; i < n * K; ++i) r[i] = i;
+        std::shuffle(r.begin(), r.end(), rng);
+        up(dst, r.data(), r.size()); up(count, &nh, 1);
+        auto time = [&](auto&& f) {
+            double best = 1e30;
+            for (int q = 0; q < 4; ++q) {
+                const double t0 = now_us();
+                for (int i = 0; i < 200; ++i) f(n, 1);
+                CK(cudaStreamSynchronize(s));
+                best = std::min(best, (now_us() - t0) / 200);
+            }
+            return best;
+        };
+        std::printf("  n %d, %d of %d rows from the CPU: %.1f us before, %.1f us in one launch\n", n, n * K - nh, n * K, time(old), time(now));
+    }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 3) { std::printf("experts_parity <model.gguf> <layer> [layer ..]\n"); return 1; }
+    if (argc == 2 && std::string(argv[1]) == "combine") {
+        combine_test();
+        std::printf("experts_parity: %d failures\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc < 3) { std::printf("experts_parity combine | <model.gguf> <layer> [layer ..]\n"); return 1; }
     strata::GgufFile f(argv[1]);
     Bench b;
     CK(cudaStreamCreate(&b.s));

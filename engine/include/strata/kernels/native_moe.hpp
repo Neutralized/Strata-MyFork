@@ -23,6 +23,14 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);
+/// copy_rows_from_mapped_after and native_moe_combine_multi_hits_added in one launch, the same bits: waits until *flag >= value, then takes
+/// the rows listed in dst[0, *count) from `hits` (0.0f + hit) and the others from cpu_rows (mapped, [n, k, N] as `hits`).  Nothing is written
+/// but `output`.  Where native_moe_combine_cpu_rows_supported says so (never in a Nano build).
+bool native_moe_combine_cpu_rows_supported(const float* cpu_rows, const float* hits, const float* shared, const float* output, int64_t n_embd,
+                                           int64_t k, int n_tok);
+void native_moe_combine_cpu_rows(const uint32_t* flag, uint32_t value, const float* cpu_rows, const float* hits, const int32_t* dst,
+                                 const int32_t* count, const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                 int n_tok, void* stream);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus
