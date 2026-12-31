@@ -4654,25 +4654,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // stages therefore do not drain the complete remaining GPU chain here.
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
-    // read once (STRATA_KV_PREFETCH=1/0: the next streamed layer's KV prefix is staged on its own stream)
-    static const bool kv_prefetch_on = [] {
-        const char* e = std::getenv("STRATA_KV_PREFETCH");
-        return e ? std::atoi(e) != 0 : false;
-    }();
-    const bool kv_prefetch = kv_prefetch_on;
-    if (kv_prefetch) {
-        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
-            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
-            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
-            err = "prefill: KV prefetch stream/events";
-            return false;
-        }
-    }
     // An early return must drain DMA before the caller refills the borrowed expert slots.
     struct KvDrain {
         cudaStream_t stream;
         ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
-    } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
+    };
     KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
     // A short read of a streamed session makes only the cells its rows select resident, in groups of rows whose blocks fit the slots, and
     // attends through the slots as a decode window does; a longer one copies each layer's history into the staging pool.  The same cells,
@@ -4681,6 +4667,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool kv_short_read = hand_in_ == nullptr ? std::max(n, g_req_kv_rows.load(std::memory_order_relaxed)) <= kKvResolveRows
                                                    : kv_short_read_;   // (the announced read: the engine may run it in parts)
     const bool kv_resolve = kv_short_read && kv_resolvable(kv0, s);
+    // The next streamed layer's history is staged on a stream of its own while this layer computes (docs/KV_PREFETCH.md).  AMD: whenever
+    // this read stages histories; STRATA_KV_PREFETCH=1/0 decides otherwise.
+    static const int kv_prefetch_env = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+#if defined(STRATA_USE_HIP)
+    const bool kv_prefetch = kv_prefetch_env >= 0 ? kv_prefetch_env != 0 : kv0.kv_mode == 1 && !kv_resolve;
+#else
+    const bool kv_prefetch = kv_prefetch_env > 0;
+#endif
+    if (kv_prefetch) {
+        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
+            err = "prefill: KV prefetch stream/events";
+            return false;
+        }
+    }
+    KvDrain kv_drain{kv_prefetch ? m.kv_copy : nullptr};
     static const bool kv_rec_groups = std::getenv("STRATA_PREFILL_TIMING") != nullptr;   // every group's missed blocks, not only the layers' sums
     m.kv_recs.clear();
     // one residency map's control words into the record (a device copy on the prompt's stream); rows 0: before the layer's first group
@@ -8752,8 +8758,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             err = std::string("prefill: KV prefetch stream: ") + cudaGetErrorString(cst);
             return false;
         }
-        std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
-                     (long long) kv_prefetches);
+        if (kv_prefetch_env > 0 || (kv_rec_groups && kv_prefetches > 0))   // (kv_rec_groups: STRATA_PREFILL_TIMING)
+            std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
+                         (long long) kv_prefetches);
     }
     stats_.ms_total += ms_since(t_start);
 #if !defined(STRATA_GPU_METAL)

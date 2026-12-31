@@ -6,13 +6,15 @@ When long-context KV lives partly in system RAM, prefill uploads each attention
 layer's cached prefix. Waiting for every upload on the compute stream leaves
 the GPU idle.
 
-This opt-in change starts the next attention layer's upload on a separate stream
+This starts the next attention layer's upload on a separate stream
 while the current layer continues computing. It reuses the existing staging
 pool; it does not allocate another KV buffer.
 
 ## Use and ordering
 
-Set `STRATA_KV_PREFETCH=1` before starting the engine. It is off by default.
+On AMD cards it is on for every prompt that copies histories from RAM (`--kv-resident`); a prompt whose K/V stays in
+VRAM, and a short read that attends through the resident slots, make no stream and no event. `STRATA_KV_PREFETCH=0`
+turns it off. On other cards set `STRATA_KV_PREFETCH=1` before starting the engine; there it is off by default.
 A release event protects the staging pool's last reader; a ready event orders
 the next attention consumer. Early returns drain pending copies before the caller
 can refill borrowed expert slots. Relayout and destruction also drain the stream.
@@ -54,4 +56,6 @@ the critical path. The copies still execute; they are not eliminated.
 - The standalone historical prototype did not run the full vision/120K/cancel
   safety suite. Later combined builds did, but they do not validate this port.
 - Keep draft until pure-upstream long-context, cancellation, and image-history
-  tests pass. HIP and other GPUs are unvalidated.
+  tests pass.
+- HIP: `hip_kv_prefetch_parity` runs the same copies and events on the card and compares every reader's cells and the
+  host copies byte for byte with the copies on the compute stream.
