@@ -23,8 +23,8 @@
 
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
-#if defined(STRATA_NANO)
 #include "strata/platform/tick.hpp"
+#if defined(STRATA_NANO)
 #include "strata/nano/act16.hpp"
 #endif
 #include "strata/kernels/elementwise.hpp"
@@ -5764,10 +5764,8 @@ void FileExpertSource::commit_copies() {
 int64_t FileExpertSource::commit_flip() {
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
-#if defined(STRATA_NANO)
     for (const Exchange& x : staged_)
         if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
-#endif
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_[x.out];
         if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
@@ -5881,7 +5879,6 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     return result;
 }
 
-#if defined(STRATA_NANO)
 const uint8_t* FileExpertSource::ram_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || !complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     return resident_blob((size_t) layer * (size_t) n_expert_ + (size_t) expert);
@@ -5892,7 +5889,6 @@ void FileExpertSource::note_ram_reads(int64_t n) {
     reads_.fetch_add(n, std::memory_order_relaxed);
 }
 
-#endif
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_) return false;
@@ -6203,11 +6199,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) { std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a); std::fflush(stderr); }
     };
-#if defined(STRATA_NANO)
-    const int64_t c0 = strata::platform::tick_ns();
-#else
-    const auto c0 = std::chrono::steady_clock::now();
-#endif
+    auto clock_ns = [] { return strata::platform::tick_ns(); };
+    const int64_t c0 = clock_ns();
     const FileExpertSource::DecodeScope decode_scope;   // 149 STRATA_IO_PF_GATE: this thread reads for the decode
     // 149-cold STRATA_COLD_OVERLAP: 0 off, 1 overlap, 2 measure only, 3 overlap + zero-copy, 4 zero-copy only.
     // 0.2.0: unset, 4 for the GGUF read in place on Linux (zero-copy needs the page cache's residency query), else 0
@@ -6227,14 +6220,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
-#if defined(STRATA_NANO)
         int64_t distinct[kMaxWindowEntries];   // these: group_entries
         int16_t next_of[kMaxWindowEntries], q_of[kMaxWindowEntries], last_of[kMaxWindowEntries];
         int nmiss = 0;
-#else
-        int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
-        int nd = 0, nmiss = 0;
-#endif
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
@@ -6244,24 +6232,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.remote[r]->holds(d.layers, e)) return true;
             return false;
         };
-#if defined(STRATA_NANO)
         const int nd = group_entries(ids, n, d.n_expert, d.seen, distinct, next_of, q_of, last_of);
+        auto after = [&](int64_t i) -> int64_t { return next_of[i]; };   // the next entry of i's expert, -1: none
         for (int q = 0; q < nd; ++q) {
             const int32_t e = ids[distinct[q]];
             if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                 !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
-#else
-        for (int64_t i = 0; i < n; ++i) {
-            first_of[i] = i;
-            for (int64_t j = 0; j < i; ++j)
-                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
-            if (first_of[i] == i) {
-                distinct[nd++] = i;
-                const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
-            }
-#endif
         }
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
@@ -6274,15 +6250,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
-#if defined(STRATA_NANO)
             for (int64_t i = 0; i < n; ++i) minr[q_of[i]] = std::min(minr[q_of[i]], (int) (i % k));
-#else
-            for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
-            }
-#endif
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_rank) continue;
@@ -6302,11 +6270,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
                 int rows = 0;
-#if defined(STRATA_NANO)
-                for (int64_t i = distinct[q]; i >= 0; i = next_of[i]) ++rows;
-#else
-                for (int64_t i = 0; i < n; ++i) rows += first_of[i] == distinct[q];
-#endif
+                for (int64_t i = distinct[q]; i >= 0; i = after(i)) ++rows;
                 const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 1 : 0;
                 std::fprintf(route_dump, " %d:%d:%d", (int) e, rows, res);
             }
@@ -6348,12 +6312,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int kd = -1;
             unsigned long long ptr = 0;
             if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
-#if defined(STRATA_NANO)
-                for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = -2;
-#else
-                for (int64_t i = i0; i < n; ++i)
-                    if (first_of[i] == i0) kind[i] = -2;
-#endif
+                for (int64_t i = i0; i >= 0; i = after(i)) kind[i] = -2;
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
@@ -6387,29 +6346,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++miss_rank;
                 }
             }
-#if defined(STRATA_NANO)
-            for (int64_t i = i0; i >= 0; i = next_of[i]) kind[i] = kd;
-#else
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) kind[i] = kd;
-#endif
+            for (int64_t i = i0; i >= 0; i = after(i)) kind[i] = kd;
             if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
-#if defined(STRATA_NANO)
-            for (int64_t i = i0; i >= 0; i = next_of[i]) {
+            for (int64_t i = i0; i >= 0; i = after(i)) {
                 P.dst[entries] = (int32_t) i;
                 P.tok[entries] = (int32_t) (i / k);
                 ++entries;
             }
-#else
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
-#endif
             ++groups;
         }
         P.start[groups] = entries;
@@ -6419,20 +6364,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
-#if defined(STRATA_NANO)
-            for (int64_t i = i0; i >= 0; i = next_of[i]) {
+            for (int64_t i = i0; i >= 0; i = after(i)) {
                 P.dst[entries] = (int32_t) i;
                 P.tok[entries] = (int32_t) (i / k);
                 ++entries;
             }
-#else
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
-#endif
             ++d.pcie_experts;
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
@@ -6489,11 +6425,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.counts[0] = groups;
             P.counts[1] = entries;
             P.counts[2] = fetches;
-#if defined(STRATA_NANO)
             std::atomic_signal_fence(std::memory_order_release);   // the compiler's order; the processor's: publish's own store fence
-#else
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
@@ -6556,11 +6488,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0;
         if (!published) ++d.stale_x;
     }
-#if defined(STRATA_NANO)
-    const int64_t c1 = strata::platform::tick_ns();
-#else
-    const auto c1 = std::chrono::steady_clock::now();
-#endif
+    const int64_t c1 = clock_ns();
     if (any_cpu) {
 #if !defined(STRATA_NANO)
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
@@ -6597,11 +6525,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 #endif
         }
     }
-#if defined(STRATA_NANO)
-    const int64_t c2 = strata::platform::tick_ns();
-#else
-    const auto c2 = std::chrono::steady_clock::now();
-#endif
+    const int64_t c2 = clock_ns();
     // 149-cold STRATA_COLD_OVERLAP (d.cold_mode): which of the CPU's experts still have a blob to read.  Mode 1 reads
     // them in the background and computes the ready ones first, then each read one as it lands; every expert keeps
     // its own token rows (the pool splits rows, never a row's sum), and the weighted sum over a token's experts is
@@ -6613,16 +6537,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int64_t npend = 0;
     double cold_r_ms = 0;
     if (any_cpu) {   // CS-T: the experts the CPU computes, fetched together (the GGUF in place reads them on several threads)
-#if defined(STRATA_NANO)
         d.seen.start((size_t) d.n_expert);
-#endif
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert &&
-#if defined(STRATA_NANO)
                 d.seen.meet((size_t) ids[i], (int) miss.size()) == (int) miss.size())
-#else
-                std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
-#endif
                 miss.push_back(ids[i]);
         if (d.cold_mode == 0) {
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
@@ -6646,13 +6564,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (miss[q] == e) return mstate[q] == want;
         return want == 0;
     };
-#if defined(STRATA_NANO)
     struct RamReads {   // counted once, however the layer ends
         ExpertSource* src;
         int64_t n = 0;
         ~RamReads() { if (n > 0) src->note_ram_reads(n); }
     } ram{d.src};
-#endif
     int njobs = 0, njobs_all = 0;
     bool first_pass = true;
     uint8_t want = 0;
@@ -6698,13 +6614,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (jo < 0) {
                 const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
                 const bool zc = d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
-#if defined(STRATA_NANO)
                 const uint8_t* b = zc ? zp[0] : d.src->ram_blob(d.layers, e);
                 if (!zc && b != nullptr) ++ram.n;
                 else if (!zc) b = d.src->blob(d.layers, e);
-#else
-                const uint8_t* b = zc ? zp[0] : d.src->blob(d.layers, e);
-#endif
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
@@ -6800,11 +6712,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.ms_run += run_ms_extra;    // the batches ran inside the job loop: the pool's time stays the pool's
         d.ms_jobs -= run_ms_extra;
     }
-#if defined(STRATA_NANO)
-    const int64_t c3 = strata::platform::tick_ns();
-#else
-    const auto c3 = std::chrono::steady_clock::now();
-#endif
+    const int64_t c3 = clock_ns();
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
@@ -6832,33 +6740,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
-#if defined(STRATA_NANO)
-    const int64_t c4 = strata::platform::tick_ns();
-#else
-    const auto c4 = std::chrono::steady_clock::now();
-#endif
+    const int64_t c4 = clock_ns();
     pt("ran");
-#if defined(STRATA_NANO)
     const auto ms = strata::platform::tick_ms;
-#else
-    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-#endif
     d.ms_plan += ms(c0, c1);
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-#if defined(STRATA_NANO)
     if (any_cpu)   // (only a kind -1 entry takes a job)
         for (int64_t i = 0; i < n_tok * k; ++i) {
             const int64_t e = ids[i];
             if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
         }
-#else
-    for (int64_t i = 0; i < n_tok * k; ++i) {
-        const int64_t e = ids[i];
-        if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
-    }
-#endif
     d.multi_misses += njobs;
 #if defined(STRATA_NANO)
     d.layers = next_expert_row(d.layers + 1);   // NemoChonk-Nano: the next MoE row (dense / no-FFN rows have no call)

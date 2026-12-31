@@ -1519,18 +1519,12 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
     __threadfence_system();
 }
 
-__global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
-                                       int64_t nb, const float* __restrict__ c, int64_t nc, uint32_t* counter,
-                                       uint32_t* flag, const volatile uint32_t* drop) {
-    const int64_t n = na + nb + nc;
-    volatile float* const out = dst;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        out[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nb];
-    __threadfence_system();   // this thread's stores reach host memory before the block counts itself done
+// all of the block's stores are out: it counts itself done, and the last block raises the next stage's flag
+__device__ __forceinline__ void handoff_block_done(uint32_t* counter, uint32_t* flag, const volatile uint32_t* drop) {
     __syncthreads();
     if (threadIdx.x == 0) {
         const uint32_t prev = atomicAdd(counter, 1u);
-        if (prev == gridDim.x - 1) {   // every block's payload is out: raise the next stage's flag
+        if (prev == gridDim.x - 1) {
             *(volatile uint32_t*) counter = 0u;
             __threadfence_system();
             if (drop == nullptr || *drop == 0u) {   // test hook (STRATA_TEST_HANDOFF_DROP): a lost publish
@@ -1539,6 +1533,27 @@ __global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, 
             }
         }
     }
+}
+__global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
+                                       int64_t nb, const float* __restrict__ c, int64_t nc, uint32_t* counter,
+                                       uint32_t* flag, const volatile uint32_t* drop) {
+    const int64_t n = na + nb + nc;
+    volatile float* const out = dst;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nb];
+    __threadfence_system();   // this thread's stores reach host memory before the block counts itself done
+    handoff_block_done(counter, flag, drop);
+}
+// The same, 16 bytes a store and plain ones: the last block's one system fence writes the L2 back for all blocks, as end_mark's
+// does for the kernels before it.  (A system fence in every thread cost more than the copy.)  The counts in float4.
+__global__ void handoff_publish4_kernel(float4* __restrict__ dst, const float4* __restrict__ a, int64_t na, const float4* __restrict__ b,
+                                        int64_t nb, const float4* __restrict__ c, int64_t nc, uint32_t* counter,
+                                        uint32_t* flag, const volatile uint32_t* drop) {
+    const int64_t n = na + nb + nc;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nb];
+    __threadfence();   // the stores have reached the card's L2 before the block counts itself done
+    handoff_block_done(counter, flag, drop);
 }
 
 // wait_flag_ge, with the GPU's clock as it arrives (t_in) and as it leaves (t_out), either may be null
@@ -1590,6 +1605,13 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
     if (n <= 0 || dst == nullptr || counter == nullptr || flag == nullptr) {
         std::fprintf(stderr, "handoff_publish: invalid arguments\n");
         std::exit(1);
+    }
+    if (((na | nb | nc) & 3) == 0 && (((uintptr_t) dst | (uintptr_t) a | (uintptr_t) b | (uintptr_t) c) & 15) == 0) {
+        const int64_t b4 = (n / 4 + 255) / 256;
+        handoff_publish4_kernel<<<(unsigned) (b4 < 64 ? b4 : 64), 256, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const float4*) a, na / 4, (const float4*) b, nb / 4, (const float4*) c, nc / 4, counter, flag, drop);
+        check("handoff_publish");
+        return;
     }
     const int64_t nb256 = (n + 255) / 256;
     const int blocks = (int) (nb256 < 64 ? nb256 : 64);
@@ -2432,6 +2454,20 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
+#if STRATA_LANE_OPS_AMD
+typedef int32_t MappedI32x4 __attribute__((ext_vector_type(4)));   // 16 bytes a (volatile) load
+#endif
+// dst[0, n) = src[0, n) (mapped host memory) by the threads of one block, 16 bytes a load where both begin on 16
+__device__ __forceinline__ void copy_mapped_i32(int32_t* __restrict__ dst, const volatile int32_t* src, int n) {
+    int first = 0;   // the words before it are copied four at a time
+#if STRATA_LANE_OPS_AMD
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15) == 0) {
+        first = n & ~3;
+        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((MappedI32x4*) dst)[i] = lanes::global_mem((const volatile MappedI32x4*) src)[i];
+    }
+#endif
+    for (int i = first + threadIdx.x; i < n; i += blockDim.x) dst[i] = lanes::global_mem(src)[i];
+}
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) {
@@ -2439,7 +2475,7 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
         __threadfence_system();
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    copy_mapped_i32(dst, src, n);
 }
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
@@ -2466,21 +2502,11 @@ __device__ __forceinline__ void bounded_wait(const volatile uint32_t* flag, uint
     }
     __threadfence_system();
 }
-#if STRATA_LANE_OPS_AMD
-typedef int32_t MappedI32x4 __attribute__((ext_vector_type(4)));   // 16 bytes a (volatile) load
-#endif
 __global__ void wait_handoff_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, int32_t* __restrict__ dst,
                                              const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) bounded_wait(flag, value, err);
     __syncthreads();
-    int first = 0;   // the words before it are copied four at a time
-#if STRATA_LANE_OPS_AMD
-    if ((((uintptr_t) dst | (uintptr_t) src) & 15) == 0) {
-        first = n & ~3;
-        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((MappedI32x4*) dst)[i] = lanes::global_mem((const volatile MappedI32x4*) src)[i];
-    }
-#endif
-    for (int i = first + threadIdx.x; i < n; i += blockDim.x) dst[i] = lanes::global_mem(src)[i];
+    copy_mapped_i32(dst, src, n);
 }
 // block = row
 __global__ void wait_handoff_rows_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err, float4* __restrict__ dst,

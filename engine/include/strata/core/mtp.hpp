@@ -367,9 +367,8 @@ private:
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
-    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs (not Nano)
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
-    double chain_query_ms_ = 0;                         ///< Nano: when the driver was last asked about the chain (or the chain launched)
+    double chain_query_ms_ = 0;                         ///< when the driver was last asked about the chain (or the chain launched)
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;

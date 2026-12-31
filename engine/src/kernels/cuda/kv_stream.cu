@@ -462,11 +462,16 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {
-    if (n_blocks <= 0) return;
+    kv_stage_blocks_from_host(stage, host, fmt, 0, n_blocks, s, stream);
+}
+
+void kv_stage_blocks_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                               const QsaShapes& s, void* stream) {
+    if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
+        if (cudaMemcpyAsync(r.dst[a] + b0 * r.len[a], r.src[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
+                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
             check("stage");
 }
 

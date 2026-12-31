@@ -31,11 +31,11 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "strata/platform/memory.hpp"
-#if defined(STRATA_NANO)
 #include "strata/platform/tick.hpp"
 #include "strata/core/host_scan.hpp"
-#include "strata/core/token_list.hpp"
 #include "strata/core/one_worker.hpp"
+#if defined(STRATA_NANO)
+#include "strata/core/token_list.hpp"
 #endif
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
@@ -7611,32 +7611,38 @@ int main(int argc, char** argv) {
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
-#if defined(STRATA_NANO)
-    bool nano_share_off = false;   // NemoChonk-Nano: below
-#if defined(STRATA_NANO)
     // The decode PCIe share cannot take an expert when the split pins its RAM slices for prompts only (STRATA_SPLIT_PIN_LAST_GIB
-    // with STRATA_SPLIT_PIN_LAST_DECODE=0, FileExpertSource::pcie_layer false for every layer): the Nano windows then skip its
-    // step and its staging buffer (16 experts a window), and the share is held at 0.  STRATA_NANO_SHARE_SKIP=0: as before.
+    // with STRATA_SPLIT_PIN_LAST_DECODE=0, FileExpertSource::pcie_layer false for every layer): the windows then skip its step and
+    // its staging buffer (16 experts a window), and the share is held at 0.
+    bool share_off = false;
     {
-        const char* sk = std::getenv("STRATA_NANO_SHARE_SKIP");
         const char* gib = std::getenv("STRATA_SPLIT_PIN_LAST_GIB");
         const char* dv = std::getenv("STRATA_SPLIT_PIN_LAST_DECODE");
         const char* bal = std::getenv("STRATA_PCIE_BALANCE");
-#if defined(_WIN32)
+#if defined(STRATA_NANO) && defined(_WIN32)
         const bool pinned = gib == nullptr ? dv == nullptr || dv[0] == '0' : std::atof(gib) > 0.0 && dv != nullptr && dv[0] == '0';   // unset: 12 GiB, the share off
 #else
         const bool pinned = gib != nullptr && std::atof(gib) > 0.0 && dv != nullptr && dv[0] == '0';
 #endif
-        nano_share_off = (sk == nullptr || sk[0] != '0') && !o.layer_split.empty() && o.resident_cpu_experts && !o.resident_pin && pinned && bal == nullptr;
-        if (nano_share_off) {
+        share_off = !o.layer_split.empty() && o.resident_cpu_experts && !o.resident_pin && pinned && bal == nullptr;
+#if defined(STRATA_NANO)
+        // STRATA_NANO_SHARE_SKIP=0: the step stays
+        if (const char* sk = std::getenv("STRATA_NANO_SHARE_SKIP"); sk != nullptr && sk[0] == '0') share_off = false;
+        constexpr const char* kKeeps = "; STRATA_NANO_SHARE_SKIP=0 keeps them";
+        constexpr const char* kWho = "nano windows";
+#else
+        constexpr const char* kKeeps = "";
+        constexpr const char* kWho = "verify windows";
+#endif
+        if (share_off) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
-            std::fprintf(stderr, "strata generate: nano windows: no PCIe share step and no staging buffer (the split's pinned slices are for "
-                                 "prompts only; STRATA_NANO_SHARE_SKIP=0 keeps them)\n");
+            std::fprintf(stderr, "strata generate: %s: no PCIe share step and no staging buffer (the split's pinned slices are for "
+                                 "prompts only%s)\n", kWho, kKeeps);
         }
-        strata::core::Verifier::nano_set_pcie_share_off(nano_share_off);
+        strata::core::Verifier::set_pcie_share_off(share_off);
     }
-#endif
+#if defined(STRATA_NANO)
     // What the NemoChonk-Nano verifiers of one card allocate after its cache: the buffers of each window size as
     // Verifier::nano_init makes them (Verifier::nano_device_bytes), plus kNanoGraphMib a verifier for its captured graphs and
     // the kernels they load.  Priced into the plan (CUDA0's auto cache, a later stage's reserve), so each card ends with the
@@ -7646,7 +7652,7 @@ int main(int argc, char** argv) {
     // The runtime's own memory is priced where it is taken: 32 MiB a BLAS handle (each verifier, and the prompt path in what is allocated
     // late), 12 a copy stream.
     const int64_t nano_blas_mib = strata::nano::scratch_makes_blas() ? 32 : 0;
-    const int64_t kNanoGraphMib = 20 + nano_blas_mib + (nano_share_off ? 0 : 12);
+    const int64_t kNanoGraphMib = 20 + nano_blas_mib + (share_off ? 0 : 12);
     const int nano_rows = strata::nano::window_rows(strata::nano::tight_buffers(), o.spec, o.batch);
 #if defined(STRATA_NANO)
     strata::core::nano_set_replay(nano_rows, o.pipeline_windows > 0 ? 2 : 1);   // before the sessions are sized
@@ -14557,11 +14563,7 @@ int main(int argc, char** argv) {
         auto stage_ver = [&](int st) -> strata::core::Verifier& {
             return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
         };
-#if defined(STRATA_NANO)
-        auto pcie_num_of = [&](double f) { return nano_share_off ? 0 : std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
-#else
-        auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
-#endif
+        auto pcie_num_of = [&](double f) { return share_off ? 0 : std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
         if (n_stages > 1 && o.spec > strata::kernels::kVerifyNarrowT) {
@@ -15200,12 +15202,8 @@ int main(int argc, char** argv) {
         // (--adapt-async: the decode loop then settles the asynchronous tier's round, a_pl_settle, see its end.)
         auto pl_drain = [&]() {
             std::string e2;
-#if defined(STRATA_NANO)
             // until nothing is in flight: service() and done() give up on a window themselves (20 s without progress)
             for (;;) {
-#else
-            for (int round = 0; round < 10000000; ++round) {
-#endif
                 bool any = false;
                 for (int st = 0; st < n_stages && pipe; ++st)
                     for (int par = 0; par < 2; ++par) {
@@ -16412,11 +16410,7 @@ int main(int argc, char** argv) {
                 o.pcie_frac = f0;
             }
         }
-#if defined(STRATA_NANO)
         drive.d.pcie_num = pcie_num_of(o.pcie_frac);
-#else
-        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
-#endif
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
@@ -16680,15 +16674,32 @@ int main(int argc, char** argv) {
         } else
             std::fprintf(stderr, "strata serve: adaptive overlap: off%s%s\n",
                          aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
-        // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
-        auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
+        // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own.  With
+        // --pipeline-windows a card whose windows take every plan from the host gets no table (Verifier::reads_device_residency),
+        // and one that reads it gets it only when a row of its own layers has changed (`changed`: the entries that did; null:
+        // any may have)
+        auto res_upload = [&](const std::vector<int32_t>* changed = nullptr) -> cudaError_t {   // the first error, every table tried
 #if defined(STRATA_NANO)
             if (!strata::core::Verifier::kReadsDeviceResidency) return cudaSuccess;   // host_res is the table
 #endif
-            cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
-            for (auto& st : stages) {
-                const strata::core::OnDevice on(st->dev);
-                const cudaError_t e = res_put(st->d_res);
+            auto due = [&](int st) {
+                if (!pipe) return true;
+                if (!stage_ver_p(st, 0).reads_device_residency() && !stage_ver_p(st, 1).reads_device_residency()) return false;
+                if (changed == nullptr) return true;
+                for (const int32_t i : *changed) {
+                    const int64_t l = (int64_t) i / g.n_expert;
+                    int home = 0;
+                    for (int k = 0; k < (int) stages.size(); ++k)
+                        if (l >= stages[(size_t) k]->lb && l < stages[(size_t) k]->le) home = k + 1;
+                    if (home == st) return true;
+                }
+                return false;
+            };
+            cudaError_t r = d_res != nullptr && due(0) ? res_put(d_res) : cudaSuccess;
+            for (int k = 0; k < (int) stages.size(); ++k) {
+                if (!due(k + 1)) continue;
+                const strata::core::OnDevice on(stages[(size_t) k]->dev);
+                const cudaError_t e = res_put(stages[(size_t) k]->d_res);
                 if (r == cudaSuccess) r = e;
             }
             return r;
@@ -16848,7 +16859,6 @@ int main(int argc, char** argv) {
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
-#if defined(STRATA_NANO)
         // (`snap` keeps its room when the caller keeps it: heat is empty or as long as usage)
         auto snapshot_usage = [&](std::vector<float>& snap) {
             std::vector<float>& u = drive.d.usage;
@@ -16860,13 +16870,6 @@ int main(int argc, char** argv) {
         auto pl_worker_here = [] {
             strata::platform::name_this_thread("strata-adapt");
             strata::aux_cpus::pin_current_thread();
-#else
-        auto snapshot_usage = [&]() -> std::vector<float> {
-            std::vector<float> snap = drive.d.usage;
-            for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
-            for (float& v : drive.d.usage) v *= o.adapt_decay;
-            return snap;
-#endif
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
@@ -18910,12 +18913,8 @@ int main(int argc, char** argv) {
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
-#if defined(STRATA_NANO)
                 std::vector<float> usnap;
                 snapshot_usage(usnap);
-#else
-                auto usnap = snapshot_usage();
-#endif
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
@@ -19993,12 +19992,8 @@ int main(int argc, char** argv) {
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
                 if (pending.empty()) {
-#if defined(STRATA_NANO)
                     std::vector<float> usnap;
                     snapshot_usage(usnap);
-#else
-                    const auto usnap = snapshot_usage();
-#endif
                     if (!adapt(usnap)) {
                         std::printf("ERR an adaptive refill failed\n");
                         return false;
@@ -22502,6 +22497,9 @@ int main(int argc, char** argv) {
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+#if !defined(STRATA_NANO)
+                strata::prefill::Prefill::set_request_kv(0, 0);   // (the next lend says its own)
+#endif
 #if defined(STRATA_NANO)
 #if defined(STRATA_NANO)
                 strata::prefill::Prefill::set_nano_request_rows(0);   // (the next lend says its own)
@@ -22580,6 +22578,11 @@ int main(int argc, char** argv) {
 #endif
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+#if !defined(STRATA_NANO)
+                // the loan's K/V buffers are laid out for this request's prompt and this read (one sequence: with --batch the other
+                // slots' prompts share the layout, which then keeps the whole context's)
+                strata::prefill::Prefill::set_request_kv(o.batch <= 1 ? n : 0, tokens);
+#endif
 #if defined(STRATA_NANO)
 #if defined(STRATA_NANO)
                 if (!refill_settle(e)) return false;   // (no loan is looked at while a job still gives one back)
@@ -22673,8 +22676,9 @@ int main(int argc, char** argv) {
 #endif
                         if (reuse) continue;
 #else
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        // (and its K/V buffers hold this read's history: a short read's loan does not hold a long one's)
+                        if ((tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                          : want <= p.lent_chunk) && p.sp->request_layout_ok()) continue;
 #endif
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
@@ -22745,7 +22749,8 @@ int main(int argc, char** argv) {
 #endif
                     if (want_p != p.sp->chunk() || first != p.first_now || rows_short || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
 #else
-                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
+                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
+                        !p.sp->request_layout_ok()) {   // the same chunk and first slot, but laid out for a shorter history
 #endif
                         const auto t_rl = Clock::now();
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p)) return false;
@@ -23520,11 +23525,7 @@ int main(int argc, char** argv) {
                                  want && !strata::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
-#if defined(STRATA_NANO)
-            drive.d.pcie_num = ver.device_hits_active() || nano_share_off ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
-#else
-            drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
-#endif
+            drive.d.pcie_num = ver.device_hits_active() ? 0 : pcie_num_of(req_pcie_frac);
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
@@ -24040,9 +24041,7 @@ int main(int argc, char** argv) {
                 int64_t pl_runs = 0;                   // windows taken from a lookup behind its continuation (no chain)
                 std::vector<int32_t> outp(8, 0);
                 bool ending = false;
-#if defined(STRATA_NANO)
                 int end_rows = 0;   // the reply's last window: the rows the drafter still has to read
-#endif
                 A.T = 1;
                 A.p = p;
                 A.tok[0] = x;
@@ -24053,17 +24052,13 @@ int main(int argc, char** argv) {
                 // the adaptive tier beside the pipeline: the serial loop's rule and adapt() on a thread of its own (its
                 // copies wait for the windows in flight, which this loop keeps serving meanwhile).  --adapt-async: the
                 // asynchronous tier's steps instead, its copies queued here at each card's gaps (a_pl_idle, a_gap)
-#if defined(STRATA_NANO)
                 std::vector<float> pl_usage;   // the round's snapshot of the routing counts
-#else
-                std::thread pl_adapt_thr;
-                std::atomic<bool> pl_adapt_done{true};
-#endif
                 bool pl_adapt_ok = true;
-#if defined(STRATA_NANO)
                 // what pl_worker does for this loop: the tier's round (adapt), or the exchange's copies in RAM
                 enum class PlJob { None, Adapt, Copy } pl_job = PlJob::None;
-#endif
+                auto pl_busy = [&] { return pl_worker.busy(); };
+                auto pl_wait = [&] { pl_worker.wait(); };
+                auto pl_submit = [&](std::function<void()> job) { pl_worker.submit(std::move(job)); };
                 // an error ends the engine, as the serial loop's do: every GPU wait is released first (#267), so no
                 // window in flight keeps spinning on a flag nobody raises, and the tier's thread can finish (the
                 // asynchronous tier's job does host work alone: it ends)
@@ -24078,11 +24073,7 @@ int main(int argc, char** argv) {
                     std::fflush(stderr);
                     strata::core::diag_pipeline_fn().store(nullptr);
                     strata::core::release_gpu_waits(stderr);
-#if defined(STRATA_NANO)
-                    pl_worker.wait();
-#else
-                    if (pl_adapt_thr.joinable()) pl_adapt_thr.join();
-#endif
+                    pl_wait();
                     if (ajob) {
                         ajob->wait();
                         a_pl_idle = nullptr;
@@ -24180,23 +24171,14 @@ int main(int argc, char** argv) {
                 // published before that point) has completed: both stages' streams are fenced there.
                 bool exch_wait = false;
                 std::vector<int32_t> pl_landed;
-#if defined(STRATA_NANO)
                 auto pl_release = [&](bool copied) {   // copied: commit_copies has run
-#else
-                auto pl_release = [&]() {
-#endif
                     unpin_blobs(pin_live);
-#if defined(STRATA_NANO)
                     if (copied) src.commit_flip();
                     else src.commit_exchanges();
-#else
-                    src.commit_exchanges();
-#endif
                     for (const int32_t i : pl_landed) srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     pl_landed.clear();
                     exch_wait = false;
                 };
-#if defined(STRATA_NANO)
                 // a round is due since a verdict that found the copies still running: it starts as soon as they are done
                 bool pl_round_due = false;
                 int64_t pl_exch_at = 0;   // when the loop last asked for exch_ev
@@ -24206,25 +24188,17 @@ int main(int argc, char** argv) {
                     // written belong to experts that are resident, and exch_wait holds the next round (and its use of the
                     // buffers) back.  The tables that say where an expert lies change here, on this thread, afterwards.
                     if (pl_job == PlJob::Copy) {
-                        if (pl_worker.busy()) return;
+                        if (pl_busy()) return;
                         pl_job = PlJob::None;
                         pl_release(true);
                     } else if (stage_passed(exch_ev)) {
                         if (!src.exchanges_staged()) { pl_release(false); return; }
                         pl_job = PlJob::Copy;
-                        pl_worker.submit([&] { pl_worker_here(); src.commit_copies(); });
-#else
-                auto pl_apply = [&]() {
-                    if (exch_wait) {
-                        if (stage_passed(exch_ev)) pl_release();
-                        return;
-#endif
+                        pl_submit([&] { pl_worker_here(); src.commit_copies(); });
                     }
-#if defined(STRATA_NANO)
                 };
                 auto pl_apply = [&]() {
                     if (exch_wait) { pl_exchange(); return; }
-#endif
                     if (pending.empty() || cudaEventQuery(adapt_ev) != cudaSuccess) return;
                     for (auto& st : stages)
                         if (st->adapt_live && cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
@@ -24235,52 +24209,31 @@ int main(int argc, char** argv) {
                     }
                     pending.clear();
                     pending_age = 0;
-                    res_upload();
+                    res_upload(&pl_landed);
                     stage_record(exch_ev);
                     exch_wait = true;
-#if defined(STRATA_NANO)
                     pl_exch_at = strata::platform::tick_ns();
-#endif
                 };
                 // --adapt-async: the asynchronous tier beside the windows (see adapt_tick).  A stage is idle when neither
                 // of its verifiers has a window in flight (a commit or a snapshot copy waits on nothing of the host's)
                 if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); };
                 double a_poll_ms = 0.0;
-#if defined(STRATA_NANO)
                 auto pl_round = [&]() {
                     pl_round_due = false;
                     snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
                     pl_job = PlJob::Adapt;
-                    pl_worker.submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
+                    pl_submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
                 };
-#endif
                 auto pl_adapt = [&]() -> bool {   // the blocking tier (--adapt-async 0)
-#if defined(STRATA_NANO)
                     if (pl_job == PlJob::Adapt) {
-                        if (pl_worker.busy()) return true;   // still adapting
+                        if (pl_busy()) return true;   // still adapting
                         pl_job = PlJob::None;
-#else
-                    if (pl_adapt_thr.joinable() && pl_adapt_done.load()) {
-                        pl_adapt_thr.join();
-#endif
                         if (!pl_adapt_ok) return false;
                     }
-#if !defined(STRATA_NANO)
-                    if (pl_adapt_thr.joinable()) return true;   // still adapting
-#endif
                     pl_apply();
-#if defined(STRATA_NANO)
                     const bool due = !drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0;
                     if (exch_wait) pl_round_due = pl_round_due || (due && pl_job == PlJob::Copy);
                     else if ((due || pl_round_due) && pending.empty()) pl_round();
-#else
-                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
-                        !exch_wait) {
-                        auto usnap = snapshot_usage();
-                        pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
-                    }
-#endif
                     return true;
                 };
                 // the serial loop's prompt lookup for a fresh window: where the text repeats an earlier stretch and the
@@ -24326,9 +24279,7 @@ int main(int argc, char** argv) {
                         tre("CD", A.seq + 1, 3, (int) (1000.0f * B.p_on));
                     }
                 };
-#if defined(STRATA_NANO)
-                struct PlJoin { strata::core::OneWorker& w; ~PlJoin() { w.wait(); } } pl_join{pl_worker};   // whatever way the loop ends
-#endif
+                struct PlJoin { decltype(pl_wait)& w; ~PlJoin() { w(); } } pl_join{pl_wait};   // whatever way the loop ends
                 const Clock::time_point pl_t0 = Clock::now();
                 for (int st = 0; st < 2; ++st)
                     for (int par = 0; par < 2; ++par) g_pl_diag.v[st][par] = PV[st][par];
@@ -24385,7 +24336,6 @@ int main(int argc, char** argv) {
                             if (!adapt_tick(false, false)) return die("an adaptive refill failed");
                         }
                     }
-#if defined(STRATA_NANO)
                     // ---- the exchange in flight moves on between verdicts too (its events asked for at most every 0.5 ms), so that
                     // the next verdict, or this one's round that waited for the copies, finds the tables changed
                     if (exch_wait && (pl_job == PlJob::Copy || strata::platform::elapsed_ns(pl_exch_at) >= 500'000)) {
@@ -24393,7 +24343,6 @@ int main(int argc, char** argv) {
                         pl_exchange();
                         if (!exch_wait && pl_round_due && !ending) pl_round();
                     }
-#endif
                     // ---- every window in flight served
                     if ((doomed && !pump0(D)) || !pump0(A) || !pump0(B)) return die(err);
                     if (A.s1 && !A.s1_done) {
@@ -24794,9 +24743,7 @@ int main(int argc, char** argv) {
                         // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
                         // would finish it, and the other would wait for it forever)
                         B = PW{};
-#if defined(STRATA_NANO)
                         if (last && !nf) end_rows = a + 1;
-#endif
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
@@ -24822,18 +24769,10 @@ int main(int argc, char** argv) {
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
                 strata::core::diag_pipeline_fn().store(nullptr);
-#if defined(STRATA_NANO)
-                pl_worker.wait();   // the round's copies waited only for finished work
-#else
-                if (pl_adapt_thr.joinable()) pl_adapt_thr.join();   // its copies waited only for finished work
-#endif
+                pl_wait();   // the round's copies waited only for finished work
                 adapt_fence = nullptr;
-#if defined(STRATA_NANO)
                 if (exch_wait) pl_release(pl_job == PlJob::Copy);   // every window has completed (drained)
                 pl_job = PlJob::None;
-#else
-                if (exch_wait) pl_release();   // every window has completed (drained)
-#endif
                 // --adapt-async: both stages idle now: the copies still due are queued and the round in flight goes on
                 // unfenced (the INVARIANT at pl_drain: a checkpoint, a park, the serial loop and the next request find
                 // nothing pipelined in flight) at the next tick, the next request's drain
@@ -24854,7 +24793,6 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 while (mtp.chain_live() && mtp.chain_poll(err) == 0) {}
-#if defined(STRATA_NANO)
                 // No chain follows the last window, and a chain is what reads a window's rows: without this the drafter's K/V kept
                 // that window's cells unwritten and the next request, which goes on right behind them, drafted from the hole.
                 // Here, not at the verdict: a window undone after it may still need this thread.  Waits: the rows are A's buffer.
@@ -24862,7 +24800,6 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-#endif
                 mtp.set_source_R(ver.final_R_all());   // the serial loop's rows again
                 const double pl_ms = std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count();
                 dt_run += pl_ms;
@@ -25356,12 +25293,8 @@ int main(int argc, char** argv) {
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-#if defined(STRATA_NANO)
                     std::vector<float> usnap;
                     snapshot_usage(usnap);
-#else
-                    auto usnap = snapshot_usage();
-#endif
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
                 if (!ver.commit(a + 1, err)) {

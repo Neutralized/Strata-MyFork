@@ -1299,7 +1299,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # KV streaming (docs/kv-streaming-design.md): streamed vs resident attention, bitwise (GPU, synthetic, no model).
   add_executable(kv_stream_parity src/kernels/kv_stream_parity.cpp)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  target_link_libraries(kv_stream_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})   # (kv_append, gate_attn)
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched

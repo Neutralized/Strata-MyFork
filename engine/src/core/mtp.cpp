@@ -219,7 +219,6 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
-    for (cudaEvent_t& e : ev_step_) if (e) cudaEventDestroy(e);
     for (void* p : {(void*) h_tok_, (void*) h_out_, (void*) h_prob_, (void*) h_row_, (void*) h_force_})
         if (p) cudaFreeHost(p);
     if (cs_) cudaStreamDestroy(cs_);
@@ -1167,6 +1166,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft*, int, std::string& err) { err
 #include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
+#include "strata/platform/cpu_relax.hpp"
+#include "strata/platform/tick.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
@@ -1421,7 +1422,6 @@ MtpDrafter::~MtpDrafter() {
     }
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
-    for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
@@ -3249,6 +3249,8 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
     return ok;
 }
 
+static double tick_ms() { return (double) strata::platform::tick_ns() * 1e-6; }
+
 bool MtpDrafter::stage_source_R(int T, std::string& err) {
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     const Clock::time_point t_src = Clock::now();
@@ -3272,11 +3274,6 @@ bool MtpDrafter::prepare_chain(std::string& err) {
         err = "mtp: event creation failed";
         return false;
     }
-    for (cudaEvent_t& e : ev_step_)
-        if (e == nullptr && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "mtp: event creation failed";
-            return false;
-        }
     return true;
 }
 
@@ -3311,23 +3308,21 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     // every step's cell, staged at once: the ones launched now and the ones chain_extend may add
     for (int j = 1; j < max_t_ - 1; ++j) put(max_t_ + j - 1, p + a + j);
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
+    for (int j = 0; j < max_t_; ++j) ((volatile int32_t*) h_out_)[j] = -1;   // (the chain before is over: its last word was seen)
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
-    if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
-    for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
-        if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
-    }
+    for (int j = 1; ok && j < n_out; ++j) ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     steps_seen_ = 0;
+    chain_query_ms_ = tick_ms();
     chain_live_ = true;
     chain_n_ = n_out;
     ms_draft += ms_since(t0);
@@ -3345,27 +3340,27 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
-    for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+    for (int j = chain_n_; ok && j < n_out; ++j) ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     chain_early_ = n_out;
+    chain_query_ms_ = tick_ms();
     chain_live_ = true;
     chain_n_ = n_out;
     ms_draft += ms_since(t0);
     return true;
 }
 
+// A chain's outputs arrive in the mapped words mtp_select stores behind its own fence, the probability before the token (each -1
+// until its step has run, see chain_launch), so the host reads memory; the driver is asked only when nothing has come for 2 ms (a
+// failed or lost chain).
 int MtpDrafter::chain_outputs_ready(std::string& err) {
     if (!chain_live_) return chain_n_;
-    const OnDevice on_device(device_);
-    while (steps_seen_ < chain_early_) {
-        const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
-        if (q == cudaErrorNotReady) break;
-        if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    while (steps_seen_ < chain_early_ && ((volatile int32_t*) h_out_)[steps_seen_] >= 0) {
+        strata_load_fence();
         chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
         chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
         ++steps_seen_;
@@ -3375,14 +3370,27 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 
 int MtpDrafter::chain_poll(std::string& err) {
     if (!chain_live_) return 1;
-    const OnDevice on_device(device_);
-    const cudaError_t q = cudaEventQuery(ev_chain_);
-    if (q == cudaErrorNotReady) return 0;
+    // the steps run in order, so the last output says that every step has read its words (h_step_, h_pos_) and written its K/V.
+    // What may still be running behind it is force_token, which reads h_force_ and leaves the token of a step that a new chain
+    // does not run: its first round writes tok_ again, later on the same stream.
+    if (((volatile int32_t*) h_out_)[chain_n_ - 1] < 0) {
+        const double now = tick_ms();
+        if (now - chain_query_ms_ < 2.0) return 0;
+        chain_query_ms_ = now;
+        const OnDevice on_device(device_);
+        const cudaError_t q = cudaEventQuery(ev_chain_);
+        if (q == cudaErrorNotReady) {
+            (void) cudaStreamQuery(cs_);
+            return 0;
+        }
+        if (q != cudaSuccess) { chain_live_ = false; err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    }
+    strata_load_fence();
     chain_live_ = false;
-    if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
+        if (chain_tok_[j] < 0) { err = "mtp chain: the GPU gave no draft"; return -1; }
     }
     for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; }
     return 1;

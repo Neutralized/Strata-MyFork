@@ -23,6 +23,10 @@
 
 namespace strata::kernels {
 
+/// The row length (`max_blocks` below) of a score table for queries at positions below `cells`: the completed blocks, the tail block, one spare.
+/// It is the row stride and a bound only: a longer row gives the same scores and ids.
+inline int64_t qsa_score_blocks(int64_t cells, const QsaShapes& s) { return cells / s.idx_block + 2; }
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 /// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).
 struct QsaScoreRows {

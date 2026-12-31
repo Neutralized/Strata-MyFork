@@ -21,9 +21,7 @@
 //      the end into the next expert's bytes without faulting.
 #pragma once
 
-#if defined(STRATA_NANO)
 #include "strata/core/window_groups.hpp"
-#endif
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
@@ -660,8 +658,8 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
-#if defined(STRATA_NANO)
     SeenExperts seen;       ///< the layer's distinct experts
+#if defined(STRATA_NANO)
     bool x_first = false;   ///< the caller reads the F32 activations after the dispatch (GpuPlanSink::lat32)
 #endif
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
@@ -898,9 +896,7 @@ public:
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
     /// After the GPU copies of every staged swap have landed.  Returns how many exchanges were applied.
     int64_t commit_exchanges();
-#if defined(STRATA_NANO)
     bool exchanges_staged() const { return !staged_.empty(); }
-#endif
     /// 0.1.43 (STRATA_ADAPT_OVERLAP): BEFORE the GPU copies of the staged swaps have landed, make each staged `out` look to the
     /// planner as it will after `commit_exchanges` (pinned, with a device alias into its exchange buffer, so the PCIe share
     /// treats it exactly as a committed one) without touching `in`'s place, which the copy still reads.  `commit_exchanges`
@@ -955,10 +951,8 @@ public:
     int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
     /// CS-T per-tier counters: blobs served from the RAM copy, and the bytes read from the mapped files (the blobs
     /// `file_reads` counts, plus the prompt path's copies of them).
-#if defined(STRATA_NANO)
     const uint8_t* ram_blob(int64_t layer, int64_t expert) const override;
     void note_ram_reads(int64_t n) override;
-#endif
     int64_t ram_reads() const { return ram_reads_.load(std::memory_order_relaxed); }
     uint64_t file_read_bytes() const { return file_read_bytes_.load(std::memory_order_relaxed); }
     /// Of those, the bytes `blob` read (decode windows, adaptive swaps; the rest are the prompt path's copies), and

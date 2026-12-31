@@ -112,6 +112,15 @@ public:
     /// (pinned blobs by DMA, the others through the Stager's threads and pinned ring) on its copy stream; returns once they landed.
     /// `lent`: (layer * n_expert + expert, slot) of `cache`, this stage's own cache.
     bool nano_refill(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent, int64_t n_expert, std::string& err);
+#else
+    /// The request's K/V, announced by the lend before it sizes a loan: `end` is the position its prompt ends at, `rows` the tokens of
+    /// the read the loan is for.  The selection's score table and a streamed session's staging pool (--kv-resident) are laid out for
+    /// that, not for the whole context; a short read, which fetches only the K/V cells its rows select (as a decode window does) instead
+    /// of the layer's whole history, gets a pool for its own cells only.
+    /// (0, 0): not known, the full sizes (the start-up sizing; between requests).
+    static void set_request_kv(int64_t end, int64_t rows);
+    /// The layout in place holds what the announced read needs (a loan can fit its chunk but not its history).
+    bool request_layout_ok() const;
 #endif
     int64_t chunk() const;
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
@@ -443,6 +452,7 @@ private:
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     int64_t kva_floor_ = 0;             ///< kva_floor()
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
+    bool kv_short_read_ = false;        ///< a later stage: the first stage's read is a short one (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
     bool force_single_ = false, force_planned_ = false;
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens

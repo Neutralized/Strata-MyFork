@@ -437,6 +437,9 @@ public:
         always_publish_ = on;
         if (on) { device_plan_ = false; device_hits_ = false; }
     }
+    /// The windows read VerifyHits::d_res on the card.  After `init`.  False: every layer takes the plan the host publishes
+    /// (set_always_publish and not the all-resident graph), and nothing else that reads the table is on.
+    bool reads_device_residency() const;
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host, and on NemoChonk-Nano, whose service does not wait on it.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
@@ -520,6 +523,9 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// The decode PCIe share is off for this whole run (the caller keeps pcie_num at 0): the windows then record no step for it
+    /// and hold no staging buffer.  Before the plan and before init.
+    static void set_pcie_share_off(bool off);
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight,
     /// STRATA_ADAPT_FETCH's admissions).
@@ -657,9 +663,16 @@ private:
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
     int fl_T_ = 0;
-    /// Nano: the window in flight had its sampler enqueued behind it at the launch (its picks need no second pass through the
+    /// The window in flight had its sampler enqueued behind it at the launch (its picks need no second pass through the
     /// driver); stale: the request's sampling was set after that launch, so the picks are drawn again.
     bool fl_sampled_ = false, fl_sample_stale_ = false;
+    /// A pipelined window's end as a word in mapped memory: pl_launch clears it, the card raises it behind everything the window
+    /// does (the front stage's hand-off, handoff_publish; the last stage's head and sampler, end_mark), done() reads it.
+    /// (Nano's is its own: NanoWin::end_h.)
+    uint32_t *h_end_ = nullptr, *m_end_ = nullptr;
+    bool fl_end_word_ = false;          ///< the window in flight ends with it (a profiled one ends with its event)
+    int64_t poll_tick_ = 0;             ///< tick_ns of the last look at the clock while waiting for a ring
+    bool window_resample(std::string& err);     ///< the finished window's picks still have to be drawn with the request's sampling
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
@@ -695,9 +708,6 @@ public:
     /// The device bytes nano_init allocates for windows of `max_t` rows over `cells` DSA cells, with the head's logits on the
     /// stage that holds it: what the plan keeps free for one verifier, beside its graphs.
     static uint64_t nano_device_bytes(int max_t, int64_t cells, bool head);
-    /// The decode PCIe share is off for this whole run (the caller keeps pcie_num at 0): the windows then record no step for it
-    /// and hold no staging buffer.  Before the plan and before nano_init.
-    static void nano_set_pcie_share_off(bool off);
 private:
     bool nano_run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     bool nano_head(int T, int64_t pos0, const int32_t* tokens, int32_t* out, std::string& err);
@@ -714,7 +724,6 @@ private:
     bool nano_pl_commit_async(int n_keep, std::string& err);
     bool nano_window_wait_failed(std::string& err) const;
     bool nano_ended() const;    ///< the window in flight has finished on the GPU (its end word, no driver call)
-    bool nano_resample(std::string& err);       ///< the finished window's picks still have to be drawn with the request's sampling
     void nano_trace_finish();
     int nano_replay_slot_ = 0;
 #endif
@@ -926,6 +935,8 @@ private:
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
+    bool share_unrecorded(std::string& err);
+    std::atomic<bool> b_unrecorded_{false};   ///< share_unrecorded in a batch window (batch_serve has no error to return)
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     int64_t dst2_off_ = 0;                                        // its PCIe groups' slot targets (GpuPlanSink::dst2)

@@ -102,14 +102,16 @@ struct L2PrefetchSet {
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
 /// wait_flag_ge and copy_i32_from_mapped in ONE launch (143-amdk): thread 0 spins on *flag >= value, the block then
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
-/// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).
+/// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).  AMD: 16 bytes a
+/// load where dst and src begin on 16 (a mapped read crosses the link whatever its size).
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream);
 
-/// Layer split, overlapped hand-off (STRATA_SPLIT_OVERLAP): dst (mapped) = [a (na) | b (nb) | c (nc)] with volatile
-/// stores, then the LAST block to finish raises *flag = 1 (mapped) after a system fence, so the next stage's GPU can
-/// start (wait_flag_ge(flag, 1)) without the host syncing this stage first.  `counter` is one device word, 0 between
-/// calls (the last block resets it).  Volatile because on RDNA a plain store to mapped memory can sit in the L2.
+/// A front stage's hand-off (the overlapped split's, STRATA_SPLIT_OVERLAP, and a pipelined window's): dst (mapped) = [a (na) |
+/// b (nb) | c (nc)], then the LAST block to finish raises *flag = 1 (mapped) after a system fence, so the next stage's GPU can
+/// start (wait_flag_ge(flag, 1)), or the host goes on, without a sync of this stage first.  `counter` is one device word, 0
+/// between calls (the last block resets it).  On RDNA a plain store to mapped memory can sit in the L2 until a system fence
+/// writes it back: the last block has one before the flag.  16 bytes a store where the counts and pointers allow it.
 /// `drop` (mapped, may be null): a test hook - nonzero leaves the flag down, as if the publish were lost.
 void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
                      uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop = nullptr);

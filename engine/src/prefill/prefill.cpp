@@ -1629,6 +1629,14 @@ struct Prefill::Impl {
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
     int64_t sel_batch = 256, max_blocks = 0;
+    // KV streaming: the cells `stage` holds, and whether they are a short read's own chunk only (stage_pages)
+    int64_t stage_cells = 0;
+    bool stage_chunk_only = false;
+    // ... and the residency maps' control words as a short read's groups left them (device; read once per run: kv_rec_read)
+    static constexpr int kKvRecMax = 1024;
+    int32_t* kv_rec = nullptr;            // [kKvRecMax][kKvCtlInts]
+    struct KvRec { int32_t layer = 0, rows = 0; };   // rows 0: the state before the layer's first group
+    std::vector<KvRec> kv_recs;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
@@ -1807,7 +1815,46 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
-void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
+
+// A batched read of up to this many tokens fetches only the cells its rows select, through the K/V slots, instead of copying the layer's
+// whole history.  Measured at 110K of fp16 history: 27 missed blocks a row; 300 rows read 22 % faster than with the copy, 1,000 rows slower
+// (as many blocks as the history has, and 67 groups a layer).
+constexpr int64_t kKvResolveRows = 512;
+std::atomic<int64_t> g_req_kv_end{0}, g_req_kv_rows{0};   // Prefill::set_request_kv
+
+/// Whether a short read of this session can resolve its cells: fp16 or int8 K/V streamed from RAM, one group of rows fits the slots.
+bool kv_resolvable(const core::QsaState& q0, const strata::kernels::QsaShapes& s) {
+#if defined(STRATA_NANO)
+    return false;   // (Nano's text announces no request here and has its own path)
+#endif
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded()) return false;
+#endif
+    return q0.kv_mode == 1 && !q0.kv_q4 && !q0.kv_hybrid && !stage_own() && q0.n_slots >= 1024 &&
+           strata::kernels::kv_resolve_group_rows(q0.n_slots, strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s), s) >= 1;
+}
+/// The cells the announced request's prompt reaches (all of the context when it is not known).
+int64_t request_cells(const core::QsaState& q0) {
+    const int64_t end = g_req_kv_end.load(std::memory_order_relaxed);
+    return end > 0 ? std::min(end, q0.max_cells) : q0.max_cells;
+}
+/// The row length of the selection's score table: the blocks of those cells, the tail block and one spare.
+int64_t select_blocks(const core::QsaState& q0, const strata::kernels::QsaShapes& s) {
+    return strata::kernels::qsa_score_blocks(request_cells(q0), s);
+}
+/// Whether the announced read is a short one, and the staging pool's pages for it: the chunk's own blocks (it can start and end inside
+/// one), else every block up to the prompt's end.
+bool request_resolves(const core::QsaState& q0, const strata::kernels::QsaShapes& s) {
+    const int64_t rows = g_req_kv_rows.load(std::memory_order_relaxed);
+    return rows > 0 && rows <= kKvResolveRows && kv_resolvable(q0, s);
+}
+int64_t stage_pages(const core::QsaState& q0, const strata::kernels::QsaShapes& s, int64_t T) {
+    if (stage_own()) return q0.n_pages;   // (its own allocation, not a loan's)
+    const int64_t all = std::min(q0.n_pages, (request_cells(q0) + s.page_size - 1) / s.page_size);
+    return request_resolves(q0, s) ? std::min(all, T / s.page_size + 2) : all;
+}
+
+void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s, int64_t T,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
@@ -1815,7 +1862,7 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    const size_t rows = (size_t) stage_pages(q0, s, T) * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
@@ -2589,6 +2636,26 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
 }
 }
 
+namespace {
+/// Whether Prefill::draft_kv runs the drafter's Q8_0 matrices through MMQ, and the scratch bytes one row of its batch takes (its buffers, there).
+bool draft_q8(int64_t n_embd, int64_t kv) {
+    static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v == nullptr || v[0] != '0'; }();
+    return !f16_only && mmq::built() && mmq::fits(8 /* GGML_TYPE_Q8_0 */, n_embd) && mmq::fits(8, kv);   // #420
+}
+uint64_t draft_row_bytes(const core::ModelGeometry& g, bool q8) {
+    const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
+    return 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
+           (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);   // (8 * hc: the row table twice, see its margin in draft_kv)
+}
+/// The attention half's part of the region for chunks of T tokens.  Its score table is the request's (select_blocks); the drafter's batch and the
+/// PLE block, which run in the idle region too, keep the room for a whole chunk of rows that the whole context's table gave them: the same batches.
+uint64_t attn_region_bytes(size_t T, int64_t cap, const core::ModelGeometry& g, const core::QsaState& q0, const strata::kernels::QsaShapes& s) {
+    const uint64_t now = qsa_set_bytes(T, cap, select_blocks(q0, s), 256, 32, s);
+    const uint64_t whole = qsa_set_bytes(T, cap, strata::kernels::qsa_score_blocks(q0.max_cells, s), 256, 32, s);
+    return std::max(now, std::min(whole, (uint64_t) (T + 63) * draft_row_bytes(g, draft_q8(g.n_embd, g.n_head_kv * g.head_dim))));
+}
+}
+
 // The first BF16 and the first FP16 GEMM of a process each pay a one-time library / code-object load in hipBLAS (1.2 s and
 // 1.0 s on an R9700, hipBLASLt 1.2.0: STRATA_COLD_TRACE), which the first prompt then carries (a 700-token prompt: 5.9 s,
 // 3.5 s of it these).  One tiny product of each type, on a handle and stream of its own, moves that cost out of the first
@@ -2874,6 +2941,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             ok = false;
         else
             m.owned.push_back(m.ident_table);
+        if (cudaMalloc((void**) &m.kv_rec, (size_t) Impl::kKvRecMax * strata::kernels::kKvCtlInts * 4) != cudaSuccess) ok = false;
+        else m.owned.push_back(m.kv_rec);
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -3037,14 +3106,14 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    m.max_blocks = select_blocks(ss.qsa_states[ss.qsa_primary()], s);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, m.tail_req);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
+        const uint64_t region = std::max({gdn_set_bytes(T), attn_region_bytes(T, m.cap, g, ss.qsa_states[ss.qsa_primary()], s),
+                                           moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
                                            hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         // No region: the sub-allocators below would each cudaMalloc their share (hundreds of MiB) on a card that has just
@@ -3164,7 +3233,11 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    take_stage(o, ss, s, (int64_t) T, m.stage, ok);
+    if (const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()]; q0.kv_mode == 1) {
+        m.stage_cells = stage_pages(q0, s, (int64_t) T) * s.page_size;
+        m.stage_chunk_only = !stage_own() && request_resolves(q0, s);
+    }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
@@ -3234,6 +3307,20 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     return true;
 }
 
+#if !defined(STRATA_NANO)
+void Prefill::set_request_kv(int64_t end, int64_t rows) {
+    g_req_kv_end.store(std::max<int64_t>(end, 0), std::memory_order_relaxed);
+    g_req_kv_rows.store(std::max<int64_t>(rows, 0), std::memory_order_relaxed);
+}
+bool Prefill::request_layout_ok() const {
+    const Impl& m = *impl_;
+    if (m.ss == nullptr || m.g == nullptr) return true;   // (no layout yet)
+    const core::QsaState& q0 = m.ss->qsa_states[m.ss->qsa_primary()];
+    const strata::kernels::QsaShapes s = core::qsa_shapes(*m.g);
+    if (m.max_blocks < select_blocks(q0, s)) return false;
+    return q0.kv_mode != 1 || (m.stage_cells >= stage_pages(q0, s, m.T) * s.page_size && (!m.stage_chunk_only || request_resolves(q0, s)));
+}
+#endif
 int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 int64_t Prefill::tail_room() const {
@@ -3332,10 +3419,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // P4-FALLBACK 11-11): the same tokens in 100 of 100 requests, prompt time 1.001 of MMQ's form, decode 0.993-1.000 by
     // class, acceptance 0.7447 against 0.7470.  STRATA_MTP_BATCH_F16=0: the Q8_1 x Q8_0 MMQ form (as the drafter's own
     // integer dot products, mmvq), kept until MMQ leaves the build.
-    static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v == nullptr || v[0] != '0'; }();
-    const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);   // #420
-    const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
-                             (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);   // (8 * hc: the row table twice, see its margin below)
+    const bool q8 = draft_q8(Nn, KV);
+    const uint64_t per_row = draft_row_bytes(g, q8);
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
@@ -4062,8 +4147,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), attn_region_bytes(T, cap, g, ss.qsa_states[ss.qsa_primary()], s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
@@ -4092,7 +4176,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f(T * N);
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    take_stage(o, ss, s, chunk, stage, ok);
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -4589,6 +4673,67 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
     } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
     KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
+    // A short read of a streamed session makes only the cells its rows select resident, in groups of rows whose blocks fit the slots, and
+    // attends through the slots as a decode window does; a longer one copies each layer's history into the staging pool.  The same cells,
+    // the same kernels on them: the same bits.  The first stage decides, for the whole read.
+    const core::QsaState& kv0 = ss.qsa_states[ss.qsa_primary()];
+    const bool kv_short_read = hand_in_ == nullptr ? std::max(n, g_req_kv_rows.load(std::memory_order_relaxed)) <= kKvResolveRows
+                                                   : kv_short_read_;   // (the announced read: the engine may run it in parts)
+    const bool kv_resolve = kv_short_read && kv_resolvable(kv0, s);
+    static const bool kv_rec_groups = std::getenv("STRATA_PREFILL_TIMING") != nullptr;   // every group's missed blocks, not only the layers' sums
+    m.kv_recs.clear();
+    // one residency map's control words into the record (a device copy on the prompt's stream); rows 0: before the layer's first group
+    auto kv_rec_put = [&](const core::QsaState& st, int64_t layer, int64_t rows) -> bool {
+        const size_t at = m.kv_recs.size();
+        if (cudaMemcpyAsync(m.kv_rec + at * strata::kernels::kKvCtlInts, st.map.ctl, strata::kernels::kKvCtlInts * 4, cudaMemcpyDeviceToDevice,
+                            m.cs) != cudaSuccess) {
+            err = std::string("prefill: the K/V slots' counters: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        m.kv_recs.push_back({(int32_t) layer, (int32_t) rows});
+        return true;
+    };
+    // reads the record: an overflow (a group with more blocks than slots: some rows attended without all their cells) ends the read
+    auto kv_rec_read = [&]() -> bool {
+        if (m.kv_recs.empty()) return true;
+        std::vector<int32_t> c(m.kv_recs.size() * strata::kernels::kKvCtlInts);
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaMemcpy(c.data(), m.kv_rec, c.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = std::string("prefill: the K/V slots' counters: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        uint64_t before = 0, look0 = 0, missed = 0, looked = 0;
+        int32_t over = 0;
+        std::string line;
+        for (size_t i = 0; i < m.kv_recs.size(); ++i) {
+            const int32_t* r = c.data() + i * strata::kernels::kKvCtlInts;
+            uint64_t miss = 0, look = 0;
+            std::memcpy(&miss, r + 4, 8);
+            std::memcpy(&look, r + 6, 8);
+            if (m.kv_recs[i].rows == 0) {
+                before = miss; look0 = look; over = r[3];
+                if (kv_rec_groups) line += (line.empty() ? "" : ";") + std::string(" layer ") + std::to_string(m.kv_recs[i].layer) + ":";
+                continue;
+            }
+            if (r[3] != over) {
+                err = "prefill: the K/V slots overflowed in layer " + std::to_string(m.kv_recs[i].layer) + " (a group of " +
+                      std::to_string(m.kv_recs[i].rows) + " rows)";
+                return false;
+            }
+            missed += miss - before; looked += look - look0;
+            if (kv_rec_groups) line += " " + std::to_string(miss - before);
+            before = miss; look0 = look;
+        }
+        if (kv_rec_groups)
+            std::fprintf(stderr, "strata prefill: K/V by selection, layers %lld..%lld: %lld tokens in groups of %lld rows, %llu of %llu blocks read from RAM "
+                                 "(%.1f MiB; the whole history is %.1f MiB); missed blocks by group:%s\n", (long long) LB, (long long) LE,
+                         (long long) n, (long long) m.kv_recs[1].rows, (unsigned long long) missed, (unsigned long long) looked,
+                         (double) missed * (double) strata::kernels::kv_block_bytes(s, core::qsa_kv_format(kv0)) / 1048576.0,
+                         (double) std::count_if(m.kv_recs.begin(), m.kv_recs.end(), [](const Impl::KvRec& r) { return r.rows == 0; }) *
+                             (double) (pos0 / s.page_size) * (double) strata::kernels::kv_block_bytes(s, core::qsa_kv_format(kv0)) / 1048576.0,
+                         line.c_str());
+        m.kv_recs.clear();
+        return true;
+    };
     int64_t kv_prefetches = 0;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
@@ -4734,6 +4879,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (m.fused_bufs && T < stream_all_min() && T > tail_room()) {
             err = "prefill: a chunk of " + std::to_string((long long) T) + " tokens below the stream floor does not fit the fused layout's tail of " +
                   std::to_string((long long) tail_room()) + " tokens";
+            return false;
+        }
+        // The layout must hold this read (the lend announces it: set_request_kv, request_layout_ok).  An error here, not a kernel writing past a buffer.
+        const int64_t kv_b0 = p0 / s.page_size, kv_b1 = (p0 + T + s.page_size - 1) / s.page_size;   // the chunk's K/V blocks
+        if ((p0 + T) / s.idx_block + 2 > m.max_blocks ||
+            (kv0.kv_mode == 1 && (kv_resolve ? (kv_b1 - kv_b0) * s.page_size > m.stage_cells
+                                             : m.stage_chunk_only || kv_b1 * s.page_size > m.stage_cells))) {
+            err = "prefill: the prompt buffers are laid out for " + std::to_string((long long) m.stage_cells) + " staged K/V cells" +
+                  (m.stage_chunk_only ? " of a short read" : "") + " and " + std::to_string((long long) m.max_blocks) +
+                  " blocks to select from, too few for tokens " + std::to_string((long long) p0) + ".." + std::to_string((long long) (p0 + T));
             return false;
         }
         // STRATA_KVA: this chunk is approximated in the layers at and after the split when its last position is
@@ -4963,9 +5118,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
 #ifdef STRATA_WITH_LOOP
-            if (!kv_prefetch || p0 <= 0 || loop_on) return true;
+            if (!kv_prefetch || p0 <= 0 || loop_on || kv_resolve) return true;
 #else
-            if (!kv_prefetch || p0 <= 0) return true;
+            if (!kv_prefetch || p0 <= 0 || kv_resolve) return true;
 #endif
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
@@ -5744,7 +5899,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+                    // A short read (kv_resolve): the pool holds the chunk's own blocks only, and of the history just the first
+                    // of them comes in, when the chunk starts inside it.
                     const bool staged = st.kv_mode == 1;
+                    const strata::kernels::KvHostPools stage = kv_resolve ? strata::kernels::kv_pool_from_block(m.stage, kv_b0, s) : m.stage;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -5753,7 +5911,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             kv_pending = -1;
-                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                        } else if (kv_resolve) strata::kernels::kv_stage_blocks_from_host(pools_of(stage, m.ident_table), st.host,
+                                                            core::qsa_kv_format(st), kv_b0, (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                        else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                             core::qsa_kv_format(st),
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(kPfQsa, cs);
@@ -5796,11 +5956,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else
                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
+                                      host_w, staged ? &stage : nullptr);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st), p0 / s.page_size,
-                                                                (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                            strata::kernels::kv_unstage_to_host(pools_of(stage, m.ident_table), st.host,
+                                                                core::qsa_kv_format(st), kv_b0, kv_b1, s, m.cs);
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (qsa_fuse_nr()) {
@@ -6031,8 +6190,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                       : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -6040,9 +6197,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    // rows [r0, r0 + nr) of the chunk through `pools`: the gated output in m.attn_h
+                    auto attend = [&](const strata::kernels::QsaAttnPools& pools, int64_t r0, int64_t nr) {
+                    const float* q = m.q + r0 * kQW;
+                    const int32_t* ids = m.sel_ids + r0 * m.cap;
+                    const int32_t* steps = m.steps_dev + r0 * strata::kernels::kStepCount;
+                    const float* Qf = m.Qf + r0 * kQFull;
+                    float* attn = m.attn + r0 * kQW;
+                    uint16_t* attn_h = m.attn_h + r0 * (ld_a > 0 ? ld_a : ZV);
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
-                                       strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
+                                       strata::kernels::qsa_prompt_attn_batch_gated(q, pools, ids, steps, m.cap, s, Qf,
+                                                                                    attn_h, ld_a > 0 ? ld_a : ZV, nr, m.cs);
                     {
                         static bool told = false;   // once: which of the two fusions this run took
                         if (!told) {
@@ -6054,24 +6219,43 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.attn, T, m.cs)))
+                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(q, pools, ids, steps, m.cap, s,
+                                                                                        attn, nr, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (!(strata::kernels::pattn_mode() != 0 &&
-                              strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
+                              strata::kernels::qsa_pattn_batch(q, pools, ids, steps, m.cap, s, m.attn_scratch,
                                                                (uint64_t) m.attn_batch *
                                                                    strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
-                                                               m.attn, T, m.cs)))
+                                                               attn, nr, m.cs)))
 #endif
-                        for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                            const int64_t nb = std::min(m.attn_batch, T - t0);
-                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
-                                                                   m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
+                        for (int64_t t0 = 0; t0 < nr; t0 += m.attn_batch) {
+                            const int64_t nb = std::min(m.attn_batch, nr - t0);
+                            strata::kernels::qsa_decode_attn_batch(q + t0 * kQW, pools, ids + t0 * m.cap,
+                                                                   steps + t0 * strata::kernels::kStepCount, m.cap,
+                                                                   s, m.attn_scratch, attn + t0 * kQW, nb, m.cs);
                         }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(attn, nr * kNHead, m.cs);
+                    if (!gated) gate_attn(attn, Qf, attn_h, nr, m.cs, ld_a);
+                    };
+                    if (!kv_resolve || !staged) attend(staged ? pools_of(m.stage, m.ident_table) : core::qsa_attn_pools(st), 0, T);
+                    else {
+                        if (st.n_slots != kv0.n_slots || st.map.n_slots != kv0.n_slots) { err = "prefill: the streamed layers differ in their K/V slots"; return false; }
+                        const int64_t kv_group = strata::kernels::kv_resolve_chunk_rows(kv0.n_slots, m.cap, T, kv_b1, s);
+                        const int64_t groups = (T + kv_group - 1) / kv_group;
+                        const size_t recs = kv_rec_groups ? (size_t) groups + 1 : 2;
+                        if (recs > (size_t) Impl::kKvRecMax) { err = "prefill: too many groups of rows for the K/V counters' record"; return false; }
+                        if (m.kv_recs.size() + recs > (size_t) Impl::kKvRecMax && !kv_rec_read()) return false;
+                        if (!kv_rec_put(st, l, 0)) return false;
+                        for (int64_t r0 = 0; r0 < T; r0 += kv_group) {
+                            const int64_t nr = std::min(kv_group, T - r0);
+                            strata::kernels::kv_stream_resolve(st.map, core::qsa_attn_pools(st), st.host, core::qsa_kv_format(st),
+                                                               m.sel_ids + r0 * m.cap, m.steps_dev + r0 * strata::kernels::kStepCount, nr,
+                                                               m.cap, s, m.cs);
+                            attend(core::qsa_attn_pools(st), r0, nr);
+                            if ((kv_rec_groups || r0 + nr == T) && !kv_rec_put(st, l, nr)) return false;
+                        }
+                    }
                     pt.mark(kPfQsa, cs);
-                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
@@ -8440,6 +8624,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->hand_pieces_ = hp;
             next_->single_chunk_ = single_chunk;
             next_->pipe_chunked_ = pipe_chunked;
+            next_->kv_short_read_ = kv_short_read;
 #ifdef STRATA_WITH_LOOP
             next_->loop_cd_in_thinking_ = chunk_think_before;
 #endif
@@ -8525,6 +8710,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             host_chunk_ms += ms_since(toc2);
         }
     }
+    if (!kv_rec_read()) return false;
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
 #ifdef STRATA_WITH_LOOP
@@ -8983,6 +9169,8 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why) {
         p->hand_ev_ = nullptr;
         p->hand_pieces_ = 0;
     }
+    for (Prefill* p = this; p != nullptr; p = p->next_)
+        if (p->impl_ && p->impl_->stage_chunk_only) { why = "the K/V staging pool holds a short read's own chunk only"; return 0; }
     int64_t cap = 0;
     for (int round = 0; round < 4; ++round) {
         bool same = true;
@@ -9087,6 +9275,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
     for (const Seg& sg : segs) n += sg.n;
+    for (const Seg& sg : segs) {   // the layout must hold every prompt's history (as run_impl's check)
+        const core::QsaState& q0 = m.ss->qsa_states[m.ss->qsa_primary()];
+        if ((sg.pos0 + sg.n) / (int64_t) core::qsa_shapes(g).idx_block + 2 > m.max_blocks ||
+            (q0.kv_mode == 1 && (m.stage_chunk_only || sg.pos0 + sg.n > m.stage_cells))) {
+            err = "prefill: the prompt buffers are laid out for " + std::to_string((long long) m.stage_cells) + " staged K/V cells and " +
+                  std::to_string((long long) m.max_blocks) + " blocks to select from, too few for a prompt that ends at " +
+                  std::to_string((long long) (sg.pos0 + sg.n));
+            return false;
+        }
+    }
     const int64_t pos0 = segs[0].pos0;   // (only the progress line's)
     const auto t_start = Clock::now();
     const cudaStream_t cs = (cudaStream_t) m.cs;

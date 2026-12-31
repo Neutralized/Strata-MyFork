@@ -10,7 +10,7 @@ from pathlib import Path
 
 # the C++ runtime's and the compiler's own names (type information, string literals, templates named _Upper as only the library may)
 RUNTIME = re.compile(r'"|\?\?_[CR]|\?\?\$_[A-Z]|\?_OptionsStorage@|__(real|xmm|ymm|zmm|hip|local_stdio)|_GUID|_CT|_TI|_Avx2WmemEnabledWeakValue|'
-                     r"(_scprintf|atomic_thread_fence|fprintf|printf|snprintf|sprintf_s|sscanf|swscanf)$")
+                     r"(_scprintf|atomic_(signal|thread)_fence|fprintf|printf|snprintf|sprintf_s|sscanf|swscanf)$")
 # a mangled C++ name: its own scopes end at the first @@ that a kind letter follows; what comes after are the types it takes
 SCOPE = re.compile(r"@@(?=[Y3QAIEMUSKC])")
 LIBRARY = re.compile(r"@(std|stdext|Concurrency)(@|$)")

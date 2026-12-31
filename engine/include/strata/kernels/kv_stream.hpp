@@ -134,6 +134,38 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 /// path's staging of one layer. Not capturable (DMA).
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream);
+/// The same for blocks [b0, b1) only.
+void kv_stage_blocks_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                               const QsaShapes& s, void* stream);
+
+/// A prompt chunk that resolves its cells (kv_stream_resolve) instead of staging the whole history needs a staging pool
+/// for its own cells only: these are `pool`'s pointers moved back by `b0` blocks, so that block b of the identity layout
+/// (every writer and mover above) lands at block b - b0 of the pool.  Only blocks [b0, b0 + the pool's blocks) may be
+/// touched through them.
+inline KvHostPools kv_pool_from_block(const KvHostPools& pool, int64_t b0, const QsaShapes& s) {
+    const uintptr_t cells = (uintptr_t) (b0 * s.n_head_kv * s.page_size);   // KV-head rows of head_dim values
+    auto back = [](auto* p, uintptr_t values) {
+        return p == nullptr ? p : reinterpret_cast<decltype(p)>(reinterpret_cast<uintptr_t>(p) - values * sizeof(*p));
+    };
+    KvHostPools r;   // fp16 and int8 (the formats a prompt chunk resolves)
+    r.k_pool = back(pool.k_pool, cells * (uintptr_t) s.head_dim);
+    r.v_pool = back(pool.v_pool, cells * (uintptr_t) s.head_dim);
+    r.k_q = back(pool.k_q, cells * (uintptr_t) s.head_dim);
+    r.v_q = back(pool.v_q, cells * (uintptr_t) s.head_dim);
+    r.k_scale = back(pool.k_scale, cells * (uintptr_t) (s.head_dim / 64));
+    r.v_scale = back(pool.v_scale, cells * (uintptr_t) (s.head_dim / 64));
+    return r;
+}
+/// The rows one kv_stream_resolve of a prompt chunk may name with `n_slots` slots: a row's selection of `cap` cells is
+/// whole blocks, one partial block and the tail block, at most cap / page_size + 2 blocks.  0: too few slots for a row.
+inline int64_t kv_resolve_group_rows(int64_t n_slots, int64_t cap, const QsaShapes& s) {
+    return n_slots / (cap / s.page_size + 2);
+}
+/// The same for a chunk of `rows` rows whose cells end inside the first `blocks` blocks: while those all fit the slots, one resolve can
+/// name every row.
+inline int64_t kv_resolve_chunk_rows(int64_t n_slots, int64_t cap, int64_t rows, int64_t blocks, const QsaShapes& s) {
+    return blocks <= n_slots ? rows : kv_resolve_group_rows(n_slots, cap, s);
+}
 
 /// #579 #613 (HIP A/B, STRATA_KV_HOST_DMA=1): the reverse of kv_stage_from_host for blocks [b0, b1) - the staging
 /// pool's blocks into the host copy, by DMA, so the prompt path's append need not write host memory from a kernel.
