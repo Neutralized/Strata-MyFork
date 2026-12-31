@@ -4979,46 +4979,32 @@ bool FileExpertSource::pin_cache_complement(
             std::string why, skip_why;
             size_t skipped = 0;
             bool stopped = false;
-#if defined(STRATA_NANO)
             // #7724 (from our NemoChonk fork): a collided slice stays registered, unused, until the next one is kept.  Held + kept
             // never exceed the cap: more page-locked memory crashes Windows (0x119)
             std::vector<strata::core::HeldPin> held;
             uint64_t kept_b = 0, held_b = 0;
             auto drop = [&] { strata::core::drop_held_pins(held); held_b = 0; };
-#endif
             split_reg = split_pin_register(split_slices, split_cap, [&](size_t k, uint64_t len) -> int {
-#if defined(STRATA_NANO)
                 if (held_b > 0 && kept_b + held_b + len > split_cap) drop();
-#endif
                 const uint8_t* a = nullptr;
                 bool alias_refused = false;
                 std::string w;
                 if (strata::core::register_alias_claimed((void*) (host + split_slices[k].first), len, split_pin_dev_id_, a,
-#if defined(STRATA_NANO)
                                                          split_claims, w, &alias_refused, &held)) {
-#else
-                                                         split_claims, w, &alias_refused)) {
-#endif
                     split_alias.push_back(a);
-#if defined(STRATA_NANO)
                     kept_b += len;
                     drop();
-#endif
                     return 0;
                 }
                 if (alias_refused) {   // #3431: that slice stays pageable, the next one takes its budget
-#if defined(STRATA_NANO)
                     held_b += len;
-#endif
                     if (skip_why.empty()) skip_why = w;
                     return 1;
                 }
                 why = w;
                 return 2;
             }, skipped, stopped, split_used);
-#if defined(STRATA_NANO)
             drop();
-#endif
             size_t spares = 0;
             for (const size_t k : split_reg) spares += k >= split_planned ? 1 : 0;
             uint64_t planned_bytes = 0;
