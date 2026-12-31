@@ -1,13 +1,16 @@
 // tests/cuda/draft_parity.cu - the MTP drafter's joined launches (draft_kernels.hpp, q8_products.hpp, q8_experts_row) on its real weights,
 // against the launches they stand for: the error of both against double precision, the same tokens, microseconds.
 //
-//   draft_parity <drafter's folder: dense.bin, dense.txt, experts.bin> <model.gguf> [parts: any of i(nputs) p(roducts) e(xperts) h(ead) t(oken)]
+//   draft_parity <drafter's folder: dense.bin, dense.txt, experts.bin> <model.gguf>
+//                [parts: any of i(nputs) p(roducts) a(ttention's inputs) r(eads) e(xperts) h(ead) t(oken)]
 //
 // The experts' part launches one kernel at a time: its address ranges are checked against the buffers before it starts, its ids and plan are
 // copied back and checked before the next one does.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dec_attention.hpp"
+#include "strata/kernels/dec_hc.hpp"
 #include "strata/kernels/draft_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -16,8 +19,10 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/q8_experts.hpp"
 #include "strata/kernels/q8_products.hpp"
+#include "strata/kernels/qsa.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -263,6 +268,201 @@ void products(const std::string& what, const std::vector<P>& parts, int n_in, in
     dfree(x); dfree(xq);
 }
 
+void same_line(const std::string& what, bool ok, double t_old, double t_new) {
+    if (!ok) ++g_fail;
+    std::printf("%-44s %-28s %6.1f -> %6.1f us\n", what.c_str(), ok ? "the same bits" : "FAIL, other bits", t_old, t_new);
+}
+
+// ---- the attention's inputs: norms, rotations, the append to the ring of the last cells and to the host's copy
+struct Kv {   // one side's K/V
+    uint16_t *k, *v, *hk, *hv, *dk, *dv;   // h: the host's copy for the CPU, d: its addresses for the card
+    size_t n, host;
+    Kv(const std::vector<uint16_t>& pool, size_t h) : n(pool.size()), host(h) {
+        k = upload(pool); v = upload(pool);
+        CK(cudaHostAlloc((void**) &hk, h * 2, cudaHostAllocMapped)); CK(cudaHostAlloc((void**) &hv, h * 2, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &dk, hk, 0)); CK(cudaHostGetDevicePointer((void**) &dv, hv, 0));
+        std::memset(hk, 0x5A, h * 2); std::memset(hv, 0x5A, h * 2);
+    }
+    void release() { dfree(k); dfree(v); CK(cudaFreeHost(hk)); CK(cudaFreeHost(hv)); }
+};
+void prepare(std::mt19937& rng) {
+    k::native_qsa_set_enabled(true); k::native_rope_set_enabled(true);
+    const auto sh = k::qsa_real_shapes();
+    const int NH = (int) sh.n_head, NKV = (int) sh.n_head_kv, HD = (int) sh.head_dim, PG = (int) sh.page_size, T = 8, KO = NKV * HD;
+    if (NH * 2 * HD != Q || KO != KV) { std::printf("not these attention widths\n"); return; }
+    const int slots = (32768 + 4 * T + 64) / PG, blocks = 10000, cells = blocks * PG;   // --mtp-window 32768
+    const size_t page = (size_t) NKV * PG * HD;
+    std::vector<uint16_t> pool((size_t) slots * page);
+    for (auto& e : pool) e = (uint16_t) ((rng() & 0x83ff) | ((12 + rng() % 4) << 10));   // fp16 of 0.125 .. 2, both signs
+    Kv a(pool, (size_t) blocks * page), b(pool, (size_t) blocks * page);
+    std::vector<int32_t> tb(blocks);
+    for (int i = 0; i < blocks; ++i) tb[i] = i % slots;   // the ring
+    auto* table = upload(tb);
+    const auto hq = hidden(rng, T * NH, 2 * HD), hk = hidden(rng, T * NKV, HD), hv = hidden(rng, T * NKV, HD);
+    auto *qf = upload(hq), *kc = upload(hk), *k1 = upload(hk), *vc = upload(hv), *q0 = dalloc<float>(NH * HD), *q1 = dalloc<float>(NH * HD);
+    auto *st = dalloc<int32_t>(T * k::kStepCount), *pos = dalloc<int32_t>(T * NH);
+    const float *qn = dev<float>("self_attn.q_norm.weight"), *kn = dev<float>("self_attn.k_norm.weight");
+    const auto scaling = k::rope_scaling();
+    const k::KvHostPools ha{a.dk, a.dv}, hb{b.dk, b.dv};
+    auto old_kv = [&](int n) {
+        k::native_qsa_rms_norm_weighted(kc, kn, kc, HD, n * NKV, EPS, s);
+        for (int t = 0; t < n; ++t) k::native_rope_apply(kc + (size_t) t * KO, kc + (size_t) t * KO, NKV, HD, 64, scaling, pos + t * NH, s);
+        k::kv_append_steps(a.k, a.v, table, st, k::kStepCount, kc, vc, KO, n, sh, s, &ha);
+    };
+    auto old_q = [&](int t) {
+        CK(cudaMemcpy2DAsync(q0, (size_t) HD * 4, qf, (size_t) HD * 8, (size_t) HD * 4, NH, cudaMemcpyDeviceToDevice, s));
+        k::native_qsa_rms_norm_weighted(q0, qn, q0, HD, NH, EPS, s);
+        k::native_rope_apply(q0, q0, NH, HD, 64, scaling, pos + t * NH, s);
+    };
+    auto joined = [&](bool q, bool kv, int n, int t, float eps) {
+        k::DecAttnPrepare p;
+        if (q) { p.q_full = qf; p.q_norm = qn; p.q = q1; }
+        if (kv) { p.k = k1; p.k_norm = kn; p.v = vc; p.k_pool = b.k; p.v_pool = b.v; p.page_table = table; p.host = hb; }
+        p.steps = st + t * k::kStepCount; p.max_cells = cells;
+        if (!k::dec_attn_prepare(p, n, eps, sh, scaling, s)) stop("prepare", "it does not take the drafter's form");
+    };
+    auto cell = [&](int p0) {   // the step rows of cells p0 .., as the drafter stages them; every address of the launches behind it
+        std::vector<int32_t> h((size_t) T * k::kStepCount), hp((size_t) T * NH);
+        for (int t = 0; t < T; ++t) {
+            const int c = p0 + t, i = t * k::kStepCount;
+            if (c < 0 || c >= cells) stop("attention", "a cell outside the K/V");
+            h[i] = c; h[i + 1] = c + 1; h[i + 2] = (c + 1) / 4; h[i + 3] = c + 1;
+            for (int j = 0; j < NH; ++j) hp[(size_t) t * NH + j] = c;
+            const int bl = c / PG;
+            if (bl >= blocks || tb[bl] < 0 || !inside(r(a.k + (size_t) tb[bl] * page, page)) || !inside(r(b.v + (size_t) tb[bl] * page, page)) || ((size_t) bl + 1) * page > a.host) stop("attention", "an address outside the K/V");
+        }
+        CK(cudaMemcpy(st, h.data(), h.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(pos, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice));
+    };
+    auto equal = [&](const auto* x, const auto* y, size_t n) { const auto u = down(x, n), v = down(y, n); return std::memcmp(u.data(), v.data(), n * sizeof(u[0])) == 0; };
+    auto stores = [&] { return equal(a.k, b.k, a.n) && equal(a.v, b.v, a.n) && std::memcmp(a.hk, b.hk, a.host * 2) == 0 && std::memcmp(a.hv, b.hv, a.host * 2) == 0; };
+    bool step1 = true, rows = true;
+    for (const int p0 : {0, 3, 1000, 8191, 32766, 32863, 39980}) {
+        cell(p0);   // a step: one token's query, key and value
+        old_kv(1); old_q(0); joined(true, true, 1, 0, EPS);
+        step1 = step1 && equal(q0, q1, NH * HD) && stores();
+        for (int n = 2; n <= T; ++n) {   // a round: n tokens' keys and values, then the query of one of them
+            cell(p0);
+            old_kv(n); joined(false, true, n, 0, EPS);
+            old_q(n - 2); joined(true, false, 1, n - 2, EPS);
+            rows = rows && equal(q0, q1, NH * HD) && stores();
+        }
+    }
+    check(down(k1, hk.size()) == hk, "attention: the products were changed");
+    cell(1000); old_q(0); joined(true, false, 1, 0, 1e-2f);   // the control
+    check(!equal(q0, q1, NH * HD), "attention: the control was not seen");
+    check(guard(b.k, b.n) && guard(b.v, b.n) && guard(q1, NH * HD), "attention: written past the end");
+    cell(1000);
+    same_line("norms, rotations, append (6 -> 1 launches)", step1, us([&] { old_kv(1); old_q(0); }), us([&] { joined(true, true, 1, 0, EPS); }));
+    for (const int n : {2, 5}) same_line("  a round of " + std::to_string(n) + " tokens (" + std::to_string(5 + n) + " -> 2)", rows, us([&] { old_kv(n); old_q(1); }), us([&] { joined(false, true, n, 0, EPS); joined(true, false, 1, 1, EPS); }));
+    CK(cudaStreamSynchronize(s));
+    a.release(); b.release();
+}
+
+// ---- the three hyper-connection reads, each in the form the drafter asks for
+struct Off { double d = 0, r = 0; void add(const std::vector<float>& o, const std::vector<double>& ref) { for (size_t i = 0; i < ref.size(); ++i) { d += (o[i] - ref[i]) * (o[i] - ref[i]); r += ref[i] * ref[i]; } } double rel() const { return std::sqrt(d / r); } };
+void reads(std::mt19937& rng) {
+    constexpr int D = HC * N, T = 8, SETS = 12;   // 12 x 8 tokens: 384 injections, enough for their error's mean
+    auto *R = dalloc<float>(T * D), *bo = dalloc<float>(T * N), *inj = dalloc<float>(T * HC), *mix = dalloc<float>(T * N), *io = dalloc<float>(T * HC), *lo = dalloc<float>(T * LR), *rs = dalloc<float>(T * HC),
+         *xn = dalloc<float>(T * D);
+    struct Form { const char *what, *name; bool inject, write; };
+    for (const Form& f : {Form{"read of the attention", "attn_hyper_connection", true, false}, Form{"read of the experts, with a write", "mlp_hyper_connection", true, true},
+                          Form{"last read, with a write, no injection", "hyper_connection_mixer", false, true}}) {
+        const std::string nm(f.name), wn = nm + ".hc_norm.weight", wd = nm + ".input_mix_weight_down.weight", wu = nm + ".input_mix_weight_up.weight", wi = nm + ".block_inject_weight.weight";
+        if (g_t.at(wd).bytes != (size_t) LR * D * 2 || g_t.at(wu).bytes != (size_t) LR * D * 2 || g_t.at(wn).bytes != (size_t) D * 4 || (f.inject && g_t.at(wi).bytes != (size_t) HC * D * 2)) stop(f.what, "a weight of another size");
+        k::FusedGrArgs x[T];
+        for (int t = 0; t < T; ++t) {
+            x[t].R = x[t].R_out = R + (size_t) t * D; x[t].apply = f.write;   // in place, as the drafter's
+            if (f.write) { x[t].bo_prev = bo + (size_t) t * N; x[t].inj_prev = inj + t * HC; }
+            x[t].w_norm = dev<float>(wn.c_str()); x[t].w_down = dev<uint16_t>(wd.c_str()); x[t].w_up = dev<uint16_t>(wu.c_str());
+            if (f.inject) x[t].w_inject = dev<uint16_t>(wi.c_str());
+            x[t].eps = EPS; x[t].lo = lo + (size_t) t * LR; x[t].rs = rs + t * HC; x[t].inject_out = io + t * HC; x[t].mixed = mix + (size_t) t * N;
+        }
+        const float* hn = (const float*) host(wn.c_str());
+        const auto *hd = (const uint16_t*) host(wd.c_str()), *hu = (const uint16_t*) host(wu.c_str()), *hw = f.inject ? (const uint16_t*) host(wi.c_str()) : nullptr;
+        std::vector<float> fd((size_t) LR * D), fu((size_t) LR * D), hr, hb, hi;
+        for (size_t i = 0; i < fd.size(); ++i) { fd[i] = (float) bf(hd[i]); fu[i] = (float) bf(hu[i]); }
+        auto fill = [&] {
+            CK(cudaMemcpy(R, hr.data(), hr.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemsetAsync(io, 0xff, T * HC * 4, s)); CK(cudaStreamSynchronize(s));
+        };
+        auto fresh = [&](int first, int n) { if (!k::dec_hc_read(x + first, n, xn, s)) stop(f.what, "not launched"); };
+        struct Got { std::vector<float> m, i, r; };
+        auto got = [&] { return Got{down(mix, T * N), down(io, T * HC), down(R, T * D)}; };
+        const auto raw = [](const std::vector<float>& v) { const auto* p = (const uint8_t*) v.data(); return std::vector<uint8_t>(p, p + v.size() * 4); };
+        Off e[2][3], wrong;
+        for (int set = 0; set < SETS; ++set) {
+            hr = hidden(rng, T * HC, N); hb = hidden(rng, T, N); hi = hidden(rng, 1, T * HC);
+            CK(cudaMemcpy(bo, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(inj, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<double> rm, ri, rr;   // doubles: the mix, the injections, the streams
+            for (int t = 0; t < T; ++t) {
+                std::vector<double> v(D), l(LR);
+                for (int c = 0; c < HC; ++c) {
+                    const double gw = f.write ? 2 / (1 + std::exp(-(double) hi[(size_t) t * HC + c] / HC)) : 0;
+                    double q = 0;
+                    for (int i = 0; i < N; ++i) { const double y = hr[(size_t) t * D + c * N + i] + gw * hb[(size_t) t * N + i]; rr.push_back(y); q += y * y; v[(size_t) c * N + i] = y; }
+                    q = 1 / std::sqrt(q / N + EPS);
+                    for (int i = 0; i < N; ++i) v[(size_t) c * N + i] *= q * hn[(size_t) c * N + i];
+                }
+                for (int j = 0; j < LR; ++j) { double y = 0; for (int i = 0; i < D; ++i) y += fd[(size_t) j * D + i] * v[i]; y /= HC; l[j] = y / (1 + std::exp(-y)); }
+                if (f.inject) for (int c = 0; c < HC; ++c) { double y = 0; for (int i = 0; i < D; ++i) y += bf(hw[(size_t) c * D + i]) * v[i]; ri.push_back(y); }
+                for (int i = 0; i < N; ++i) {
+                    double m = 0;
+                    for (int c = 0; c < HC; ++c) { double y = 0; for (int j = 0; j < LR; ++j) y += fu[((size_t) c * N + i) * LR + j] * l[j]; m += v[(size_t) c * N + i] / (1 + std::exp(-y)); }
+                    rm.push_back(m / HC);
+                }
+            }
+            fill(); k::fused_gr_read_multi(x, T, xn, s);
+            const Got a = got();
+            fill(); fresh(0, T);
+            const Got b = got();
+            e[0][0].add(a.m, rm); e[0][1].add(a.r, rr); e[1][0].add(b.m, rm); e[1][1].add(b.r, rr);
+            if (f.inject) { e[0][2].add(a.i, ri); e[1][2].add(b.i, ri); }
+            else for (uint8_t y : raw(b.i)) if (y != 0xff) { check(false, "reads: an injection was written"); break; }
+            auto w = b.m;   // the control: each value in its neighbour's place
+            std::rotate(w.begin(), w.begin() + 1, w.end());
+            wrong.add(w, rm);
+            if (set == 0) for (int n = 1; n < T; ++n) {   // the same rows in launches of n tokens
+                fill();
+                for (int t = 0; t < T; t += n) fresh(t, std::min(n, T - t));
+                const Got c = got();
+                if (raw(c.m) != raw(b.m) || raw(c.i) != raw(b.i) || raw(c.r) != raw(b.r)) { check(false, "reads: the bits depend on the launch"); break; }
+            }
+        }
+        check(wrong.rel() > 1e-2, "reads: the control was not seen");
+        check(guard(mix, T * N) && guard(R, T * D) && guard(io, T * HC) && guard(xn, T * D), "reads: written past the end");
+        std::printf("%-44s error: mix %.2e -> %.2e, streams %.2e -> %.2e", f.what, e[0][0].rel(), e[1][0].rel(), e[0][1].rel(), e[1][1].rel());
+        if (f.inject) std::printf(", injections %.2e -> %.2e", e[0][2].rel(), e[1][2].rel());
+        std::printf("\n  us:");
+        for (int n : {1, 2, 5, 6, 7, 8}) {
+            fill();
+            const double t0 = us([&] { k::fused_gr_read_multi(x, n, xn, s); });
+            fill();
+            std::printf("  T%d %.1f -> %.1f", n, t0, us([&] { fresh(0, n); }));
+        }
+        std::printf("\n");
+        for (int i = 0; i < (f.inject ? 3 : 2); ++i) check(e[1][i].rel() < 1e-6 && e[1][i].rel() <= e[0][i].rel() * 1.01, "reads: the error grew");
+    }
+    {   // the engine's way to it: the start check of the card, then fused_gr_read_multi
+#ifdef _WIN32
+        _putenv_s("STRATA_HC_SPLIT", "");
+#endif
+        k::fused_gr_check();
+        CK(cudaGetLastError());
+        k::FusedGrArgs x;   // the last read, on the rows that are there
+        x.R = R; x.R_out = R + D; x.apply = true; x.bo_prev = bo; x.inj_prev = inj; x.eps = EPS; x.lo = lo; x.rs = rs; x.inject_out = io; x.mixed = mix;
+        x.w_norm = dev<float>("hyper_connection_mixer.hc_norm.weight"); x.w_down = dev<uint16_t>("hyper_connection_mixer.input_mix_weight_down.weight");
+        x.w_up = dev<uint16_t>("hyper_connection_mixer.input_mix_weight_up.weight");
+        k::fused_gr_read_multi(&x, 1, xn, s);
+        const auto a = down(mix, N);
+        if (!k::dec_hc_read(&x, 1, xn, s)) stop("the last read", "not launched");
+        const bool same = down(mix, N) == a;
+        std::printf("%-44s %s\n", "fused_gr_read_multi after the start check", same ? "runs dec_hc_read (the same bits)" : "runs another read   FAIL");
+        check(same, "reads: the start check chose another read");
+    }
+    for (float* p : {R, bo, inj, mix, io, lo, rs, xn}) dfree(p);
+}
+
 // ---- router, experts, shared expert, their sum, the write and the last read, one launch at a time
 struct Arm { std::vector<std::string> names; std::map<std::string, std::vector<double>> t; };
 // the ranges a launch reads and writes; the launch alone on the card, its time by the card's own clock; what must hold before the next one
@@ -500,8 +700,12 @@ std::vector<uint8_t> file(const std::string& p) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef _WIN32   // what the engine sets on these cards (arch_defaults.cpp), and the hyper-connection read before dec_hc_read
+    _putenv_s("STRATA_MMVF_ROWS", "1"); _putenv_s("STRATA_TSUM", "1"); _putenv_s("STRATA_SMALL_UNR", "3");
+    _putenv_s("STRATA_ATTN_LANECELL", "1"); _putenv_s("STRATA_ATTN_MERGE_V2", "1"); _putenv_s("STRATA_HC_SPLIT", "2");
+#endif
     if (argc < 3) { std::printf("draft_parity <drafter's folder> <model.gguf> [parts]\n"); return 1; }
-    const std::string parts = argc > 3 ? argv[3] : "ipeht";
+    const std::string parts = argc > 3 ? argv[3] : "ipareht";
     auto want = [&](char c) { return parts.find(c) != std::string::npos; };
     const std::string dir = argv[1];
     if (!k::draft_kernels_ok(N, G.hc, K)) { std::printf("not this shape\n"); return 0; }
@@ -528,6 +732,8 @@ int main(int argc, char** argv) {
     products("Q of one token", {P1("self_attn.q_proj.weight", N, Q, 1)}, N, 1, rng);
     products("the attention's output", {P1("self_attn.o_proj.weight", O, N, 1)}, O, 1, rng);
     }
+    if (want('a')) prepare(rng);
+    if (want('r')) reads(rng);
     if (want('e')) {
         const auto hexp = file(dir + "/experts.bin");
         if (hexp.size() != (size_t) NX * k::native_expert_layout(8, 8, N, F).bytes) { std::printf("experts.bin has another size\n"); return 1; }
