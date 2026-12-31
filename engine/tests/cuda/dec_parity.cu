@@ -129,13 +129,23 @@ int main(int argc, char** argv) {
     const std::string part = argc > 1 ? argv[1] : "";
     ck(cudaStreamCreateWithFlags(&g_st, cudaStreamNonBlocking), "stream");
     if (part.empty() || part == "products") products();
-    if (part.empty() || part == "shared") shared_expert_checks();
-    if (part.empty() || part == "recurrent") { recurrent_checks(); recurrent_block_time(); }
+    constexpr int kSets = 64;
+    for (int set = 0; set < kSets; ++set) {
+        g_times = set == 0;
+        if (part.empty() || part == "shared") shared_expert_checks();
+        if (part.empty() || part == "recurrent") recurrent_checks();
+    }
+    g_times = true;
+    if (part.empty() || part == "recurrent") recurrent_block_time();
+    line_verdicts();
     if (part.empty() || part == "prepare") prepare_checks();
     if (part.empty() || part == "selection") selection_checks();
     if (part.empty() || part == "attend") attend_checks();
-    if (part.empty() || part == "hc") hc_checks();
+    if (part.empty() || part == "hc")
+        for (int set = 0; set < 32; ++set) { g_times = set == 0; hc_checks(); }
+    g_times = true;
     if (part.empty() || part == "head") head_checks();
+    line_verdicts();
     ck(cudaStreamDestroy(g_st), "destroy");
     std::printf("dec_parity: %s\n", g_fail == 0 ? "all passed" : "FAILED");
     return g_fail == 0 ? 0 : 1;

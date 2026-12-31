@@ -98,6 +98,29 @@ inline size_t differ(const std::vector<T>& a, const std::vector<T>& b, size_t n)
     return c;
 }
 
+// The error's largest values are 10 to 40 times its rms, so one set of data is decided by a few of them (the shared expert: -3 %, 0 % and +12 % on
+// three sets).  The checks run over many sets and the errors are compared over all of them.
+struct Lines { double a = 0, b = 0, ma = 0, mb = 0, slack = 1, r = 0, r2 = 0; int n = 0, closer = 0; };
+inline std::vector<std::pair<std::string, Lines>> g_lines;
+inline void line(const char* what, const Err& a, const Err& b, double slack = 1.01) {
+    auto it = std::find_if(g_lines.begin(), g_lines.end(), [&](const auto& l) { return l.first == what; });
+    if (it == g_lines.end()) { g_lines.push_back({what, {}}); it = g_lines.end() - 1; }
+    Lines& l = it->second;
+    const double r = b.rms / a.rms - 1;
+    l.a += a.rms * a.rms; l.b += b.rms * b.rms; l.ma = std::max(l.ma, a.max); l.mb = std::max(l.mb, b.max); l.slack = slack;
+    l.r += r; l.r2 += r * r; ++l.n; l.closer += b.rms < a.rms;
+}
+/// what the errors of all sets so far say
+inline void line_verdicts() {
+    for (const auto& [what, l] : g_lines) {
+        const double a = std::sqrt(l.a / l.n), b = std::sqrt(l.b / l.n), m = l.r / l.n, se = l.n > 1 ? std::sqrt(std::max(0.0, l.r2 / l.n - m * m) / (l.n - 1)) : 0;
+        std::printf("%-22s error against doubles, %d sets: old rms %.3e max %.2e | new rms %.3e max %.2e | %+.1f %%, a set %+.1f +- %.1f %%, closer in %d\n", what.c_str(), l.n, a, l.ma, b, l.mb,
+                    100 * (b / a - 1), 100 * m, 100 * se, l.closer);
+        if (b > a * l.slack) fail(what + ": the error grew");
+    }
+    g_lines.clear();
+}
+
 /// f recorded once and replayed, as a decode window is
 inline void replay(const std::function<void()>& f) {
     cudaGraph_t g; cudaGraphExec_t x;
@@ -111,7 +134,9 @@ inline void replay(const std::function<void()>& f) {
 }
 
 /// microseconds of f(i), n of them in one recorded graph; the smallest of 5 replays (the first one warms up)
+inline bool g_times = true;   // off in the further data sets
 inline double micros(int n, const std::function<void(int)>& f) {
+    if (!g_times) return 0;
     cudaGraph_t g; cudaGraphExec_t x;
     ck(cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal), "begin capture");
     for (int i = 0; i < n; ++i) f(i);

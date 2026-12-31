@@ -29,10 +29,6 @@ void product_ref(const std::vector<uint16_t>& w, const std::vector<double>& x, i
         }
 }
 double sig(double v) { return 1.0 / (1.0 + std::exp(-v)); }
-void line(const char* what, const Err& a, const Err& b, double slack = 1.01) {
-    std::printf("%-22s error against doubles: old rms %.3e max %.2e | new rms %.3e max %.2e\n", what, a.rms, a.max, b.rms, b.max);
-    if (b.rms > a.rms * slack) fail(std::string(what) + ": the error grew");
-}
 }  // namespace
 
 void shared_expert_checks() {
