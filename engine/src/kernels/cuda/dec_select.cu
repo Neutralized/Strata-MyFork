@@ -3,7 +3,7 @@
 // Scores: a wave takes one key block (512 bytes, 16 a lane) at a time and keeps the window's query heads in registers; the next block is
 // loaded before the present one is multiplied.  The up to 32 products of a block are reduced together (tsum), a head's sum has the bits of a
 // shuffle reduction of its own.
-// Top-k: a block of 1,024 threads holds a query's keys in registers, a thread 4 .. 68 consecutive ones.  The threshold is found by histograms
+// Top-k: a block of 1,024 threads holds a query's keys, a thread 4 .. 68 consecutive ones (in scratch memory).  The threshold is found by histograms
 // over the range the candidates still span: the first one spreads over the scores' own range, each next one divides the chosen bin by 256.
 #include "strata/kernels/dec_select.hpp"
 #include "strata/core/geometry.hpp"

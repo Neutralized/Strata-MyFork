@@ -28,6 +28,8 @@ constexpr int N = kShape ? (int) G.n_embd : 2048, HC = 4, LR = kShape ? (int) G.
 constexpr int H = N / 2, PR = LR + HC, HALVES = 2 * HC;   // rows with a partial sum; half streams
 constexpr int DT = 256, DW = DT / 32, RW = 2, HQ = H / 256;   // down: 8 waves of 2 rows, a wave HQ x 256 weights of a row
 constexpr int UT = 512, UC = 32, LU = LR / 32;                // up: 4 lanes a row, a lane LU x 8 weights
+constexpr int WIDEST = 6;                                     // tokens of one pair of launches
+static_assert(kFusedGrMaxT <= 2 * WIDEST);
 
 struct HcArgs {
     FusedGrArgs a[kFusedGrMaxT];
@@ -184,27 +186,30 @@ void launch(const HcArgs& m, bool q8, cudaStream_t st, unsigned long long* stamp
 
 bool dec_hc_read(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, unsigned long long* stamps, int at) {
     if (!kShape || n_tok < 1 || n_tok > kFusedGrMaxT || scratch == nullptr) return false;
-    HcArgs m;
     bool q8 = true;
     for (int t = 0; t < n_tok; ++t) {
         const FusedGrArgs& x = a[t];
         if (!x.w_down || !x.w_up || x.s_down || x.s_up || (x.apply && !x.R_out)) return false;
-        m.a[t] = x;
         q8 = q8 && x.q8_mixed != nullptr;
     }
-    m.part = scratch;
-    m.sq = scratch + (size_t) n_tok * HALVES * PR;
     static_assert(HALVES * PR + HALVES <= HC * N, "a token's partial sums fit its part of the scratch");
     const cudaStream_t st = (cudaStream_t) stream;
-    switch (n_tok) {
-        case 1: launch<1>(m, q8, st, stamps, at); break;
-        case 2: launch<2>(m, q8, st, stamps, at); break;
-        case 3: launch<3>(m, q8, st, stamps, at); break;
-        case 4: launch<4>(m, q8, st, stamps, at); break;
-        case 5: launch<5>(m, q8, st, stamps, at); break;
-        case 6: launch<6>(m, q8, st, stamps, at); break;
-        case 7: launch<7>(m, q8, st, stamps, at); break;
-        default: launch<8>(m, q8, st, stamps, at); break;
+    // 7 and 8 tokens go in two halves: together their values do not fit the registers, and scratch memory costs more than the two launches
+    for (int first = 0, n; first < n_tok; first += n) {
+        n = n_tok <= WIDEST ? n_tok : first == 0 ? (n_tok + 1) / 2 : n_tok - first;
+        HcArgs m;
+        for (int t = 0; t < n; ++t) m.a[t] = a[first + t];
+        m.part = scratch;
+        m.sq = scratch + (size_t) n * HALVES * PR;
+        unsigned long long* const at_first = first == 0 ? stamps : nullptr;
+        switch (n) {
+            case 1: launch<1>(m, q8, st, at_first, at); break;
+            case 2: launch<2>(m, q8, st, at_first, at); break;
+            case 3: launch<3>(m, q8, st, at_first, at); break;
+            case 4: launch<4>(m, q8, st, at_first, at); break;
+            case 5: launch<5>(m, q8, st, at_first, at); break;
+            default: launch<6>(m, q8, st, at_first, at); break;
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "dec_hc_read: %s\n", cudaGetErrorString(e)); std::exit(1); }
