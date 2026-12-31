@@ -23,6 +23,9 @@ __global__ void before_scale(float4* __restrict__ out4, const float* __restrict_
     }
 }
 }  // namespace
+void before_scale_rows(float* out, const float* g, int n_embd, int n_tok, void* stream) {
+    before_scale<<<dim3((unsigned) ((n_embd / 4 + 127) / 128), (unsigned) n_tok), 128, 0, (cudaStream_t) stream>>>(reinterpret_cast<float4*>(out), g, n_embd / 4);
+}
 void before_shared(int n_tok, const float* x, const uint16_t* wg, const uint16_t* wu, const uint16_t* wd, const uint16_t* wi, float* gate, float* up, float* g,
                    float* out, int n_embd, int n_ff, void* stream) {
     const cudaStream_t cs = (cudaStream_t) stream;

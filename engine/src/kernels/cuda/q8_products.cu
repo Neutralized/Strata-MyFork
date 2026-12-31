@@ -168,6 +168,83 @@ void launch_side(const Q8Part* parts, int n, cudaStream_t s) {
     });
 }
 
+constexpr int GC = 2, GR = 2;   // q8_gated: hidden columns a wave of the first launch, output rows a half wave of the second
+/// Blocks [0, gridDim.x - 1): GC hidden columns a wave, their gate and up rows together.  The last block: the scalar gates, a wave a token.
+template <int IN, int T>
+__global__ void __launch_bounds__(WAVES * 32) q8_gated_in_kernel(const Q8Gated a, int n_ff) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    if (blockIdx.x + 1 == gridDim.x) {
+        const auto w = lanes::global_mem(a.scalar);
+        for (int t = wave; t < T; t += WAVES) {
+            const auto x = lanes::global_mem(a.x + (size_t) t * IN * 32);
+            constexpr int NW = IN % 5 == 0 ? 5 : 4, SH = lanes::tshift<8>();   // dec_products' order for a row, bit for bit: the sums of its NW waves, here in one
+            static_assert(IN / 8 % NW == 0);
+            float p[8] = {};
+#pragma unroll
+            for (int i = 0; i < IN / 8; ++i) {
+                const int at = (i * 32 + lane) * 8;
+                const auto b = dec::load<dec::U32x4>(w + at);
+                p[i % NW] += dec::dot4(b.x, b.y, dec::load<dec::F32x4>(x + at)) + dec::dot4(b.z, b.w, dec::load<dec::F32x4>(x + at + 4));
+            }
+            const float mine = lanes::tsum<8>(p, lane);
+            auto part = [&](int j) { return lanes::lane_read(mine, j << SH); };
+            float s = part(0) + part(1);
+            s += part(2) + part(3);
+            if (NW == 5) s += part(4);
+            if (lane == 0) lanes::global_mem(a.s)[t] = s;
+        }
+        return;
+    }
+    constexpr int C = GC, P = lanes::pow2_ceil(T * 2 * C), SH = lanes::tshift<P>();
+    const int c0 = (int) (blockIdx.x * WAVES + wave) * C;
+    Weights rows[2 * C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const size_t at = (size_t) (c0 + c) * (IN * BLOCK) + (lane >> 2) * BLOCK;
+        rows[c] = (Weights) a.gate + at;
+        rows[C + c] = (Weights) a.up + at;
+    }
+    float acc[T * 2 * C] = {}, v[P] = {};
+    add_side<IN, 32, 2, T, 2 * C>(rows, a.x, IN * 32, lane, acc);
+    // a sum's half of the wave: 0 the gate's, 1 the up's, so that one more exchange brings the pair together
+#pragma unroll
+    for (int j = 0; j < T * C; ++j) {
+        v[j] = acc[j / C * 2 * C + j % C];
+        v[P / 2 + j] = acc[j / C * 2 * C + C + j % C];
+    }
+    const float mine = lanes::tsum<P>(v, lane), up = lanes::lane_xor<16>(mine);
+    const int j = lane >> SH;
+    if (lane < 16 && (lane & ((1 << SH) - 1)) == 0 && j < T * C) lanes::global_mem(a.h)[(size_t) (j / C) * n_ff + c0 + j % C] = mine / (1.0f + __expf(-mine)) * up;
+}
+/// GR output rows a half wave, all their weights in flight
+template <int FF, int T>
+__global__ void __launch_bounds__(WAVES * 32) q8_gated_out_kernel(const Q8Gated a, int n_in) {
+    constexpr int R = GR, P = lanes::pow2_ceil(T * R), SH = lanes::tshift<P, 16>();
+    static_assert(P <= 16);
+    const int lane = threadIdx.x & 15, r0 = (int) (blockIdx.x * WAVES * 2 + (threadIdx.x >> 4)) * R;
+    Weights rows[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) rows[r] = (Weights) a.down + (size_t) (r0 + r) * (FF * BLOCK) + (lane >> 2) * BLOCK;
+    float acc[T * R] = {}, v[P] = {};
+    add_side<FF, 16, FF / 4, T, R>(rows, a.h, FF * 32, lane, acc);
+#pragma unroll
+    for (int j = 0; j < T * R; ++j) v[j] = acc[j];
+    const float s = lanes::tsum<P, 8>(v, lane);
+    const int j = lane >> SH;
+    if ((lane & ((1 << SH) - 1)) == 0 && j < T * R) lanes::global_mem(a.out)[(size_t) (j / R) * n_in + r0 + j % R] = s * dec::sigmoid(lanes::global_mem(a.s)[j / R]);
+}
+template <int IN, int FF>
+void launch_gated(const Q8Gated& g, int T, cudaStream_t s) {
+    constexpr int n_in = IN * 32, n_ff = FF * 32;
+    static_assert(n_ff % (WAVES * GC) == 0 && n_in % (WAVES * 2 * GR) == 0);
+    in_eights(T, [&](int t, auto count) {
+        constexpr int M = decltype(count)::value;
+        Q8Gated a = g;
+        a.x += (size_t) t * n_in; a.h += (size_t) t * n_ff; a.s += t; a.out += (size_t) t * n_in;
+        q8_gated_in_kernel<IN, M><<<n_ff / (WAVES * GC) + 1, WAVES * 32, 0, s>>>(a, n_ff);
+        q8_gated_out_kernel<FF, M><<<n_in / (WAVES * 2 * GR), WAVES * 32, 0, s>>>(a, n_in);
+    });
+}
 #endif
 }  // namespace
 
@@ -197,8 +274,22 @@ void q8_products(const Q8Part* parts, int n, int64_t n_in, void* stream) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("q8_products launch: ") + cudaGetErrorString(e));
 }
+bool q8_gated_ok(int64_t n_in, int64_t n_ff) noexcept { return STRATA_DEC_AMD && ((n_in == 2560 && n_ff == 640) || (n_in == 2048 && n_ff == 512)); }
+void q8_gated(const Q8Gated& a, int64_t n_in, int64_t n_ff, int T, void* stream) {
+    if (!q8_gated_ok(n_in, n_ff) || T < 1 || !a.gate || !a.up || !a.down || !a.scalar || !a.x || !a.h || !a.s || !a.out || (((uintptr_t) a.x | (uintptr_t) a.h) & 15u) != 0 ||
+        ((uintptr_t) a.scalar & 3u) != 0)
+        throw std::invalid_argument("q8_gated: invalid arguments");
+#if STRATA_DEC_AMD
+    if (n_in == 2560) launch_gated<80, 20>(a, T, (cudaStream_t) stream);
+    else launch_gated<64, 16>(a, T, (cudaStream_t) stream);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("q8_gated launch: ") + cudaGetErrorString(e));
+#endif
+}
 #else
 bool q8_products_ok(int64_t) noexcept { return false; }
 void q8_products(const Q8Part*, int, int64_t, void*) { throw std::runtime_error("q8_products: not in this build"); }
+bool q8_gated_ok(int64_t, int64_t) noexcept { return false; }
+void q8_gated(const Q8Gated&, int64_t, int64_t, int, void*) { throw std::runtime_error("q8_gated: not in this build"); }
 #endif
 }  // namespace strata::kernels

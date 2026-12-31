@@ -8,10 +8,14 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/q8_products.hpp"
+#include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 namespace k = strata::kernels;
 using namespace dt;
+namespace strata::kernels {   // dec_before.cu
+void before_scale_rows(float* out, const float* g, int n_embd, int n_tok, void* stream);
+}
 
 namespace {
 constexpr auto& G = strata::core::kCompiledGeometry;
@@ -184,8 +188,93 @@ void recurrent_q8_time() {
     for (const Buf<float>* b : {&qkv, &h, &z, &y, &bo, &gate, &beta}) b->guards("recurrent block");
     xq.guards("recurrent block");
 }
+/// the shared expert: 6 launches with int8 activations (the read before it writes the first image) against 2
+void shared(int sets) {
+    const int F = (int) G.n_ff, T = 8;
+    const size_t RI = (size_t) N / 32 * 34, RD = (size_t) F / 32 * 34;
+    k::shared_expert_set_native_bf16(true);   // else the scalar gate's launch reads the BF16 rows this test does not have
+    Buf<uint8_t> dg(F * RI), du(F * RI), dd(N * RD), xq((size_t) T * N / 32 * 36), scratch((size_t) T * N / 32 * 36);
+    Buf<uint16_t> di((size_t) N);
+    Buf<float> dx((size_t) T * N), gate((size_t) T * F), up((size_t) T * F), s0(T), s1(T), h((size_t) T * F), o0((size_t) T * N), o1((size_t) T * N);
+    k::Q8Gated a;
+    a.gate = dg.p(); a.up = du.p(); a.down = dd.p(); a.scalar = di.p(); a.x = dx.p(); a.h = h.p(); a.s = s1.p(); a.out = o1.p();
+    k::NativeSharedWeights nw;
+    nw.gate_type = nw.up_type = nw.down_type = 8;
+    nw.gate_data = dg.p(); nw.up_data = du.p(); nw.down_data = dd.p(); nw.q8_1 = scratch.p();
+    // the launches of shared_expert_multi before the joined form
+    auto old = [&](const uint8_t* wg, const uint8_t* wu, const uint8_t* wd, int n) {
+        k::native_mmvq(8, wg, xq.p(), gate.p(), N, F, n, g_st);
+        k::native_mmvq(8, wu, xq.p(), up.p(), N, F, n, g_st);
+        k::native_swiglu_quantize_q8_1(gate.p(), up.p(), scratch.p(), F, n, g_st);
+        k::native_mmvq(8, wd, scratch.p(), o0.p(), F, N, n, g_st);
+        k::bf16_gemv_fp32_mmvf_multi(dx.p(), N, di.p(), s0.p(), 1, N, 1, n, g_st);
+        k::before_scale_rows(o0.p(), s0.p(), N, n, g_st);
+    };
+    std::vector<float> all;
+    std::vector<uint8_t> wg, wu, wd;
+    for (int set = 0; set < sets; ++set) {
+        wg = q8_weights(F, N); wu = q8_weights(F, N); wd = q8_weights(N, F);
+        const auto wi = weights(N, 0.02f);
+        const auto x = rows((size_t) T * N, 1.0f);
+        std::vector<double> g, u, ref, s(T, 0.0);
+        q8_ref(wg, x, N, F, T, g); q8_ref(wu, x, N, F, T, u);
+        for (size_t i = 0; i < g.size(); ++i) g[i] = g[i] / (1.0 + std::exp(-g[i])) * u[i];
+        q8_ref(wd, g, F, N, T, ref);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < N; ++i) s[t] += (double) f32(wi[i]) * x[(size_t) t * N + i];
+            for (int i = 0; i < N; ++i) ref[(size_t) t * N + i] /= 1.0 + std::exp(-s[t]);
+        }
+        dg.put(wg); du.put(wu); dd.put(wd); di.put(wi); dx.put(x);
+        k::native_quantize_q8_1(dx.p(), xq.p(), N, T, g_st);
+        old(dg.p(), du.p(), dd.p(), T);
+        k::q8_gated(a, N, F, T, g_st);
+        sync();
+        all = o1.get();
+        line("shared expert, Q8_0", err(o0.get(), ref, ref.size()), err(all, ref, ref.size()));
+        line("  its hidden rows", err(gate.get(), g, g.size()), err(h.get(), g, g.size()), 1e30);   // the old launches leave the gate's sums there: a figure for the new alone
+        if (differ(s0.get(), s1.get(), s.size())) fail("shared expert, Q8_0: the scalar gate's bits differ from the launch before");
+    }
+    const auto hall = h.get(), sall = s1.get();
+    for (int n = 1; n <= T; ++n) {   // through the engine's call
+        o1.fill(); h.fill(); s1.fill();
+        replay([&] { k::shared_expert_multi(n, dx.p(), nullptr, nw, di.p(), h.p(), up.p(), s1.p(), o1.p(), N, F, g_st, nullptr, 0); });
+        const auto v = o1.get(), hv = h.get(), sv = s1.get();
+        if (differ(v, all, (size_t) n * N) || differ(hv, hall, (size_t) n * F) || differ(sv, sall, n)) fail("shared expert, Q8_0: a token differs at T = " + std::to_string(n));
+        size_t past = 0;
+        auto untouched = [&](const std::vector<float>& b, size_t from) { for (size_t i = from; i < b.size(); ++i) { uint32_t w; std::memcpy(&w, &b[i], 4); past += w != 0xA5A5A5A5u; } };
+        untouched(v, (size_t) n * N); untouched(hv, (size_t) n * F); untouched(sv, n);
+        if (past) fail("shared expert, Q8_0: wrote past the window");
+    }
+    {   // the control: one weight of the last down row
+        auto w2 = wd;
+        w2[w2.size() - 7] ^= 1;
+        dd.put(w2);
+        k::q8_gated(a, N, F, T, g_st); sync();
+        const size_t d = differ(o1.get(), all, all.size());
+        if (d < 1 || d > (size_t) T) fail("shared expert, Q8_0: the control saw " + std::to_string(d));
+    }
+    for (const Buf<float>* b : {&h, &s1, &o1, &dx}) b->guards("shared expert, Q8_0");
+    const size_t copies = 24;
+    Buf<uint8_t> pg(wg.size() * copies), pu(wu.size() * copies), pd(wd.size() * copies);
+    repeat(pg, wg); repeat(pu, wu); repeat(pd, wd);
+    std::printf("%-22s us old/new:", "shared expert, Q8_0");
+    for (int n : {1, 2, 3, 4, 5, 6, 8}) {
+        const auto [t0, t1] = turns(48, [&](int i) { const size_t c = i % copies; old(pg.p() + c * wg.size(), pu.p() + c * wu.size(), pd.p() + c * wd.size(), n); }, [&](int i) {
+            const size_t c = i % copies;
+            k::Q8Gated b = a;
+            b.gate = pg.p() + c * wg.size(); b.up = pu.p() + c * wu.size(); b.down = pd.p() + c * wd.size();
+            k::q8_gated(b, N, F, n, g_st);
+        });
+        std::printf("  T%d %.1f/%.1f", n, t0, t1);
+    }
+    std::printf("\n");
+}
 }  // namespace
 
+void q8_shared_checks() {
+    if (!k::q8_gated_ok(N, G.n_ff)) { fail("q8_gated lacks this shape"); return; }
+    shared(48);
+}
 void q8_recurrent_checks() {
     group("Q8_0 q + k + v", N, {12288, 512, 512});
     const int S = 128, C = S * (2 * (int) G.ssm_k_heads + (int) G.ssm_v_heads), ZV = S * (int) G.ssm_v_heads;

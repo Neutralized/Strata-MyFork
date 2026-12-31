@@ -20,6 +20,7 @@ void attend_checks();
 void hc_checks();   // dec_hc_parity.cu
 void head_checks();   // dec_head_parity.cu
 void q8_recurrent_checks();   // dec_q8_parity.cu
+void q8_shared_checks();
 
 namespace {
 constexpr auto& G = strata::core::kCompiledGeometry;
@@ -147,6 +148,7 @@ int main(int argc, char** argv) {
     g_times = true;
     if (part.empty() || part == "head") head_checks();
     if (part.empty() || part == "q8recurrent") q8_recurrent_checks();
+    if (part.empty() || part == "q8shared") q8_shared_checks();
     line_verdicts();
     ck(cudaStreamDestroy(g_st), "destroy");
     std::printf("dec_parity: %s\n", g_fail == 0 ? "all passed" : "FAILED");

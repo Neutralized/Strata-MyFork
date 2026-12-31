@@ -25,6 +25,7 @@
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dec_products.hpp"
+#include "strata/kernels/q8_products.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -232,7 +233,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    // RDNA, every projection BF16: two launches.  The first holds the activated rows silu(gate x) * (up x), computed where both products
+    // RDNA, every projection BF16, or every one Q8_0: two launches.  The first holds the activated rows silu(gate x) * (up x), computed where both products
     // end, and the token's scalar gate; the second the down projection, scaled by the sigmoid of that gate as it is stored.  `up` is not used.
 #ifdef STRATA_WITH_LOOP
     const bool plain = !has_sh_lora;
@@ -248,6 +249,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         down.w = (const uint16_t*) nw.down_data; down.out = kDecScaled; down.a = g;
         down.y = out; down.ldy = n_embd; down.n_out = (int) n_embd;
         dec_products(&down, 1, gate, n_ff, n_ff, n_tok, stream);
+        return;
+    }
+    if (plain && !gate_deferred && native_bf16 && nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 && q8_gated_ok(n_embd, n_ff)) {
+        Q8Gated a;
+        a.gate = nw.gate_data; a.up = nw.up_data; a.down = nw.down_data; a.scalar = gate_inp_bf16;
+        a.x = x; a.h = gate; a.s = g; a.out = out;
+        q8_gated(a, n_embd, n_ff, n_tok, stream);
         return;
     }
     // STRATA_DENSE_BF16 (native type 30): a projection the file keeps BF16 is read as BF16 on the FP32 rows

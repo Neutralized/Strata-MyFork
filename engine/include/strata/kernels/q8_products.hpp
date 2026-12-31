@@ -23,4 +23,20 @@ bool q8_products_ok(int64_t n_in) noexcept;
 /// One launch for parts[0 .. n); throws on arguments it does not have.  A value's bits depend on its row and its activations alone.
 void q8_products(const Q8Part* parts, int n, int64_t n_in, void* stream);
 
+/// A gated expert of three Q8_0 matrices with a scalar gate (a BF16 row), for T F32 rows:
+///   h[t] = silu(gate x[t]) * (up x[t]),  s[t] = scalar . x[t],  out[t] = (down h[t]) * sigmoid(s[t])
+struct Q8Gated {
+    const void *gate = nullptr, *up = nullptr;   ///< [n_ff][n_in] Q8_0
+    const void* down = nullptr;                  ///< [n_in][n_ff] Q8_0
+    const uint16_t* scalar = nullptr;            ///< [n_in] BF16
+    const float* x = nullptr;                    ///< [T][n_in]
+    float* h = nullptr;                          ///< [T][n_ff]; x and h 16-byte aligned
+    float* s = nullptr;                          ///< [T]
+    float* out = nullptr;                        ///< [T][n_in]
+};
+/// RDNA only; the shapes n_in x n_ff of Flash-Next's (2,560 x 640) and Qwen4-35B's (2,048 x 512) shared expert.
+bool q8_gated_ok(int64_t n_in, int64_t n_ff) noexcept;
+/// Two launches: h and s, then out.
+void q8_gated(const Q8Gated& a, int64_t n_in, int64_t n_ff, int T, void* stream);
+
 }  // namespace strata::kernels

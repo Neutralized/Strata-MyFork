@@ -2234,9 +2234,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool attn_in_f32 = gdn_joined || attn_joined ||
                                  (is_qsa_layer(g, l) ? bf16_proj("attn_q.weight") && bf16_proj("attn_k.weight") && bf16_proj("attn_v.weight")
                                                      : bf16_proj("attn_qkv.weight") && bf16_proj("attn_gate.weight"));
-        // ... and nothing reads the MoE input's when the routed experts take F32 rows and the shared expert is BF16
+        // ... and nothing reads the MoE input's when the routed experts take F32 rows and the shared expert does (shared_expert_multi)
         const bool moe_in_f32 = strata::kernels::cpu::expert_layout().native && q8_experts_f32(strata::kernels::cpu::expert_layout().fmt[(size_t) l]) &&
-                                bf16_proj("ffn_gate_shexp.weight") && bf16_proj("ffn_up_shexp.weight");
+                                ((bf16_proj("ffn_gate_shexp.weight") && bf16_proj("ffn_up_shexp.weight")) ||
+                                 (stored("ffn_gate_shexp.weight", 8) && stored("ffn_up_shexp.weight", 8) && stored("ffn_down_shexp.weight", 8) && q8_gated_ok(N, g.n_ff)));
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
