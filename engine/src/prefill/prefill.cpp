@@ -6705,12 +6705,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!shared_expert()) return false;
                             pt.mark(kPfHostGroup, cs);
                         }
+                        if (core::scan::first_outside(ids_h, (size_t) (T * K), m.g->n_expert) != (size_t) (T * K)) { err = "prefill: routed id out of range"; return false; }
                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = ids_h[(size_t) i];
-                            if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
-                            ++m.cnt[(size_t) e];
-                        }
+                        for (int64_t i = 0; i < T * K; ++i) ++m.cnt[(size_t) ids_h[(size_t) i]];
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
@@ -6825,12 +6822,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
                         const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = ids_h[(size_t) i];
-                            const int32_t p = fill[(size_t) e]++;
-                            slot_h[(size_t) i] = p;
-                            src_h[(size_t) p] = (int32_t) (i / K);
-                        }
+                        for (int64_t t = 0, i = 0; t < T; ++t)   // (by token: no division an entry)
+                            for (const int64_t end = i + K; i < end; ++i) {
+                                const int32_t p = fill[(size_t) ids_h[(size_t) i]]++;
+                                slot_h[(size_t) i] = p;
+                                src_h[(size_t) p] = (int32_t) t;
+                            }
                         // the experts, in id order: resident ones from VRAM, the others through the staging ring
                         std::vector<int32_t> order, order_peer;
                         if (!order_peer_res.empty()) order_peer = order_peer_res;
@@ -9469,11 +9466,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int32_t* ids_h = idsw;
         const float* w_h = (const float*) (idsw + rows);
         std::vector<int32_t> cnt((size_t) NEr, 0), off((size_t) NEr + 1, 0);
-        for (int64_t i = 0; i < rows; ++i) {
-            const int32_t e = ids_h[(size_t) i];
-            if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
-            ++cnt[(size_t) e];
-        }
+        if (core::scan::first_outside(ids_h, (size_t) rows, NEr) != (size_t) rows) { err = "prefill (layer-major): routed id out of range"; return false; }
+        for (int64_t i = 0; i < rows; ++i) ++cnt[(size_t) ids_h[(size_t) i]];
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
@@ -9536,12 +9530,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         std::vector<float> row_w((size_t) rows);
         {
             std::vector<int32_t> fill(off.begin(), off.end() - 1);
-            for (int64_t i = 0; i < rows; ++i) {
-                const int32_t e = ids_h[(size_t) i];
-                const int32_t p = fill[(size_t) e]++;
-                row_tok[p] = (int32_t) (i / K);
-                row_w[(size_t) p] = w_h[(size_t) i];
-            }
+            for (int64_t t = 0, i = 0; t < Sn; ++t)   // (by token: no division an entry)
+                for (const int64_t end = i + K; i < end; ++i) {
+                    const int32_t p = fill[(size_t) ids_h[(size_t) i]]++;
+                    row_tok[p] = (int32_t) t;
+                    row_w[(size_t) p] = w_h[(size_t) i];
+                }
         }
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;
