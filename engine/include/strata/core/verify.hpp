@@ -142,6 +142,10 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
+    /// The bytes init() takes on the current card for windows of up to `max_t` tokens: counted, nothing is allocated.  0: init would refuse.
+    /// (set_pcie_share_off comes first.)  A Nano verifier's are nano_device_bytes.
+    static uint64_t device_bytes(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, int max_t);
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
@@ -863,6 +867,8 @@ private:
     bool read_rec_ = false;    ///< record_window is recording such a graph
     bool read_off_ = false;    ///< one of them could not be made: reads run the window's own graphs
     bool headless() const;
+    bool size_only_ = false;           ///< device_bytes: init() counts its buffers and makes nothing
+    uint64_t size_only_bytes_ = 0;
     bool capture_read(int T);
     /// The graph a T-token window runs under the current variant, and whether it ran before
     bool runs_read(int T) const { return headless() && exec_read_[ar_off_ ? 1 : 0][sel_long_][T] != nullptr; }

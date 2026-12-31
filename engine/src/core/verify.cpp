@@ -1084,20 +1084,38 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+uint64_t Verifier::device_bytes(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, int max_t) {
+#if defined(STRATA_NANO) || defined(STRATA_GPU_METAL)
+    (void) wt; (void) g; (void) ss; (void) max_t;
+    return 0;
+#else
+    Verifier v;
+    v.size_only_ = true;
+    VerifyHits hits{};
+    static const int32_t one = 0;
+    hits.d_res = &one;   // (never read: init only asks that there is a table)
+    hits.blob = 1;
+    std::string err;
+    return v.init(wt, g, ss, hits, nullptr, max_t, err) ? v.size_only_bytes_ : 0;
+#endif
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
-    g_diag_verifier.store(this);
-    diag_verify_fn().store(&diag_active_verifier);
-    for (auto& slot : g_live) {
-        Verifier* none = nullptr;
-        if (slot.load() == this || slot.compare_exchange_strong(none, this)) break;
+    if (!size_only_) {
+        g_diag_verifier.store(this);
+        diag_verify_fn().store(&diag_active_verifier);
+        for (auto& slot : g_live) {
+            Verifier* none = nullptr;
+            if (slot.load() == this || slot.compare_exchange_strong(none, this)) break;
+        }
+        release_gpu_fn().store(&release_live_verifiers);
+        release_gpu_within_fn().store(&release_live_verifiers_within);
+        cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+        rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+        strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+        strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     }
-    release_gpu_fn().store(&release_live_verifiers);
-    release_gpu_within_fn().store(&release_live_verifiers_within);
-    cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
-    rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
-    strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
-    strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -1190,7 +1208,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
     // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+    bool ok = size_only_ || (
+              mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
@@ -1208,9 +1227,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               (!always_publish_ || mapped(64, (void**) &h_end_, (void**) &m_end_)) &&   // pipelined windows only
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_));
 #ifdef STRATA_WITH_LOOP
-    if (ok && strata::kernels::loop_adapter().loaded()) {
+    if (ok && !size_only_ && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
         ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
@@ -1218,10 +1237,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
-    if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
+    if (!size_only_ && g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
-    if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
+    if (size_only_ || (tap_path != nullptr && tap_path[0] == '\0')) tap_path = nullptr;
     // A layer split's stage taps the requested layers inside its own range [lb_, le_) into its own buffer [max_t][its taps][n_embd];
     // gather_taps() lands every stage's rows on the drafter's card.  The research dump (STRATA_TAP_FILE) needs the whole model in one verifier.
     const bool tap_whole = lb_ == 0 && le_ == g.n_layers;
@@ -1332,7 +1351,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
         plan_i32_ = (dst2_off_ + 2 * kStagingBlobs + 3) & ~3ll;   // (the second group's plan begins on 16 bytes too)
-        if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
+        if (!size_only_ && !mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
             return false;
         }
@@ -1415,6 +1434,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     };
     Bump count;
     carve(count);
+    if (size_only_) { size_only_bytes_ = count.used; return true; }
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;

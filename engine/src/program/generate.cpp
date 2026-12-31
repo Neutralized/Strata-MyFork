@@ -7618,6 +7618,17 @@ int main(int argc, char** argv) {
     // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
     // estimate).  Allocated after the caches, so kept out of them.
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+#if !defined(STRATA_NANO)
+    // One verifier for windows of up to --spec tokens, known once the sessions stand (before the caches are sized): its buffers as the
+    // verifier counts them itself, and its streams, events and captured graphs.  Graphs take no VRAM on HIP.  -1: the estimates hold.
+#if defined(STRATA_USE_HIP)
+    constexpr int64_t kVerifierGraphMib = 20;
+#else
+    constexpr int64_t kVerifierGraphMib = 85;
+#endif
+    int64_t verifier_mib = -1;
+    auto pipe_window_mib = [&] { return o.pipeline_windows > 0 && verifier_mib >= 0 ? verifier_mib : kPipeWindowMib; };
+#endif
     // The decode PCIe share cannot take an expert when the split pins its RAM slices for prompts only (STRATA_SPLIT_PIN_LAST_GIB
     // with STRATA_SPLIT_PIN_LAST_DECODE=0, FileExpertSource::pcie_layer false for every layer): the windows then skip its step and
     // its staging buffer (16 experts a window), and the share is held at 0.
@@ -7760,6 +7771,12 @@ int main(int argc, char** argv) {
         rin.drafter_mib = mtp_drafter_mib;
         rin.df2_bind_mib = search && drafter && df2_last ? strata::program::stage_reserve::df2_search_mib(o.serve) : 0;
         rin.pipe_window_mib = kPipeWindowMib;
+#if !defined(STRATA_NANO)
+        if (!search) {
+            rin.pipe_window_mib = pipe_window_mib();
+            if (verifier_mib >= 0 && o.batch <= 1) rin.window_mib = verifier_mib;   // (batch windows are wider than --spec)
+        }
+#endif
         rin.pipe_snap_mib = kPipeSnapMib;
         return strata::program::stage_reserve::room_bytes((int64_t) fb, rin);
     };
@@ -10089,11 +10106,18 @@ int main(int argc, char** argv) {
     // kPipeWindowMib and stage_reserve's kWindowMib beside it: Windows lowers a desktop card's budget while its cache fills,
     // ~800 MiB on a 16 GB card, which their plan does not see, so they already end below the reserve they were asked to keep;
     // stage_reserve::after_write_bytes says what they must keep.)
+#if !defined(STRATA_NANO)
+    if (const uint64_t vb = strata::core::Verifier::device_bytes(wt, g, ss, o.spec); vb > 0) {
+        verifier_mib = (int64_t) ((vb + (1u << 20) - 1) >> 20) + kVerifierGraphMib;
+        std::fprintf(stderr, "strata generate: a verifier for windows of up to %d tokens takes %.1f MiB of buffers; priced %lld MiB\n", o.spec,
+                     (double) vb / 1048576.0, (long long) verifier_mib);
+    }
+#endif
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
 #if defined(STRATA_NANO)
         : (strata::nano::tight_buffers() ? 0 : kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
 #else
-        : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
+        : (pipe_window_mib() << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
 #endif
     if (pipe_first > 0)
         std::fprintf(stderr, "strata generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
@@ -17760,7 +17784,12 @@ int main(int argc, char** argv) {
                     rin.base_reserve_mib = later_reserve;
                     rin.prompt_buffers_mib = split_pf_mib;
                     rin.later = true;
+#if defined(STRATA_NANO)
                     rin.pipe_window_mib = kPipeWindowMib;
+#else
+                    rin.pipe_window_mib = pipe_window_mib();
+                    if (verifier_mib >= 0 && o.batch <= 1) rin.window_mib = verifier_mib;
+#endif
                     const std::string why = strata::program::gpu_report::planned_vs_free_text(
                         strata::program::stage_reserve::reserve_mib(rin), sf_mib);
                     if (!why.empty()) std::fprintf(stderr, "strata serve: CUDA%d: %s\n", stp->dev, why.c_str());
