@@ -35,6 +35,7 @@
 #include "strata/core/host_scan.hpp"
 #include "strata/core/one_worker.hpp"
 #include "strata/core/token_list.hpp"
+#include "strata/platform/nap.hpp"
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -24059,7 +24060,11 @@ int main(int argc, char** argv) {
                 adapt_fence = [&]() {
                     stage_record(fence_ev);
                     // (asleep between two questions: asked without a pause, the wait took a core for up to two windows)
+#if defined(STRATA_NANO)
                     while (!stage_passed(fence_ev)) std::this_thread::sleep_for(std::chrono::microseconds(500));
+#else
+                    while (!stage_passed(fence_ev)) strata::platform::nap_us(500);
+#endif
                 };
                 src.prepare_overrides();
                 // The swaps land in two steps.  Once their copies are done, the incoming experts are resident (the plans
