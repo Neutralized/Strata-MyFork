@@ -7358,7 +7358,8 @@ bool Verifier::done(std::string& err) {
             if (now_ms() - fl_flush_ms_ <= 2.0) return false;
         } else if (!copy_used_) {
             strata_load_fence();
-            return !flag_wait_failed(err);
+            if (flag_wait_failed(err)) { fl_active_ = false; return false; }   // the window has ended, its results are not used
+            return true;
         }
     }
 #endif
@@ -7385,7 +7386,7 @@ bool Verifier::done(std::string& err) {
         copy_used_ = false;
     }
 #if !defined(STRATA_NANO)
-    if (flag_wait_failed(err)) return false;
+    if (flag_wait_failed(err)) { fl_active_ = false; return false; }
 #endif
     return true;
 }
