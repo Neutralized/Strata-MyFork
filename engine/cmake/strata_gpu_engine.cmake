@@ -1310,6 +1310,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(refill_slots_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
   endif()
 
+  # The staged prompt walk's expert order (cached first, streamed in groups) against id order, bit for bit (GPU, synthetic, no model; the q4_lite expert shape).
+  if(STRATA_SHAPE STREQUAL "q4_lite")
+    add_executable(expert_order_test EXCLUDE_FROM_ALL tests/prefill/expert_order_test.cpp)
+    target_include_directories(expert_order_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(expert_order_test PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+  endif()
+
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
   add_executable(kv_window_parity src/kernels/kv_window_parity.cpp)

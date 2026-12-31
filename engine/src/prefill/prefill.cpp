@@ -5,6 +5,7 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
+#include "strata/prefill/staged_copies.hpp"
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -6898,6 +6899,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // (its combine takes every row from back_at on); alone, last as before
                         const bool tier_sort = detail::mmq_tier_sort_requested();
                         const bool cpu_mid = !on_peer.empty() && !on_cpu.empty();
+                        // a staged layer runs the experts on the card first and the streamed ones behind them (staged_order); an MMQ group
+                        // pads to its longest expert, so there the order is part of the bits and stays by id
+                        std::vector<int32_t> order;
+                        size_t n_here = 0;   // that many at the front of `order` are on the card (0: mixed)
+                        const bool here_first = !stream_all && on_peer.empty() && !use_mmq && m.host_res != nullptr && m.cache != nullptr;
+                        if (here_first) {
+                            std::vector<int32_t> routed;
+                            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                                if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e])) routed.push_back(e);
+                            const int32_t* res = m.host_res + (size_t) l * m.g->n_expert;
+                            n_here = strata::prefill::staged_order(routed, [&](int32_t e) { return res[(size_t) e] >= 0 ? 0 : m.src->pinned(l, e) ? 1 : 2; }, order);
+                        }
                         std::vector<int32_t> order_peer_res;
                         if (tier_sort && pre_peer && !on_peer.empty()) {
                             for (int32_t e = 0; e < m.g->n_expert; ++e)
@@ -6909,7 +6922,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         {
                             int32_t r = 0;
-                            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                            for (const int32_t e : order) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
+                            for (int32_t e = 0; e < m.g->n_expert && !here_first; ++e)
                                 if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
                                     m.off[(size_t) e] = r;
                                     r += m.cnt[(size_t) e];
@@ -6942,10 +6956,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             slot_h[(size_t) i] = p;
                             src_h[(size_t) p] = (int32_t) (i / K);
                         }
-                        // the experts, in id order: resident ones from VRAM, the others through the staging ring
-                        std::vector<int32_t> order, order_peer;
+                        // the experts, in id order (unless here_first): resident ones from VRAM, the others through the staging ring
+                        std::vector<int32_t> order_peer;
                         if (!order_peer_res.empty()) order_peer = order_peer_res;
-                        for (int32_t e = 0; e < m.g->n_expert; ++e)
+                        for (int32_t e = 0; e < m.g->n_expert && !here_first; ++e)
                             if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2) &&
                                 (on_cpu.empty() || !on_cpu[(size_t) e])) {
                                 if (!on_peer.empty() && on_peer[(size_t) e]) {
@@ -7935,6 +7949,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused::Batch fz_b;
                         size_t fz_j0 = 0;
                         fused::NativeGeom fz_geom{};
+#if !defined(STRATA_NANO)
+                        // here_first: the streamed experts' copies (staged_copies.hpp); streamed expert s is order[n_here + s]
+                        const bool by_groups = fz_staged && here_first && group_resident;
+                        strata::prefill::StagedCopies copies(by_groups ? std::vector<int32_t>(job_of.begin() + (std::ptrdiff_t) n_here, job_of.end()) : std::vector<int32_t>(),
+                                                             (size_t) stage_n, m.copy_ends);
+                        // a slot's release event is waited for once by the copy stream, whichever of its slots comes first
+                        std::vector<uint32_t> used_no(by_groups ? (size_t) RING_MAX : 0, 1), used_seen(used_no.size(), 0);
+                        auto copies_landed = [&](int e) { return m.copies_landed(e); };
+                        auto copies_ready = [&](int32_t j) { return m.stager->ready(j); };
+                        auto copies_end = [&](int e, int32_t from, int32_t to) {
+                            const bool ok = m.end_copies(m.copy_end[e], from, to);
+                            m.copy_ends = copies.ends();
+                            return ok;
+                        };
+                        auto copies_put = [&](size_t s) -> bool {
+                            const size_t sl = s % (size_t) stage_n;
+                            const int32_t e = order[n_here + s], job = job_of[n_here + s];
+                            const uint8_t* b = job >= 0 ? m.stager->wait(job) : m.src->blob_stable(l, e);
+                            if (b == nullptr) { err = "prefill: expert source has no blob"; return false; }
+                            if (const int rel = m.used_of[sl]; m.stage_live[sl] && used_seen[(size_t) rel] != used_no[(size_t) rel]) {
+                                cudaStreamWaitEvent(m.copy, m.used[rel], 0);
+                                used_seen[(size_t) rel] = used_no[(size_t) rel];
+                            }
+                            m.stage_live[sl] = true;
+                            stats_.experts_dma += job < 0;
+                            ++stats_.experts_streamed;
+                            return cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy) == cudaSuccess;
+                        };
+                        // queues what can go now; returns once streamed experts [0, need) are queued
+                        auto copies_pump = [&](size_t need) -> bool {
+                            bool ok = true;
+                            const auto th = Clock::now();
+                            for (;;) {
+                                ok = copies.pump(need, copies_ready, copies_landed, copies_put, copies_end);
+                                if (!ok || copies.queued(need)) break;
+                                if (copies.starved(copies_landed, copies_end, ok)) m.stager->nap(copies.next());
+                                if (!ok) break;
+                            }
+                            stats_.ms_experts_host += ms_since(th);
+                            if (!ok && err.empty()) err = std::string("prefill: the staged experts' copies: ") + cudaGetErrorString(cudaGetLastError());
+                            return ok;
+                        };
+#else
+                        constexpr bool by_groups = false;
+#endif
                         if (fz_staged) {
                             const auto& f = lay.fmt[(size_t) l];
                             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
@@ -8036,9 +8095,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (fz_staged) {   // P4-SMALL: the batch's experts where they are; its two products and SwiGLU at its last expert
                                 fz_b.blob[j - fz_j0] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
-                                if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
+                                if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size() && j + 1 != n_here) return true;
                                 if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
                                     pt.mark(kPfWaitCopy, cs);
+#if !defined(STRATA_NANO)
+                                    if (by_groups) {
+                                        bool ok = true;
+                                        if (const int ev = copies.cover(fz_j0 - n_here, j + 1 - n_here, copies_end, ok); ev >= 0) cudaStreamWaitEvent(m.cs, m.copy_end[ev], 0);
+                                        if (!ok) { err = "prefill: the staged experts' copies have no end"; return false; }
+                                    } else
+#endif
                                     wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
                                 }
                                 fz_b.e0 = (int) fz_j0;
@@ -8055,6 +8121,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const int rel = gg_slots[gg_nslots - 1];
                                     cudaEventRecord(m.used[rel], m.cs);
                                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+#if !defined(STRATA_NANO)
+                                    if (by_groups) {
+                                        ++used_no[(size_t) rel];
+                                        copies.launched(j + 1 - n_here);
+                                    }
+#endif
                                 }
                                 gg_nslots = 0;
                                 fz_j0 = j + 1;
@@ -8336,7 +8408,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const bool stream_ahead = stream_ahead_enabled();
                             const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
                             const size_t max_pending = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP) : (size_t) STAGE;
-                            for (size_t j = 0; j < order.size(); ++j) {
+#if !defined(STRATA_NANO)
+                            for (size_t j = 0; by_groups && j < order.size(); ++j) {
+                                // between two launches the copies that can go are queued; a batch of streamed experts waits for its own
+                                const size_t s = j - n_here;   // (j >= n_here)
+                                if (j == fz_j0 && !copies_pump(j < n_here ? 0 : std::min(copies.size(), s + (size_t) MMQ_GROUP))) return false;
+                                if (j < n_here) {
+                                    const int32_t c = m.host_res[(size_t) l * m.g->n_expert + order[j]];
+                                    ++stats_.experts_resident;
+                                    if (!compute(j, m.cache->device_slot(c), -1, c)) return false;
+                                } else if (!compute(j, m.stage_dev[s % (size_t) stage_n], (int) (s % (size_t) stage_n), -1)) {
+                                    return false;
+                                }
+                            }
+#endif
+                            for (size_t j = 0; j < order.size() && !by_groups; ++j) {
                                 // Resident experts occupy no staging slot. Keep max_pending actual transfers ahead,
                                 // rather than positions in the mixed resident/streamed order; when grouped, do not
                                 // block on a next-group Stager job (`staged >= j1 && job_of[staged] >= 0`) before the
