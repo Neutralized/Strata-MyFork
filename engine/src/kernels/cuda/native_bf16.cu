@@ -1,6 +1,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
@@ -420,6 +421,19 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+// RDNA: the widths dec_products has go there at every token count (one order of the sum for a width, so one row and a window agree)
+bool wide_product(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+#ifdef STRATA_BF16_BEFORE   // tests/cuda/dec_before.cu: the kernels of this file at every width
+    return false;
+#else
+    if (!dec_products_ok(n_in)) return false;
+    DecPart p;
+    p.w = w; p.y = y; p.ldy = ldy; p.n_out = (int) n_out;
+    dec_products(&p, 1, x, ldx, n_in, n_tok, stream);
+    return true;
+#endif
+}
+
 }  // namespace
 
 #ifdef STRATA_Q4_OPT
@@ -582,6 +596,15 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
+#ifndef STRATA_BF16_BEFORE
+    if (dec_products_ok(n_in)) {
+        DecPart p[2];
+        p[0].w = w; p[0].y = y; p[0].ldy = ldy; p[0].n_out = (int) n_out;
+        p[1].w = w_aux; p[1].y = y_aux; p[1].ldy = ldy_aux; p[1].n_out = 1;
+        dec_products(p, 2, x, ldx, n_in, n_tok, stream);
+        return true;
+    }
+#endif
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no = (int) n_out;
     switch (mmvf_block_size(n_in)) {
@@ -606,6 +629,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+    if (wide_product(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;
     const cudaStream_t st = (cudaStream_t) stream;
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
@@ -675,6 +699,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+    if (wide_product(x, n_in, w, y, n_out, n_in, n_out, 1, stream)) return;
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
