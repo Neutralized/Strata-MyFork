@@ -366,6 +366,15 @@ inline bool route_window_on() {
     return on;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// the recurrence writes the q8_1 image that a quantized ssm_out reads: one launch less a layer, the same bytes (gdn_parity).  AMD: up to 5
+// rows, where that is the faster form; STRATA_QFUSE=1: always
+inline bool g_qfuse_gdn(int rows) {
+#if defined(STRATA_USE_HIP)
+    if (rows <= 5) return true;
+#endif
+    (void) rows;
+    return g_qfuse();
+}
 #ifdef STRATA_Q4_OPT
 // qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
 #define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() && !strata::core::q4_opt_enabled())
@@ -389,14 +398,12 @@ struct Bump {
 
 // #649 (HIP, opt-in A/Bs for the gfx1030 verify timeouts; CUDA never reads them)
 //   STRATA_VERIFY_COHERENT=1  the handshake words and rows in explicitly coherent (fine-grained) host memory
-//   STRATA_DOORBELL_STORE=1   the GPU stores each step's ring instead of read-modify-writing it over PCIe
 bool env_on(const char* name) {
     const char* e = std::getenv(name);
     return e != nullptr && e[0] != 0 && e[0] != '0';
 }
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
-const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
@@ -1442,9 +1449,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             trace_n_ = 0;
         }
 #if defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "strata verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
+        std::fprintf(stderr, "strata verify trace (#649): on; coherent words %s, HIP_HOST_COHERENT=%s "
                              "HSA_ENABLE_SDMA=%s GPU_MAX_HW_QUEUES=%s\n", g_coherent ? "explicit" : "default",
-                     g_doorbell_store ? "stored" : "incremented", std::getenv("HIP_HOST_COHERENT") ? std::getenv("HIP_HOST_COHERENT") : "-",
+                     std::getenv("HIP_HOST_COHERENT") ? std::getenv("HIP_HOST_COHERENT") : "-",
                      std::getenv("HSA_ENABLE_SDMA") ? std::getenv("HSA_ENABLE_SDMA") : "-",
                      std::getenv("GPU_MAX_HW_QUEUES") ? std::getenv("GPU_MAX_HW_QUEUES") : "-");
 #else
@@ -2089,27 +2096,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
             }
-            // STRATA_DF_PLE (opt-in: STRATA_DF_PLE=1): the window's post-projection steps in one pass, bitwise the per-token loop
-            // below (the norms divide at run time as its norms do; the history advances token by token), which also
-            // writes the commit's history snapshots.  Scratch: layer 0's expert rows, combined by now, and the
-            // hyper-connection read's `lo_`, which the read below rewrites.
-            static const bool ple_post_env = [] {
-                const char* e = std::getenv("STRATA_DF_PLE");
-                return e != nullptr && std::atoi(e) != 0;
-            }();
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+            // The window's post-projection steps in one pass, bitwise the per-token loop below (the norms divide at run
+            // time as its norms do; the history advances token by token), which also writes the commit's history
+            // snapshots.  Scratch: layer 0's expert rows, combined by now, and the hyper-connection read's `lo_`, which
+            // the read below rewrites.  A batch window's rows have histories of their own: the loop.
+            const bool ple_post = ple_batch_kv && !batch_rec_;
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
-            const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
+            const bool multi_write = dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             if (ple_post) {
                 float* qn = parts_ + (size_t) tb * K * N;           // n x 10240 (K * N = 25600 per row)
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
                 float* pgate = lo_ + (size_t) tb * g.hc_lr;         // n x 4
                 try {
-                    if (gr_native_mmvf_enabled())   // gr_write's native write for the n rows in one launch
-                        native_gr_post_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, Rt(tb), (int) N, (int) HC, n, HC * N,
-                                             N, HC, cs);
-                    else
+                    if (!multi_write)
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                     native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
                                                   ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
@@ -2489,13 +2489,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
-                                    (g_qfuse() && wout->native_type != 30) ? (void*) xq_ : nullptr);
+                                    (g_qfuse_gdn(te) && wout->native_type != 30) ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
+                // g_qfuse_gdn: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it.
                 // STRATA_DENSE_BF16: a BF16 ssm_out reads y_ itself, no q8_1 image
                 if (wout->native_type == 30) il_ready = false;
-                else if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                else if (!g_qfuse_gdn(te) || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
 #ifdef STRATA_WITH_LOOP
@@ -3331,25 +3331,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                               (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr, peer_autonomous_);
 #endif
-#if defined(STRATA_USE_HIP)
-            if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
-                doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-#ifdef STRATA_WITH_LOOP
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((int64_t) sidx * G + grp + 1), cs);
+            // HIP: the ring is the step's own number, stored: the host clears the word before every window, and a ring counted on the
+            // card reads host memory over PCIe first (#649).  0: counted (NemoChonk-Nano has windows of its own and never records this one).
+#if !defined(STRATA_USE_HIP) || defined(STRATA_NANO)
+            const uint32_t step_ring = 0;
+#elif defined(STRATA_WITH_LOOP)
+            const uint32_t step_ring = (uint32_t) ((int64_t) sidx * G + grp + 1);
 #else
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+            const uint32_t step_ring = (uint32_t) ((l - lb_) * G + grp + 1);
 #endif
-            else
-#endif
-            // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
-            // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
-                doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                 m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
+            float* const w_out = remote_opt_ != nullptr ? m_w_ + tb * K : nullptr;   // #578: only the helper GPUs' reduction reads the routing weights
+            // set_always_publish: the rows whatever the device's residency table says (pipelined windows)
+            if (remote_opt_ || always_publish_) {
+                if (step_ring != 0)
+                    doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                           m_ids_ + tb * K, w_out, m_seq_, step_ring, cs);
+                else
+                    doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                     m_ids_ + tb * K, w_out, m_seq_, cs);
+            } else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
-                doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
-                                     m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+                if (step_ring != 0)
+                    doorbell_publish_res_value(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                               m_x_ + tb * N, m_ids_ + tb * K, m_seq_, step_ring, cs);
+                else
+                    doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                         m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);

@@ -6,7 +6,7 @@
 # the GPU engine of the CUDA and HIP builds (strata_core, strata_kernels, strata_prefill, strata_engine, strata, the Qwen3.6 engine and their tests): shared by both backends
 macro(strata_gpu_engine)
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
+  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/platform/nap.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
@@ -690,6 +690,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_handoff COMMAND hip_handoff)
       list(APPEND _strata_hip_tests hip_handoff)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/doorbell_parity.cpp")
+      # a window's rings to the host's experts: number, rows and ids at every ring, stored against counted
+      add_executable(hip_doorbell_parity tests/hip/doorbell_parity.cpp)
+      target_link_libraries(hip_doorbell_parity PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME hip_doorbell_parity COMMAND hip_doorbell_parity)
+      set_tests_properties(hip_doorbell_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      list(APPEND _strata_hip_tests hip_doorbell_parity)
+    endif()
+    # K/V streaming: the missed blocks' copy from the host, every format, against the host's bytes and the copy run by run
+    set_source_files_properties(tests/hip/kv_copy_parity.cu PROPERTIES LANGUAGE HIP)
+    add_executable(hip_kv_copy_parity tests/hip/kv_copy_parity.cu)
+    target_link_libraries(hip_kv_copy_parity PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME hip_kv_copy_parity COMMAND hip_kv_copy_parity)
+    set_tests_properties(hip_kv_copy_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    list(APPEND _strata_hip_tests hip_kv_copy_parity)
+    # a prompt's streamed K/V: the next layer's history on a stream of its own, against the copy on the compute stream
+    add_executable(hip_kv_prefetch_parity tests/hip/kv_prefetch_parity.cpp)
+    target_link_libraries(hip_kv_prefetch_parity PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME hip_kv_prefetch_parity COMMAND hip_kv_prefetch_parity)
+    set_tests_properties(hip_kv_prefetch_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    list(APPEND _strata_hip_tests hip_kv_prefetch_parity)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/mapped_alias.cpp")
       # #325: reports what a hipHostGetDevicePointer alias is on this stack (on Windows: the host pointer, and a
       # D2D copy into it does not land - hip_handoff's timeout there). A diagnosis: exits 0 whenever it ran.
@@ -741,6 +762,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
     set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
     list(APPEND _strata_hip_tests hip_prefill_wmma_gemm_parity)
+    # the MTP drafter's prompt K/V: batches through the prompt path and the drafter's own groups against the layer in double
+    # (needs the drafter's files; exit 77 without)
+    add_executable(hip_draft_kv_parity tests/hip/draft_kv_parity.cpp)
+    target_include_directories(hip_draft_kv_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    target_link_libraries(hip_draft_kv_parity PRIVATE strata_prefill strata_hip_runtime)
     # S (STRATA_HCD_EXACT): the exact HC down kernel against hipBLASLt solution 1176 / 1177 (needs STRATA_HIPBLASLT_TUNING; exit 77 else)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)

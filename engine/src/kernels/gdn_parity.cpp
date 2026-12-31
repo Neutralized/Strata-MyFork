@@ -25,6 +25,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -545,6 +546,25 @@ int main(int argc, char** argv) {
                                 std::memcmp(st.data(), (c.n_keep < 0 ? st0 : sr).data(), st.size() * 4) != 0 ? ", state too" : "");
                     ++sn_bad;
                 }
+            }
+            if (T <= 8) {   // a window's recurrence and its outputs' q8_1 image: in two launches, in one
+                cudaStream_t cs = nullptr;
+                check(cudaStreamCreate(&cs), "time stream");
+                void* d_q = dev((size_t) T * (size_t) (vd / 32) * 36);
+                const auto us = [&](bool one) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 300; ++i) {
+                        strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_gate, d_beta, d_z, d_gm, eps, d_y, h_k, h_v, T, nullptr, cs, 0, one ? d_q : nullptr);
+                        if (!one) strata::kernels::native_quantize_q8_1(d_y, d_q, vd, T, cs);
+                    }
+                    check(cudaStreamSynchronize(cs), "timed");
+                    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 300;
+                };
+                us(false); us(true);
+                const double a0 = us(false), b0 = us(true), a1 = us(false), b1 = us(true);
+                std::printf("    T=%d: the outputs' q8_1 image by a launch of its own -> by the recurrence: %.1f -> %.1f us\n", T, a0 < a1 ? a0 : a1, b0 < b1 ? b0 : b1);
+                cudaFree(d_q);
+                cudaStreamDestroy(cs);
             }
             cudaFree(d_h); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_z); cudaFree(d_y); cudaFree(d_yr); cudaFree(d_st);
             cudaFree(d_sr); cudaFree(d_nk);

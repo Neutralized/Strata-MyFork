@@ -3412,6 +3412,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // the cells the drafter's window can still reach
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
+    if (n - r0 < 64) return false;   // a few rows (a follow-up's end): the drafter's own pass, nothing to report
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
     // E-9: the drafter's Q8_0 matrices through FP16 GEMMs (Gemm::native: dequantize + cuBLAS / hipBLAS), our own code
@@ -4653,25 +4654,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // stages therefore do not drain the complete remaining GPU chain here.
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
-    // read once (STRATA_KV_PREFETCH=1/0: the next streamed layer's KV prefix is staged on its own stream)
-    static const bool kv_prefetch_on = [] {
-        const char* e = std::getenv("STRATA_KV_PREFETCH");
-        return e ? std::atoi(e) != 0 : false;
-    }();
-    const bool kv_prefetch = kv_prefetch_on;
-    if (kv_prefetch) {
-        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
-            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
-            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
-            err = "prefill: KV prefetch stream/events";
-            return false;
-        }
-    }
     // An early return must drain DMA before the caller refills the borrowed expert slots.
     struct KvDrain {
         cudaStream_t stream;
         ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
-    } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
+    };
     KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
     // A short read of a streamed session makes only the cells its rows select resident, in groups of rows whose blocks fit the slots, and
     // attends through the slots as a decode window does; a longer one copies each layer's history into the staging pool.  The same cells,
@@ -4680,6 +4667,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool kv_short_read = hand_in_ == nullptr ? std::max(n, g_req_kv_rows.load(std::memory_order_relaxed)) <= kKvResolveRows
                                                    : kv_short_read_;   // (the announced read: the engine may run it in parts)
     const bool kv_resolve = kv_short_read && kv_resolvable(kv0, s);
+    // The next streamed layer's history is staged on a stream of its own while this layer computes (docs/KV_PREFETCH.md).  AMD: whenever
+    // this read stages histories; STRATA_KV_PREFETCH=1/0 decides otherwise.
+    static const int kv_prefetch_env = [] {
+        const char* e = std::getenv("STRATA_KV_PREFETCH");
+        return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+#if defined(STRATA_USE_HIP)
+    const bool kv_prefetch = kv_prefetch_env >= 0 ? kv_prefetch_env != 0 : kv0.kv_mode == 1 && !kv_resolve;
+#else
+    const bool kv_prefetch = kv_prefetch_env > 0;
+#endif
+    if (kv_prefetch) {
+        if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
+            (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
+            (!m.kv_ready && cudaEventCreateWithFlags(&m.kv_ready, cudaEventDisableTiming) != cudaSuccess)) {
+            err = "prefill: KV prefetch stream/events";
+            return false;
+        }
+    }
+    KvDrain kv_drain{kv_prefetch ? m.kv_copy : nullptr};
     static const bool kv_rec_groups = std::getenv("STRATA_PREFILL_TIMING") != nullptr;   // every group's missed blocks, not only the layers' sums
     m.kv_recs.clear();
     // one residency map's control words into the record (a device copy on the prompt's stream); rows 0: before the layer's first group
@@ -6704,12 +6711,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!shared_expert()) return false;
                             pt.mark(kPfHostGroup, cs);
                         }
+                        if (core::scan::first_outside(ids_h, (size_t) (T * K), m.g->n_expert) != (size_t) (T * K)) { err = "prefill: routed id out of range"; return false; }
                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = ids_h[(size_t) i];
-                            if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
-                            ++m.cnt[(size_t) e];
-                        }
+                        for (int64_t i = 0; i < T * K; ++i) ++m.cnt[(size_t) ids_h[(size_t) i]];
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
@@ -6824,12 +6828,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
                         const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = ids_h[(size_t) i];
-                            const int32_t p = fill[(size_t) e]++;
-                            slot_h[(size_t) i] = p;
-                            src_h[(size_t) p] = (int32_t) (i / K);
-                        }
+                        for (int64_t t = 0, i = 0; t < T; ++t)   // (by token: no division an entry)
+                            for (const int64_t end = i + K; i < end; ++i) {
+                                const int32_t p = fill[(size_t) ids_h[(size_t) i]]++;
+                                slot_h[(size_t) i] = p;
+                                src_h[(size_t) p] = (int32_t) t;
+                            }
                         // the experts, in id order: resident ones from VRAM, the others through the staging ring
                         std::vector<int32_t> order, order_peer;
                         if (!order_peer_res.empty()) order_peer = order_peer_res;
@@ -8754,8 +8758,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             err = std::string("prefill: KV prefetch stream: ") + cudaGetErrorString(cst);
             return false;
         }
-        std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
-                     (long long) kv_prefetches);
+        if (kv_prefetch_env > 0 || (kv_rec_groups && kv_prefetches > 0))   // (kv_rec_groups: STRATA_PREFILL_TIMING)
+            std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
+                         (long long) kv_prefetches);
     }
     stats_.ms_total += ms_since(t_start);
 #if !defined(STRATA_GPU_METAL)
@@ -9468,11 +9473,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int32_t* ids_h = idsw;
         const float* w_h = (const float*) (idsw + rows);
         std::vector<int32_t> cnt((size_t) NEr, 0), off((size_t) NEr + 1, 0);
-        for (int64_t i = 0; i < rows; ++i) {
-            const int32_t e = ids_h[(size_t) i];
-            if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
-            ++cnt[(size_t) e];
-        }
+        if (core::scan::first_outside(ids_h, (size_t) rows, NEr) != (size_t) rows) { err = "prefill (layer-major): routed id out of range"; return false; }
+        for (int64_t i = 0; i < rows; ++i) ++cnt[(size_t) ids_h[(size_t) i]];
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
@@ -9535,12 +9537,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         std::vector<float> row_w((size_t) rows);
         {
             std::vector<int32_t> fill(off.begin(), off.end() - 1);
-            for (int64_t i = 0; i < rows; ++i) {
-                const int32_t e = ids_h[(size_t) i];
-                const int32_t p = fill[(size_t) e]++;
-                row_tok[p] = (int32_t) (i / K);
-                row_w[(size_t) p] = w_h[(size_t) i];
-            }
+            for (int64_t t = 0, i = 0; t < Sn; ++t)   // (by token: no division an entry)
+                for (const int64_t end = i + K; i < end; ++i) {
+                    const int32_t p = fill[(size_t) ids_h[(size_t) i]]++;
+                    row_tok[p] = (int32_t) t;
+                    row_w[(size_t) p] = w_h[(size_t) i];
+                }
         }
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;

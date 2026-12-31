@@ -34,9 +34,8 @@
 #include "strata/platform/tick.hpp"
 #include "strata/core/host_scan.hpp"
 #include "strata/core/one_worker.hpp"
-#if defined(STRATA_NANO)
 #include "strata/core/token_list.hpp"
-#endif
+#include "strata/platform/nap.hpp"
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -1725,39 +1724,7 @@ void extra_sources_append(const int32_t* t, size_t n) {
     for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
 }
 
-#if defined(STRATA_NANO)
 using strata::core::parse_i64_list;
-#else
-bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
-    out.clear();
-    if (s == nullptr) { err = "token list was empty"; return false; }
-    // Scan in place with identical comma/whitespace delimiters and [0, INT32_MAX] validation
-    // as istringstream, without duplicating a multi-megabyte prompt line on the heap.
-    const size_t slen = std::strlen(s);
-    if (slen >= 64) out.reserve(slen / 5);
-    const char* p = s;
-    const char* const end = s + slen;
-    auto is_delim = [](unsigned char c) {
-        return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    while (p < end) {
-        while (p < end && is_delim((unsigned char) *p)) ++p;
-        if (p >= end) break;
-        const char* tok_start = p;
-        while (p < end && !is_delim((unsigned char) *p)) ++p;
-        int32_t id = 0;
-        const auto parsed = std::from_chars(tok_start, p, id);
-        if (parsed.ec != std::errc{} || parsed.ptr != p || id < 0) {
-            err = "invalid token id: expected an integer in [0, 2147483647]";
-            out.clear();
-            return false;
-        }
-        out.push_back(id);
-    }
-    if (out.empty()) { err = "token list was empty"; return false; }
-    return true;
-}
-#endif
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
@@ -1779,17 +1746,9 @@ struct Drive {
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
     Drive* t = (Drive*) user;
-#if defined(STRATA_NANO)
     const int64_t a = strata::platform::tick_ns();
-#else
-    const Clock::time_point a = Clock::now();
-#endif
     strata::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
-#if defined(STRATA_NANO)
     t->cpu_ms += strata::platform::tick_ms(a, strata::platform::tick_ns());
-#else
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-#endif
     ++t->calls;
     // THE ROUTING TRACE.  Written AFTER the dispatch so the layer index is still this layer's: `d.layers` is
     // advanced by the adapter as it consumes the blob, and reading it after the call is the same value the
@@ -1824,16 +1783,10 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
     // window-invariant arithmetic (Qwen4's formats are bit-exact across group sizes under Default; MXFP4 is not).
     arithmetic = strata::kernels::cpu::NativeArithmetic::WindowInvariant;
     t->d.x_first = !t->l3_routers.empty();   // the prefetch below reads x_f
+#endif
     const int64_t a = strata::platform::tick_ns();
-#else
-    const Clock::time_point a = Clock::now();
-#endif
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
-#if defined(STRATA_NANO)
     t->cpu_ms += strata::platform::tick_ms(a, strata::platform::tick_ns());
-#else
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-#endif
     ++t->calls;
     // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
     // pick from the RAM copy into their caches (a prediction moves no data the plan depends on)
@@ -2112,9 +2065,7 @@ struct PlDiag {
     strata::core::Verifier* v[2][2] = {};
     std::atomic<int> a_seq{0}, a_bits{0}, b_bits{0}, d_bits{0}, chain_kind{0}, doomed{0}, ending{0}, chain_live{0};
     std::atomic<long long> iters{0};
-#if defined(STRATA_NANO)
     static void put(std::atomic<int>& a, int v) { if (a.load(std::memory_order_relaxed) != v) a.store(v, std::memory_order_relaxed); }
-#endif
 };
 PlDiag g_pl_diag;
 void pl_diag_print(std::FILE* f) {
@@ -16225,10 +16176,14 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        // STRATA_SPLIT_MTP_BATCH=1 (default off): the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv)
-        // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
-        // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
-        static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+#if defined(STRATA_NANO)
+        constexpr bool split_batches = false;   // the MTP block's prompt K/V is the drafter's own pass (mtp.cpp)
+#else
+        // A layer split whose drafter is on the last stage: E-9 (Prefill::draft_kv) runs on the Prefill that ran the chunk.  Not
+        // beside the concurrent prompt read: its first use frees memory (a wait for the device) while that thread serves windows.
+        static const bool piped_concurrent = [] { const char* v = std::getenv("STRATA_PIPED_CONCURRENT"); return v != nullptr && std::atoi(v) != 0; }();
+        const bool split_batches = !mtp_first && !piped_concurrent;
+#endif
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -16239,15 +16194,15 @@ int main(int argc, char** argv) {
             if (g_prompt_stop_req.load()) { e = "cancelled"; return false; }
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-            // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
+            // E-9: batched through the prompt path when it can
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+                use_mtp, multi_gpu, split_batches, strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
                 if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
-                if (multi_gpu) {   // once per process: what this env did
+                if (multi_gpu) {   // once per process: which pass runs
                     static bool said = false;
                     if (!said && (batched || (e.empty() && why != nullptr))) {
                         said = true;
@@ -16255,8 +16210,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
                                                  "split, K/V mode %d)\n", stages.back()->dev, mtp.kv_state().kv_mode);
                         else
-                            std::fprintf(stderr, "strata serve: STRATA_SPLIT_MTP_BATCH=1 declined, the drafter's own pass "
-                                                 "runs: %s\n", why);
+                            std::fprintf(stderr, "strata serve: draft layer prompt K/V by the drafter's own pass: %s\n", why);
                     }
                 }
             }
@@ -16871,6 +16825,27 @@ int main(int argc, char** argv) {
             strata::platform::name_this_thread("strata-adapt");
             strata::aux_cpus::pin_current_thread();
         };
+#if !defined(STRATA_NANO)
+        // the serial loop's round on the same kept thread (a request runs one of the two loops): joined before the next window
+        struct WorkerRound {
+            strata::core::OneWorker& w;
+            bool on = false;
+            void start(std::function<void()> job) { w.submit(std::move(job)); on = true; }
+            bool joinable() const { return on; }
+            void join() { w.wait(); on = false; }
+            ~WorkerRound() { if (on) w.wait(); }
+        };
+        std::vector<float> serial_usage;   // that round's snapshot of the routing counts
+        // Would adapt() swap anything?  Its own rule on each layer's two ends, asked before a thread is woken for the round.  A helper
+        // card's tier, the PCIe share's admission and the overlapped copies have work of their own in every round.
+        const auto round_swaps = [&](const std::vector<float>& usage_snap) -> bool {
+            if (remote_opt || peer.valid() || aov || !drive.d.fetch_avail.empty()) return true;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (strata::core::scan::swap_pays(usage_snap.data() + l * g.n_expert, host_res.data() + l * g.n_expert, (int) g.n_expert, 2.0f, o.adapt_min_gain))
+                    return true;
+            return false;
+        };
+#endif
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
@@ -16887,7 +16862,6 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
-#if defined(STRATA_NANO)
                 namespace scan = strata::core::scan;
                 const int ne = (int) g.n_expert;
                 for (int b = 0; b < ne; b += 64) {   // the missing experts routed often enough
@@ -16895,13 +16869,7 @@ int main(int argc, char** argv) {
                     scan::each_bit(scan::negative_bits(r + b, nb) & scan::at_least_bits(u + b, nb, 2.0f), b, [&](int32_t e) {
                         if (!(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e);
                     });
-#else
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
-#endif
                 }
-#if defined(STRATA_NANO)
                 if (cand.empty()) continue;
                 for (int b = 0; b < ne; b += 64) {   // the resident ones
                     const int nb = std::min(64, ne - b);
@@ -16911,9 +16879,6 @@ int main(int argc, char** argv) {
                     });
                 }
                 if (vict.empty()) continue;
-#else
-                if (cand.empty() || vict.empty()) continue;
-#endif
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
                 const size_t nc = std::min(cand.size(), vict.size());
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
@@ -17043,20 +17008,14 @@ int main(int argc, char** argv) {
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
-#if defined(STRATA_NANO)
             // Without the overlap too: copies nobody submitted wait for whatever driver call comes next, and run beside its window
             if (!swaps.empty()) (void) cudaStreamQuery(adapt_stream);
-#else
-            if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
-#endif
             (void) main_live;
             for (auto& st : stages)
                 if (st->adapt_live) {
                     const strata::core::OnDevice on(st->dev);
                     cudaEventRecord(st->adapt_ev, st->adapt_stream);
-#if defined(STRATA_NANO)
                     (void) cudaStreamQuery(st->adapt_stream);   // submitted now, as the first card's above
-#endif
                 }
             if (peer.valid()) {                   // multi-GPU: the peer takes the next most-routed CPU misses
                 std::vector<int32_t> r0 = host_res;
@@ -17357,17 +17316,9 @@ int main(int argc, char** argv) {
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
-#if !defined(STRATA_NANO)
-                    a_usage = drive.d.usage;
-#endif
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
-#if defined(STRATA_NANO)
                     snapshot_usage(a_usage);
-#else
-                    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
-                    for (float& v : drive.d.usage) v *= o.adapt_decay;
-#endif
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -17519,15 +17470,11 @@ int main(int argc, char** argv) {
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
-#if defined(STRATA_NANO)
             {
                 const int32_t* const r = host_res.data();
                 uint8_t* const y = resident.data();
                 for (size_t i = 0, m = host_res.size(); i < m; ++i) y[i] = r[i] >= 0;
             }
-#else
-            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-#endif
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
@@ -18915,6 +18862,9 @@ int main(int argc, char** argv) {
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
                 std::vector<float> usnap;
                 snapshot_usage(usnap);
+#if !defined(STRATA_NANO)
+                if (round_swaps(usnap))
+#endif
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
@@ -20857,14 +20807,9 @@ int main(int argc, char** argv) {
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
 #if defined(STRATA_NANO)
-#if defined(STRATA_NANO)
             if (use_mtp) mtp.set_embd_rows(sp.embd_rows, geni ? n : 0);   // the drafter embeds the prompt's tokens itself
 #endif
             const bool bad = strata::core::scan::first_outside(ids.data(), ids.size(), n_vocab) < ids.size();
-#else
-            bool bad = false;
-            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
-#endif
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
@@ -20891,13 +20836,7 @@ int main(int argc, char** argv) {
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
                 const int64_t L = (int64_t) pre.size();
-#if defined(STRATA_NANO)
                 if (L < 1 || L > n - 1 || strata::core::shared_prefix(pre, ids) < (size_t) L) return false;
-#else
-                if (L < 1 || L > n - 1) return false;
-                for (int64_t i = 0; i < L; ++i)
-                    if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
-#endif
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
@@ -21116,14 +21055,7 @@ int main(int argc, char** argv) {
                 const std::vector<ImgKey>* deep_imgs = nullptr;
                 auto tokens_match = [&](const std::vector<int32_t>& pre) {
                     const int64_t L = (int64_t) pre.size();
-#if defined(STRATA_NANO)
                     return L >= 1 && L <= n - 1 && strata::core::shared_prefix(pre, ids) == (size_t) L;
-#else
-                    if (L < 1 || L > n - 1) return false;
-                    for (int64_t i = 0; i < L; ++i)
-                        if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
-                    return true;
-#endif
                 };
                 auto consider = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
                     if ((int64_t) pre.size() > std::max(deep, resume) && tokens_match(pre) &&
@@ -23067,12 +22999,7 @@ int main(int argc, char** argv) {
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
-#if defined(STRATA_NANO)
                             if ((int64_t) c.ids.size() <= q && strata::core::shared_prefix(c.ids, ids) == c.ids.size())
-#else
-                            if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                    [](int32_t x, int64_t y) { return (int64_t) x == y; }))
-#endif
                                 sl.checks.push_back(c);
                         yielded_at = q;
                         yielded_slot = ys;
@@ -23097,7 +23024,7 @@ int main(int argc, char** argv) {
                 // its next chunk (Prefill::stop_at_chunk): the pipeline is drained there and the part read gives
                 // way as below, or the read goes on from there.
                 // Not where a read's thread allocates or frees (the idle stage's help, STRATA_PREFILL_HELP; the batched
-                // draft K/V, STRATA_SPLIT_MTP_BATCH: a free waits for the device), where serving a doorbell makes a
+                // draft K/V stays off instead: a free waits for the device), where serving a doorbell makes a
                 // CUDA call (--pcie-mode dma, the Foresight swap space STRATA_FS_SLOTS, the helper caches), and where
                 // the expert source recycles the buffers it hands out (the GGUF in place, an unbuffered source, the
                 // I/O read-ahead: one thread at a time).  Pictures are read the usual way (their rows go up through
@@ -23111,7 +23038,6 @@ int main(int argc, char** argv) {
                     };
                     strata::program::ConcurrentReadSetup s;
                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
-                    s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
                     s.fs_slots = env_on("STRATA_FS_SLOTS");
                     s.pcie_dma = o.pcie_mode == "dma";
                     // (--remote-expert-opt works only through a helper cache, so without one it does not count)
@@ -23796,11 +23722,7 @@ int main(int argc, char** argv) {
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
                 sfx.reset();
-#if defined(STRATA_NANO)
                 sfx.append(ids.data(), ids.size());
-#else
-                for (int64_t t : ids) sfx.append((int32_t) t);
-#endif
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -23900,15 +23822,11 @@ int main(int argc, char** argv) {
                 return true;
             };
             const int64_t rounds_at_start = rounds;
-#if defined(STRATA_NANO)
             {
                 const size_t at = consumed.size();
                 consumed.resize(at + (size_t) p);
                 strata::core::scan::narrow(ids.data(), (size_t) p, consumed.data() + at);
             }
-#else
-            for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
-#endif
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
@@ -24162,7 +24080,11 @@ int main(int argc, char** argv) {
                 adapt_fence = [&]() {
                     stage_record(fence_ev);
                     // (asleep between two questions: asked without a pause, the wait took a core for up to two windows)
+#if defined(STRATA_NANO)
                     while (!stage_passed(fence_ev)) std::this_thread::sleep_for(std::chrono::microseconds(500));
+#else
+                    while (!stage_passed(fence_ev)) strata::platform::nap_us(500);
+#endif
                 };
                 src.prepare_overrides();
                 // The swaps land in two steps.  Once their copies are done, the incoming experts are resident (the plans
@@ -24221,6 +24143,9 @@ int main(int argc, char** argv) {
                 auto pl_round = [&]() {
                     pl_round_due = false;
                     snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
+#if !defined(STRATA_NANO)
+                    if (!round_swaps(pl_usage)) return;
+#endif
                     pl_job = PlJob::Adapt;
                     pl_submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
                 };
@@ -24304,7 +24229,6 @@ int main(int argc, char** argv) {
                 }();
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
                 while (true) {
-#if defined(STRATA_NANO)
                     {   // this thread is the only writer
                         PlDiag& pd = g_pl_diag;
                         pd.iters.store(pd.iters.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -24317,17 +24241,6 @@ int main(int argc, char** argv) {
                         PlDiag::put(pd.doomed, doomed ? 1 : 0);
                         PlDiag::put(pd.ending, ending ? 1 : 0);
                     }
-#else
-                    g_pl_diag.iters.fetch_add(1, std::memory_order_relaxed);
-                    g_pl_diag.a_seq.store(A.seq, std::memory_order_relaxed);
-                    g_pl_diag.a_bits.store(pw_bits(A), std::memory_order_relaxed);
-                    g_pl_diag.b_bits.store(pw_bits(B), std::memory_order_relaxed);
-                    g_pl_diag.d_bits.store(pw_bits(D), std::memory_order_relaxed);
-                    g_pl_diag.chain_kind.store(chain_kind, std::memory_order_relaxed);
-                    g_pl_diag.chain_live.store(mtp.chain_live() ? 1 : 0, std::memory_order_relaxed);
-                    g_pl_diag.doomed.store(doomed ? 1 : 0, std::memory_order_relaxed);
-                    g_pl_diag.ending.store(ending ? 1 : 0, std::memory_order_relaxed);
-#endif
                     // ---- --adapt-async: the round in flight moves on between verdicts too (at most every 0.5 ms)
                     if (ajob && astate != AState::Idle) {
                         const double t = ms_now();
@@ -25289,13 +25202,23 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                // the adaptive tier beside the commit and the draft (as in generate)
+#if defined(STRATA_NANO)
+                std::thread adapt_thr;
+#else
+                WorkerRound adapt_thr{pl_worker};
+#endif
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+#if defined(STRATA_NANO)
                     std::vector<float> usnap;
                     snapshot_usage(usnap);
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+#else
+                    snapshot_usage(serial_usage);
+                    if (round_swaps(serial_usage)) adapt_thr.start([&] { pl_worker_here(); adapt_ok = adapt(serial_usage); });
+#endif
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
@@ -26159,7 +26082,8 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                             (unsigned long long) look,
+                             (double) miss * (double) strata::kernels::kv_block_bytes(strata::core::qsa_shapes(g), strata::core::qsa_kv_format(ss.qsa_states[ss.qsa_primary()])) / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
 #if defined(STRATA_NANO)
@@ -27492,13 +27416,8 @@ int main(int argc, char** argv) {
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-#if defined(STRATA_NANO)
                 std::vector<float> usnap(drive.d.usage.size());
                 strata::core::scan::usage_round(drive.d.usage.data(), usnap.size(), nullptr, o.adapt_decay, usnap.data());
-#else
-                std::vector<float> usnap = drive.d.usage;
-                for (float& v : drive.d.usage) v *= o.adapt_decay;
-#endif
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);

@@ -1779,11 +1779,7 @@ void FileExpertSource::close() {
     xstage_cap_ = 0;
     xstage_blob_ = 0;
     override_.clear();
-#if defined(STRATA_NANO)
     clear_staged();
-#else
-    staged_.clear();
-#endif
     exchange_storage_.clear();
     exchanges_ = 0;
     file_reads_.store(0);
@@ -3549,36 +3545,22 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     }
     std::vector<DWORD>& got = sc.got;
     got.assign(sc.req.size(), 0);
-#if defined(STRATA_NANO)
     // each request's windows are copied out as soon as it is in, while the later ones still arrive (sc.order lists the windows
     // by request); every request issued is waited for, also after a failure
     size_t w = 0;
     for (size_t q = 0; q < issued; ++q) {
-#else
-    for (size_t q = 0; q < issued; ++q)
-#endif
         if (!GetOverlappedResult(sc.req[q].h, &sc.ov[q], &got[q], TRUE)) ok = false;
-#if defined(STRATA_NANO)
         for (; ok && w < sc.order.size() && sc.win[sc.order[w]].req == q; ++w) {
             const Window& x = sc.win[sc.order[w]];
             // a request may run past the end of the file: only the role's own bytes have to arrive
             if ((uint64_t) got[q] < x.in_req + x.skip + x.n) ok = false;
-            else if (x.fmt == nullptr) std::memcpy(x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, (size_t) x.n);
-            else ok = role_to_blob(*x.fmt, x.e, x.role, x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, x.n);
-        }
-#else
-    if (!ok || issued < sc.req.size()) return false;
-    for (const Window& x : sc.win) {
-        // a request may run past the end of the file: only the role's own bytes have to arrive
-        if ((uint64_t) got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
-#endif
-    }
 #if defined(STRATA_NANO)
-    return ok && w == sc.order.size();
-#else
-    return true;
+            else if (x.fmt != nullptr) ok = role_to_blob(*x.fmt, x.e, x.role, x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, x.n);
 #endif
+            else std::memcpy(x.dst + x.at, sc.buf + sc.req[q].pos + x.in_req + x.skip, (size_t) x.n);
+        }
+    }
+    return ok && w == sc.order.size();
 #elif defined(__linux__)
     // Linux: O_DIRECT descriptors (open_direct) and the kernel's asynchronous reads - every window of the batch is
     // queued with one io_submit before the first wait, so the drive sees the batch as one queue, as the overlapped
@@ -4667,13 +4649,9 @@ bool FileExpertSource::pin_cache_complement(
     std::vector<uint8_t> split_gpu_less;
     if (split_pin) {
         split_gpu_less.assign(offsets.size(), 0);
-#if defined(STRATA_NANO)
         const uint64_t* const off = offsets.data();
         uint8_t* const none = split_gpu_less.data();
         for (size_t i = 0, m = offsets.size(); i < m; ++i) none[i] = off[i] != kNoComplement;
-#else
-        for (size_t i = 0; i < offsets.size(); ++i) split_gpu_less[i] = offsets[i] != kNoComplement;
-#endif
     }
     int64_t stage_lent = 0;
     uint64_t stage_lent_bytes = 0;
@@ -5472,13 +5450,11 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
     return xstage_ + (size_t) q * (size_t) xstage_blob_;
 }
 
-#if defined(STRATA_NANO)
 void FileExpertSource::clear_staged() {
     for (const Exchange& x : staged_) staged_in_[x.in] = staged_q_[(size_t) x.q] = 0;
     staged_.clear();
 }
 
-#endif
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
     if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
         exchange_buffer(q, layer) == nullptr) return false;
@@ -5486,15 +5462,10 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
     if (override_[i_out] != nullptr) return false;
-#if defined(STRATA_NANO)
     if (staged_in_.size() != (size_t) blobs_) staged_in_.assign((size_t) blobs_, 0);
     if (staged_q_.size() < (size_t) xstage_cap_) staged_q_.resize((size_t) xstage_cap_, 0);
     if (staged_in_[i_in] != 0 || staged_q_[(size_t) q] != 0) return false;   // already in a staged exchange
     staged_in_[i_in] = staged_q_[(size_t) q] = 1;
-#else
-    for (const Exchange& x : staged_)
-        if (x.in == i_in || x.q == q) return false;
-#endif
     override_[i_out] = exchange_buffer(q, layer);
     staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer]});
     return true;
@@ -5553,11 +5524,7 @@ int64_t FileExpertSource::commit_exchanges() {
         override_[x.out] = nullptr;
     }
     fs_hold_staged(false);
-#if defined(STRATA_NANO)
     clear_staged();
-#else
-    staged_.clear();
-#endif
     exchanges_ += n;
     return n;
 }
@@ -5785,11 +5752,7 @@ int64_t FileExpertSource::commit_flip() {
         override_[x.out] = nullptr;
     }
     fs_hold_staged(false);
-#if defined(STRATA_NANO)
     clear_staged();
-#else
-    staged_.clear();
-#endif
     exchanges_ += n;
     return n;
 }

@@ -7357,39 +7357,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_DF_PLE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 2013,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "4058aa782b",
-   "first_date": "2026-11-17",
-   "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
-   "status": "research",
-   "owner": "core",
-   "note": "[auto] not documented for users; code default not readable from the call",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_DF_QB_Q4",
    "backends": [
     "cuda-hip"
@@ -7643,16 +7610,9 @@
   {
    "name": "STRATA_DOORBELL_STORE",
    "backends": [
-    "hip",
     "sycl"
    ],
    "reads": [
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 359,
-     "backend": "hip",
-     "fn": "env_on"
-    },
     {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 190,
@@ -65535,52 +65495,6 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] Tunes the split miss-cost model. [src/program/generate.cpp:5930]",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_SPLIT_MTP_BATCH",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 15299,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 21745,
-     "backend": "cuda-hip",
-     "fn": "env_on"
-    }
-   ],
-   "parse": "string",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/BATCHING.md:291",
-    "docs/MULTI_GPU.md:149",
-    "docs/MULTI_GPU.md:295",
-    "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:109",
-    "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:134",
-    "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:78"
-   ],
-   "first_commit": "4058aa782b",
-   "first_date": "2026-11-17",
-   "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
-   "status": "opt-in",
-   "owner": "program",
-   "note": "[reviewed] \"prompt 32K +7.5% (10 of 10), decode flat\"; shipped as opt-in. [release-v0.1.42.md:73]",
    "retire_after": "",
    "retired_in": ""
   },
