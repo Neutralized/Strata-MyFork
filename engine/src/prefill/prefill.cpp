@@ -868,7 +868,17 @@ inline int ring_budget_slots() {
     const int cap = ring_cap();
     return (int) (n <= 0 ? 0 : (n > cap ? cap : n));
 }
+#if defined(STRATA_NANO)
 inline int ring_slots(size_t T) {
+#else
+int g_ring_limit = 0;   // Prefill::set_ring_limit
+inline int ring_rule(size_t T);
+inline int ring_slots(size_t T) {
+    const int r = ring_rule(T);
+    return g_ring_limit > 0 && r > STAGE ? std::min(r, std::max(g_ring_limit, STAGE_GRP)) : r;
+}
+inline int ring_rule(size_t T) {
+#endif
     const char* v = std::getenv("STRATA_PREFILL_RING");
 #if defined(STRATA_USE_HIP)
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; STRATA_HIP_WMMA=1 or auto elsewhere / forced, on a card that
@@ -4113,6 +4123,10 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 void Prefill::set_ring_override(int slots) { g_ring_override = slots > 0 ? slots : 0; }
+#if !defined(STRATA_NANO)
+static_assert(Prefill::kRingLeast == STAGE_GRP);
+void Prefill::set_ring_limit(int slots) { g_ring_limit = std::getenv("STRATA_PREFILL_RING") == nullptr ? std::max(slots, 0) : 0; }
+#endif
 void Prefill::set_ring_budget(int slots, int64_t small_max) {
     g_ring_budget = slots > 0 ? slots : 0;
     g_ring_small_max = small_max > 0 ? small_max : 0;

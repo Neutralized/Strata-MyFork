@@ -184,6 +184,11 @@ public:
     /// #340: the streamed ring's slot count for chunks that stream every expert, instead of the pinned-share rule
     /// (0 = that rule). Set before any `bytes_needed`/`init` (both count the ring); STRATA_PREFILL_RING still wins.
     static void set_ring_override(int slots);
+#if !defined(STRATA_NANO)
+    /// A lent layout's staging slots (staging_ring_rule.hpp): at most this many in every size and layout made until it is set back to 0.
+    static void set_ring_limit(int slots);
+    static constexpr int kRingLeast = 32;       ///< the staged walk's slots, which every layout has
+#endif
     /// #583: the auto chunk scan's byte-budget ring, for chunks above `small_max` (0.1.39's auto chunk: a prompt that
     /// fits it keeps 0.1.39's ring).  0 slots = none.  A layer split's set_ring_override and STRATA_PREFILL_RING win.
     static void set_ring_budget(int slots, int64_t small_max);

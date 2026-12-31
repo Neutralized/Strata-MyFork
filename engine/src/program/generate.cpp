@@ -160,6 +160,7 @@
 #include "strata/program/split_walk.hpp"
 #include "strata/program/gpu_report.hpp"
 #include "strata/prefill/loan_rules.hpp"
+#include "strata/prefill/staging_ring_rule.hpp"
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/equal_cut_rule.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
@@ -22727,6 +22728,9 @@ int main(int argc, char** argv) {
                         if (!refill_one(p, e)) return false;
                     }
                     const strata::core::OnDevice on(p.dev);
+#if !defined(STRATA_NANO)
+                    struct RingLimitEnd { ~RingLimitEnd() { Prefill::set_ring_limit(0); } } ring_limit_end;
+#endif
                     int64_t want_p = want;
                     int64_t tail_p = -1;   // the tail the layout is laid out with (-1: floor - 1)
                     int32_t first = p.first_now;
@@ -22746,13 +22750,28 @@ int main(int argc, char** argv) {
                             return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail(tokens, w, floor_t), floor_t);
                         };
                         tail_p = tail_for(want_p);
-                        int64_t need_p = part_slots(p, want_p, tail_p);
+#if defined(STRATA_NANO)
+                        const auto& lent_slots = part_slots;
+#else
+                        // a streamed layout takes no more staging slots than two of its layers' missing experts (staging_ring_rule.hpp); the limit
+                        // of the last call holds until this participant is laid out
+                        const auto lent_slots = [&](const PfPart& p, int64_t w, int64_t tail) -> int64_t {
+                            Prefill::set_ring_limit(0);
+                            if (const int rule = (int) Prefill::ring_slots_for(w); rule > Prefill::kRingLeast)
+                                Prefill::set_ring_limit(strata::prefill::staging_ring(host_res.data(), p.lb, p.le, g.n_expert, Prefill::kRingLeast, rule, [&](int s) {
+                                    Prefill::set_ring_limit(s);
+                                    return (int64_t) p.cache->slots() - part_slots(p, w, tail);
+                                }));
+                            return part_slots(p, w, tail);
+                        };
+#endif
+                        int64_t need_p = lent_slots(p, want_p, tail_p);
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                         if (pf_declined_eq > 0 && want == want_full) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
-                            const int64_t eq_need = part_slots(p, eq_w, eq_tail);
+                            const int64_t eq_need = lent_slots(p, eq_w, eq_tail);
                             if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - (int64_t) g_lend_keep)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
@@ -22762,12 +22781,15 @@ int main(int argc, char** argv) {
                                 tail_p = eq_tail;
                                 need_p = eq_need;
                             }
+#if !defined(STRATA_NANO)
+                            else need_p = lent_slots(p, want_p, tail_p);   // (the limit is this layout's again)
+#endif
                         }
 #endif
                         while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
-                            need_p = part_slots(p, want_p, tail_p);
+                            need_p = lent_slots(p, want_p, tail_p);
                         }
                         if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
