@@ -1453,6 +1453,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        route_cnt_ = b.take<uint32_t>(1);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -3304,12 +3305,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
+        // the router's product and its top 10 in one launch, with the bits of the two; not where the shared expert's gate or an adapter joins them
+#ifdef STRATA_WITH_LOOP
+        const bool route_loop = has_gate_l;
+#else
+        const bool route_loop = false;
+#endif
+        const bool route_joined = dec_batch && !route_loop && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_sgi == nullptr && native_router_enabled() &&
+                                  (n > 1 || layer_native_bf16_enabled()) && n <= kDecRouteMaxT && dec_route_ok(N, NE, K);
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
         const bool route_native_multi = dec_batch && w_router != nullptr && native_router_enabled() &&
                                         ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
 #endif
+        if (route_joined) {
+            DecRoute a;
+            a.w = (const uint16_t*) w_router->data; a.x = mixed_ + tb * N; a.ldx = N;
+            a.logits = logits_ + tb * NE; a.ids = ids_ + tb * K; a.weights = w_ + tb * K; a.count = route_cnt_;
+            try { dec_route(a, N, n, cs); } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+        } else
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr) {
             try {
@@ -3373,7 +3388,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (route_joined || dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000

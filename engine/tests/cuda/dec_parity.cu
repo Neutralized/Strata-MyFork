@@ -14,6 +14,7 @@ using namespace dt;
 void shared_expert_checks();   // dec_layers.cu
 void recurrent_checks();
 void recurrent_block_time();
+void route_checks();
 void prepare_checks();   // dec_attention_parity.cu
 void selection_checks();
 void attend_checks();
@@ -147,6 +148,7 @@ int main(int argc, char** argv) {
         for (int set = 0; set < 32; ++set) { g_times = set == 0; hc_checks(); }
     g_times = true;
     if (part.empty() || part == "head") head_checks();
+    if (part.empty() || part == "route") route_checks();
     if (part.empty() || part == "q8recurrent") q8_recurrent_checks();
     if (part.empty() || part == "q8shared") q8_shared_checks();
     line_verdicts();

@@ -7,6 +7,7 @@
 #include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/window_limits.hpp"
 
+#include <cfloat>
 #include <stdexcept>
 #include <string>
 
@@ -23,10 +24,47 @@ constexpr int DP_ROWS = 8;
 
 struct DpPart { const uint16_t *w, *w2; float* y; const float *a, *b; int64_t ldy; int n_out, out, end; };
 struct DpArgs { DpPart p[kDecParts]; const float* x; int64_t ldx; int k; };
+struct DpRoute : DpArgs { int32_t* ids; float* weights; uint32_t* count; };
+
+/// native_router.cu's top 10 of 512, one wave a token, the same arithmetic in the same order: the softmax over all experts, a NaN last, of
+/// equal probabilities the expert with the lower number, the weights over the sum of the selected ones.
+__device__ __forceinline__ void top10(STRATA_CARD const float* logits, STRATA_CARD int32_t* ids, STRATA_CARD float* weights) {
+    constexpr int V = 16, K = 10;
+    const int lane = threadIdx.x & 31;
+    float p[V], top = -INFINITY, sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) { p[i] = logits[lane + i * 32]; top = fmaxf(top, p[i]); }
+    top = lanes::lane_fmax(top);
+#pragma unroll
+    for (int i = 0; i < V; ++i) { p[i] = expf(p[i] - top); sum += p[i]; }
+    const float r = 1.0f / lanes::lane_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) { p[i] *= r; if (__isnanf(p[i])) p[i] = -FLT_MAX; }
+    float mine = 0.0f, picked = 0.0f;
+#pragma unroll 1
+    for (int k = 0; k < K; ++k) {
+        float best = p[0];
+        int at = 0;
+#pragma unroll
+        for (int i = 1; i < V; ++i) if (p[i] > best) { best = p[i]; at = i; }
+        const uint64_t w = lanes::lane_max(((uint64_t) lanes::order_key(best) << 32) | (uint32_t) ~(lane + at * 32));   // the largest; of equals the lowest expert
+        const int e = (int) ~(uint32_t) w;
+        if ((e & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < V; ++i) if (i == at) p[i] = -INFINITY;   // no indexed store: the values stay in registers
+            ids[k] = e;
+            picked += best;
+        }
+        const float b = lanes::lane_read(best, e & 31);
+        if (k == lane) mine = b;
+    }
+    const float inverse = 1.0f / fmaxf(lanes::lane_sum(picked), 6.103515625e-5f);
+    if (lane < K) weights[lane] = mine * inverse;
+}
 
 // L: weights a lane and step (8, or 4 for a width that is not whole 256)
-template <int T, int L, int NW, int U>
-__global__ void __launch_bounds__(NW * 32) dec_products_kernel(const DpArgs a) {
+template <int T, int L, int NW, int U, typename A = DpArgs>
+__global__ void __launch_bounds__(NW * 32) dec_products_kernel(const A a) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     int i = 0, b = (int) blockIdx.x;
 #pragma unroll 1
@@ -92,13 +130,27 @@ __global__ void __launch_bounds__(NW * 32) dec_products_kernel(const DpArgs a) {
     }
     lanes::lds_barrier();
     const int e = threadIdx.x;
-    if (e >= V) return;
+    if constexpr (!std::is_same_v<A, DpRoute>) if (e >= V) return;
     auto total = [&](int j) {
         float s = part[0][j] + part[1][j];
         if constexpr (NW >= 4) s += part[2][j] + part[3][j];
         if constexpr (NW == 5) s += part[4][j];
         return s;
     };
+    if constexpr (std::is_same_v<A, DpRoute>) {
+        __shared__ int last;
+        if (e < V) lanes::global_mem(p.y)[(size_t) (e / DP_ROWS) * p.ldy + row0 + e % DP_ROWS] = total(e);
+        __threadfence();
+        __syncthreads();
+        if (e == 0) last = atomicAdd(a.count, 1u) + 1 == gridDim.x;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();   // the other blocks' rows
+        for (int t = wave; t < T; t += NW)
+            top10(lanes::global_mem((const float*) p.y) + (size_t) t * p.ldy, lanes::global_mem(a.ids) + t * 10, lanes::global_mem(a.weights) + t * 10);
+        if (e == 0) *a.count = 0;
+        return;
+    }
     const int t = e / DP_ROWS, r = e % DP_ROWS, row = row0 + r;
     if (row >= p.n_out || (pair && r >= DP_ROWS / 2)) return;
     float s = total(e);
@@ -130,7 +182,32 @@ void dp_launch(const DpArgs& a, unsigned blocks, cudaStream_t st) {
     else dec_products_kernel<T, 8, 2, 1><<<blocks, 64, 0, st>>>(a);
 }
 
+template <int T>
+void dp_route(const DpRoute& a, unsigned blocks, cudaStream_t st) { dec_products_kernel<T, 8, 5, 1, DpRoute><<<blocks, 160, 0, st>>>(a); }
+
 }  // namespace
+
+bool dec_route_ok(int64_t k, int64_t n_expert, int64_t top) { return k == 2560 && n_expert == 512 && top == 10; }
+void dec_route(const DecRoute& r, int64_t k, int T, void* stream) {
+    if (!dec_route_ok(k, 512, 10) || T < 1 || T > kDecRouteMaxT || !r.w || !r.x || r.ldx < k || !r.logits || !r.ids || !r.weights || !r.count ||
+        (((uintptr_t) r.w | (uintptr_t) r.x) & 3u) != 0)
+        throw std::invalid_argument("dec_route: invalid arguments");
+    DpRoute a{};
+    const int blocks = 512 / DP_ROWS;
+    a.p[0] = {r.w, nullptr, r.logits, nullptr, nullptr, 512, 512, kDecPlain, blocks};
+    a.x = r.x; a.ldx = r.ldx; a.k = (int) k;
+    a.ids = r.ids; a.weights = r.weights; a.count = r.count;
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (T) {
+        case 1: dp_route<1>(a, blocks, st); break;
+        case 2: dp_route<2>(a, blocks, st); break;
+        case 3: dp_route<3>(a, blocks, st); break;
+        case 4: dp_route<4>(a, blocks, st); break;
+        default: dp_route<5>(a, blocks, st); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("dec_route launch: ") + cudaGetErrorString(e));
+}
 
 bool dec_products_ok(int64_t k) {
     if (k <= 0 || k > (1 << 20) || k % 128 != 0) return false;
@@ -176,6 +253,8 @@ void dec_products(const DecPart* parts, int n, const float* x, int64_t ldx, int6
 #else
 bool dec_products_ok(int64_t) { return false; }
 void dec_products(const DecPart*, int, const float*, int64_t, int64_t, int, void*) { throw std::runtime_error("dec_products: not in this build"); }
+bool dec_route_ok(int64_t, int64_t, int64_t) { return false; }
+void dec_route(const DecRoute&, int64_t, int, void*) { throw std::runtime_error("dec_route: not in this build"); }
 #endif
 
 }  // namespace strata::kernels

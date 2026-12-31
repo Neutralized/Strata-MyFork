@@ -2,8 +2,10 @@
 #include "dec_parity.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/dec_products.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dec_recurrent.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/native_router.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -228,6 +230,87 @@ void recurrent_checks() {
         Buf<float>* s[2] = {&d0, &d1};
         const double o = micros(64, [&](int i) { old(*s[i & 1], T, 0); }), b = micros(64, [&](int i) { now({group(*s[i & 1], 0, T)}, 0); });
         std::printf("  T%d %.1f/%.1f", T, o, b);
+    }
+    std::printf("\n");
+}
+
+/// the router with its top 10 of 512: one launch against two, bit for bit
+void route_checks() {
+    const int N = (int) G.n_embd, NE = 512, K = 10, T = k::kDecRouteMaxT, L = 64;
+    if (!k::dec_route_ok(N, G.n_expert, G.n_expert_used)) { std::printf("route                  not for this shape\n"); return; }
+    Buf<uint32_t> count(1);
+    count.fill(0);
+    Buf<uint16_t> dw((size_t) L * NE * N);
+    Buf<float> dx((size_t) L * T * N), l0((size_t) L * T * NE), l1((size_t) L * T * NE), w0((size_t) L * T * K), w1((size_t) L * T * K);
+    Buf<int32_t> i0((size_t) L * T * K), i1((size_t) L * T * K);
+    auto old = [&](int c, int n) {   // one token: moe_route's two launches
+        if (n == 1) {
+            k::bf16_gemv_fp32_mmvf(dx.at((size_t) c * T * N, N), dw.at((size_t) c * NE * N, (size_t) NE * N), l0.at((size_t) c * T * NE, NE), N, NE, g_st);
+            k::native_router_top10(l0.p() + (size_t) c * T * NE, i0.at((size_t) c * T * K, K), w0.at((size_t) c * T * K, K), g_st);
+            return;
+        }
+        k::bf16_gemv_fp32_mmvf_multi(dx.at((size_t) c * T * N, (size_t) n * N), N, dw.at((size_t) c * NE * N, (size_t) NE * N), l0.at((size_t) c * T * NE, (size_t) n * NE), NE, N, NE, n, g_st);
+        k::native_router_top10_multi(l0.p() + (size_t) c * T * NE, i0.at((size_t) c * T * K, (size_t) n * K), w0.at((size_t) c * T * K, (size_t) n * K), n, g_st);
+    };
+    auto now = [&](int c, int n) {
+        k::DecRoute a;
+        a.w = dw.at((size_t) c * NE * N, (size_t) NE * N); a.x = dx.at((size_t) c * T * N, (size_t) n * N); a.ldx = N; a.logits = l1.at((size_t) c * T * NE, (size_t) n * NE);
+        a.ids = i1.at((size_t) c * T * K, (size_t) n * K); a.weights = w1.at((size_t) c * T * K, (size_t) n * K); a.count = count.p();
+        k::dec_route(a, N, n, g_st);
+    };
+    auto same = [&](const char* what, int n) {
+        const size_t a = differ(l0.get(), l1.get(), l0.n), b = differ(i0.get(), i1.get(), i0.n), c = differ(w0.get(), w1.get(), w0.n);
+        if (a || b || c) fail(std::string("route, ") + what + ", T = " + std::to_string(n) + ": " + std::to_string(a) + " logits, " + std::to_string(b) + " ids, " + std::to_string(c) + " weights differ");
+        if (count.get()[0] != 0) fail("route: the counter is not 0 behind the launch");
+    };
+    auto clear = [&] { for (Buf<float>* b : {&l0, &l1, &w0, &w1}) b->fill(); i0.fill(); i1.fill(); };
+    auto w = weights(dw.n, 0.02f);
+    auto x = rows(dx.n, 1.0f);
+    dw.put(w); dx.put(x);
+    clear(); now(0, 1); sync(); old(0, 1); sync(); same("first launch", 1);
+    size_t launches = 0;
+    for (int round = 0; round < 3; ++round)
+        for (int n = 1; n <= T; ++n) {   // L routers in a recorded graph, one behind the other: a block that counts too early would read rows not yet there
+            clear();
+            for (int c = 0; c < L; ++c) old(c, n);
+            replay([&] { for (int c = 0; c < L; ++c) now(c, n); });
+            same("random rows", n);
+            launches += L;
+        }
+    // logits made by hand: x[t] picks column t of the weights
+    std::fill(w.begin(), w.end(), (uint16_t) 0); std::fill(x.begin(), x.end(), 0.0f);
+    for (int c = 0; c < L; ++c)
+        for (int t = 0; t < T; ++t) {
+            const int kind = (c + t) % 8;
+            x[((size_t) c * T + t) * N + t] = kind == 6 ? INFINITY : kind == 7 ? NAN : 1.0f;
+            for (int r = 0; r < NE; ++r) {
+                const uint32_t q = g_rng();
+                const float v = kind == 0 ? 0.0f : kind == 1 ? (float) (q % 5) : kind == 2 ? (float) (q % 3) * 40.0f - 40.0f : kind == 3 ? -(float) (q % 200) : kind == 4 ? (r == 300 ? 200.0f : -(float) (q % 7))
+                              : kind == 5 ? 1.0f + (float) (q % 3) * 0.0078125f : (float) (q % 3) - 1.0f;
+                w[((size_t) c * NE + r) * N + t] = bf16(v);
+            }
+        }
+    dw.put(w); dx.put(x);
+    for (int n : {1, T}) {
+        clear();
+        for (int c = 0; c < L; ++c) old(c, n);
+        replay([&] { for (int c = 0; c < L; ++c) now(c, n); });
+        same("ties, infinities and NaN", n);
+        launches += L;
+    }
+    {   // the control: the expert of the first pick loses its logit
+        const int e = i1.get()[1 * K];   // token 1 of router 0: kind 1
+        w[(size_t) e * N + 1] = bf16(-1.0f);
+        dw.put(w); now(0, T); sync();
+        if (!differ(i0.get(), i1.get(), i0.n)) fail("route: the control saw nothing");
+    }
+    for (const Buf<float>* b : {&l1, &w1}) b->guards("route");
+    i1.guards("route's ids"); count.guards("route's counter");
+    std::printf("route                  %zu launches: the same logits, ids and weights as the two before%s\n", launches, g_fail ? "  (FAILED)" : "");
+    std::printf("%-22s us old/new:", "");
+    for (int n = 1; n <= T; ++n) {
+        const auto [a, b] = turns(L, [&](int c) { old(c, n); }, [&](int c) { now(c, n); });
+        std::printf("  T%d %.1f/%.1f", n, a, b);
     }
     std::printf("\n");
 }

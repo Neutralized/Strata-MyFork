@@ -36,4 +36,19 @@ bool dec_products_ok(int64_t k);
 /// parts[0 .. n) of the T rows x[t * ldx], one launch.  T: 1 .. kWindowMaxT (above 8 in slices).  y must not overlap x.
 void dec_products(const DecPart* parts, int n, const float* x, int64_t ldx, int64_t k, int T, void* stream);
 
+/// A router of 512 experts and its top 10 in one launch: logits [T][512] = w x, then ids and weights [T][10] as native_router_top10_multi
+/// makes them, bit for bit.  The last block to finish its rows takes the top 10; *count (on the card) is 0 before and after.
+struct DecRoute {
+    const uint16_t* w = nullptr;   ///< [512][k] bf16
+    const float* x = nullptr;      ///< [T][ldx]
+    int64_t ldx = 0;
+    float* logits = nullptr;
+    int32_t* ids = nullptr;
+    float* weights = nullptr;
+    uint32_t* count = nullptr;
+};
+inline constexpr int kDecRouteMaxT = 5;   ///< from 6 tokens on the two launches are faster
+bool dec_route_ok(int64_t k, int64_t n_expert, int64_t top);
+void dec_route(const DecRoute& a, int64_t k, int T, void* stream);
+
 }  // namespace strata::kernels
