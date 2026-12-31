@@ -35,6 +35,7 @@ macro(strata_hip_pf_own)
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_fused_iq_q36.cu
+      src/prefill/moe_fused_q8.cu
       src/prefill/moe_f16_kq.cu
       src/prefill/moe_p1a.cu
       src/prefill/moe_helpers.cu)

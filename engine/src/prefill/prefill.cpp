@@ -82,6 +82,8 @@
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_ws.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/prefill/moe_fused_q8.hpp"
+#include "strata/kernels/q8_experts.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
@@ -234,6 +236,11 @@ bool p1a_takes_pair(int, int) { return false; }
 bool h11p_wanted() { return false; }
 bool h11p_takes_pair(int, int) { return false; }
 void hadamard128_rows(float*, int64_t, int64_t, const float*, void*) {}
+#if STRATA_Q8_PROMPT
+void q8_quantize_act(const float*, int64_t, int64_t, void*, void*) {}
+void q8_tiles(void*, int, void*) {}
+void q8_experts(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
+#endif
 }  // namespace strata::prefill::fused
 namespace strata::prefill::fp4_tc {
 bool built() { return false; }
@@ -2714,6 +2721,15 @@ bool p1a_pack() {
 #endif
     return any;
 }
+// Bytes of the fused kernels' activation rows, the layer's input and H, for every layer of the loaded pack: a Q8_0 / Q8_0 layer's have 16 bits a value.
+size_t fused_act_bytes(int64_t rows, int64_t cols) {
+#if STRATA_Q8_PROMPT
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (lay.native && std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) { return fused::q8_pair(f.gu_type, f.d_type); }))
+        return std::max(fused::q8_act_bytes(rows, cols), fused::act_bytes(rows, cols));
+#endif
+    return fused::act_bytes(rows, cols);
+}
 struct MoeBufs { size_t gu, h, xq, hq; };
 // `tail` (>= 0, fused only): the MMQ rows a chunk below the floor may bring, in tokens (a lent layout sized for its
 // segment's own last chunk, loan_rules.hpp); -1: stream_all_min() - 1, as the start-up layout.
@@ -2729,8 +2745,8 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
     // STRATA_PF_P1A=1 (gfx1151 only; on by default on Windows gfx1151) and a pack with P1A layers: H holds FP16 rows (n_ff halves a routed row)
     const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
     return {std::max<size_t>(ts * K * kFF2, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max<size_t>(std::max<size_t>(ts * K * kFF, (fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4), h_p1a),
-            std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
+            std::max<size_t>(std::max<size_t>(ts * K * kFF, (fused_act_bytes((int64_t) (T * K), kFF) + 3) / 4), h_p1a),
+            std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused_act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), kFF)};
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
@@ -6608,6 +6624,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const float* had_sh = had_d ? m.had_sh[(size_t) l] : nullptr;
                     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+                    const bool q8_l = lay.native && fused::q8_pair(mmq_gt, mmq_dt);   // on the fused kernels: the Q8_0 ones (moe_fused_q8.hpp)
                     // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
                     // fused_ring() sized the ring and the buffers for it.  Without MMQ the share is always declined: the
                     // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
@@ -6680,8 +6697,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         } else if (static bool said = false; !said) {
                             said = true;
-                            std::fprintf(stderr, "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, "
-                                                 "#136)\n");
+                            std::fprintf(stderr, fused_nat && q8_l ? "strata: prompt experts from 16-bit activations (Q8_0 weights)\n"
+                                                                   : "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, #136)\n");
                         }
                         pt.mark(kPfGather, cs);
                         // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
@@ -6690,7 +6707,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
-                        } else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        } else if (fused_nat && q8_l) fused::q8_quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                        else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
@@ -6698,6 +6716,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        if (fused_nat && q8_l) fused::q8_tiles(m.GU, (int) m.g->n_expert, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -6718,7 +6737,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int n = v ? std::atoi(v) : 0;
                             return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
                         }();
-                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
+                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && !q8_l && pf_batch > fused::kMaxBatch && fused::native_wide();
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
@@ -6764,12 +6783,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     wb->e1 = b.e1;
                                     fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
                                                           m.H, m.Dm, m.cs);
+                                } else if (q8_l) {
+                                    fused::q8_experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 } else {
                                     fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                                           m.Dm, m.cs);
                                 }
-                                dm16_used = fused::dm_f16_used();
-                                p1a_layer = p1a_layer || fused::p1a_used();
+                                dm16_used = !q8_l && fused::dm_f16_used();
+                                p1a_layer = p1a_layer || (!q8_l && fused::p1a_used());
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
@@ -7369,6 +7390,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the routed experts' input: `mixed`, or (APR) its rotated copy, which the peer / the layer
                         // split's helper also take (one rotation for both cards; `mixed` itself feeds the shared expert)
                         const float* xsrc = m.mixed;
+                        bool q8_few = false;   // fz_staged: this chunk's Q8_0 experts from F32 activations
                         constexpr int kTypeNvfp4Staged = (int) strata::quant::Type::NVFP4;
                         const bool fz_fp4 = fz_staged && mmq_gt == kTypeNvfp4Staged && mmq_dt == kTypeNvfp4Staged && fp4_tc::wanted();
                         if (fz_staged) {
@@ -7383,7 +7405,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
 #endif
                             }
+                            // few rows an expert: the weights are read about as often either way, so F32 activations cost nothing (q8_experts.hpp)
+#if STRATA_Q8_PROMPT
+                            q8_few = q8_l && rows_local <= 3 * (int64_t) order.size() && (size_t) rows_local * kFF * sizeof(float) <= m.H_bytes &&
+                                     strata::kernels::q8_experts_f32(lay.fmt[(size_t) l]);
+#endif
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            else if (q8_few) {}
+                            else if (q8_l) fused::q8_quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
@@ -8226,6 +8255,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                                 // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
                                 if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+#if STRATA_Q8_PROMPT
+                                else if (q8_few) strata::kernels::q8_experts_blobs(fz_b.blob, fz_b.e1 - fz_b.e0, m.bounds_dev + fz_b.e0, m.src_dev, m.mixed, m.H, m.Dm, m.cs);
+#endif
+                                else if (q8_l) fused::q8_experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 fused::p1a_input(nullptr, 0);
                                 if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
@@ -8515,7 +8548,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             size_t pending = 0;
                             // P4-SMALL: the layer's tables from the routed experts' row bounds (absolute, uploaded above), once; every
                             // batch of experts below reads its own experts' tiles out of them (the streamed path's fused::group, from bounds)
-                            if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
+                            if (fz_staged && !order.empty() && !q8_few) {
+                                fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
+                                if (q8_l) fused::q8_tiles(m.GU, (int) order.size(), m.cs);
+                            }
                             const bool stream_ahead = stream_ahead_enabled();
                             const size_t lookahead = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : STAGE - 1;
                             const size_t max_pending = group_resident ? (size_t) (STAGE_GRP - MMQ_GROUP) : (size_t) STAGE;
@@ -9380,7 +9416,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
         const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
-               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused_act_bytes(s, N) + 256 : 0);
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
@@ -9455,7 +9491,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.tab = (int32_t*) carve_b(tab * 4);
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
-    lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
+    lb.xa = fz ? carve_b(fused_act_bytes(s_use, N)) : nullptr;
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
@@ -9990,12 +10026,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         int fz_nrel = 0;
         fused::NativeGeom fz_geom{};
         bool lm_fp4 = false;
+        bool lm_q8 = false;
         if (fz_l) {
             const auto& f = lay.fmt[(size_t) l];
             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
             constexpr int kTypeNvfp4Lm = (int) strata::quant::Type::NVFP4;
             lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm && fp4_tc::wanted();
             if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
+            else if ((lm_q8 = fused::q8_pair(f.gu_type, f.d_type))) fused::q8_quantize_act(lb.mixed, Sn, N, lb.xa, cs);
             else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
         }
         mmq::GatherGroup gg;
@@ -10074,6 +10112,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const int ngx = (int) (gp.j1 - gp.j0);
                 pt.mark(kPfGemmGU, cs);
                 fused::group_bounds(d_bounds + gp.b_at, ngx, m.GU, cs);
+                if (lm_q8) fused::q8_tiles(m.GU, ngx, cs);
                 fused::Batch fb;
                 fb.e0 = 0;
                 fb.e1 = ngx;
@@ -10081,6 +10120,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fused::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                else if (lm_q8) fused::q8_experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 fused::p1a_input(nullptr, 0);
                 for (int i = 0; i < fz_nrel; ++i) {   // the group's staged blobs are read: their slots are free

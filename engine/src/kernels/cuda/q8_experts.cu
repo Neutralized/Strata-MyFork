@@ -110,6 +110,19 @@ __global__ void __launch_bounds__(WAVES * 32) q8_row_down_kernel(const int32_t* 
     down(row_blob(ids, base, extra, g), g, g + 1, [](int e) { return e; }, first_row(), h, out);
 }
 
+// a short prompt's experts: g is the expert at b.at[g], its entries are [start[g], start[g + 1])
+struct Blobs { const uint8_t* at[kQ8Blobs]; };
+__global__ void __launch_bounds__(WAVES * 32) q8_blobs_gate_up_kernel(const Blobs b, const int32_t* __restrict__ start, const int32_t* __restrict__ ent_tok,
+                                                                      const float* __restrict__ x, float* __restrict__ h) {
+    const int g = blockIdx.y;
+    gate_up((Weights) b.at[g], start[g], start[g + 1], [&](int e) { return ent_tok[e]; }, first_col(), x, h);
+}
+__global__ void __launch_bounds__(WAVES * 32) q8_blobs_down_kernel(const Blobs b, const int32_t* __restrict__ start, const float* __restrict__ h,
+                                                                   float* __restrict__ out) {
+    const int g = blockIdx.y;
+    down((Weights) b.at[g], start[g], start[g + 1], [](int e) { return e; }, first_row(), h, out);
+}
+
 void done(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return;
@@ -136,6 +149,19 @@ void q8_expert_down(const NativeExpertLayout& L, const unsigned long long* grp_p
                                                                                                              ent_dst, h, out);
     done("q8_expert_down");
 }
+void q8_experts_blobs(const uint8_t* const* blobs, int n, const int32_t* start, const int32_t* ent_tok, const float* x, float* h, float* out, void* stream) {
+    if (n < 1) return;
+    if (n > kQ8Blobs || ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(h)) & 15) != 0) {
+        std::fprintf(stderr, "q8_experts_blobs: %d experts, rows at %p and %p\n", n, (const void*) x, (void*) h);
+        std::exit(1);
+    }
+    Blobs b{};
+    for (int i = 0; i < n; ++i) b.at[i] = blobs[i];
+    const auto s = (cudaStream_t) stream;
+    q8_blobs_gate_up_kernel<<<dim3(NF / (WAVES * C), (unsigned) n), WAVES * 32, 0, s>>>(b, start, ent_tok, x, h);
+    q8_blobs_down_kernel<<<dim3(NE / (WAVES * 2 * DR), (unsigned) n), WAVES * 32, 0, s>>>(b, start, h, out);
+    done("q8_experts_blobs");
+}
 void q8_experts_row_gate_up(const int32_t* ids, int k, const uint8_t* base, const uint8_t* extra, const float* x, float* h, void* stream) {
     q8_row_gate_up_kernel<<<dim3(NF / (WAVES * C), (unsigned) k + 1), WAVES * 32, 0, (cudaStream_t) stream>>>(ids, base, extra, x, h);
     done("q8_experts_row_gate_up");
@@ -152,6 +178,7 @@ void q8_expert_down(const NativeExpertLayout&, const unsigned long long*, const 
                     float*, void*) { std::abort(); }
 void q8_experts_row_gate_up(const int32_t*, int, const uint8_t*, const uint8_t*, const float*, float*, void*) { std::abort(); }
 void q8_experts_row_down(const int32_t*, int, const uint8_t*, const uint8_t*, const float*, float*, void*) { std::abort(); }
+void q8_experts_blobs(const uint8_t* const*, int, const int32_t*, const int32_t*, const float*, float*, float*, void*) { std::abort(); }
 #endif
 
 }  // namespace strata::kernels

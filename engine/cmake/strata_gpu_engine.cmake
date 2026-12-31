@@ -949,6 +949,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(draft_parity EXCLUDE_FROM_ALL tests/cuda/draft_parity.cu)
   target_include_directories(draft_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(draft_parity PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
+  # the Q8_0 experts of a prompt chunk on the weights of a model file (HIP gfx12): error, time (tests/cuda/prompt_experts_parity.cu), on request
+  if(STRATA_ENABLE_HIP)
+    add_executable(prompt_experts_parity EXCLUDE_FROM_ALL tests/cuda/prompt_experts_parity.cu)
+    target_include_directories(prompt_experts_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(prompt_experts_parity PRIVATE strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  endif()
   # the Gyro trellis decode kernels (TQ2_T / TQK6 / TQK7) on synthetic blocks: decode-once vs per-column bitwise, output
   # checksums to compare two builds byte for byte, --bench for timings (GPU, no model)
   add_executable(tq_pascal_bench src/kernels/tq_pascal_bench.cpp)
