@@ -47,6 +47,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dec_attention.hpp"
+#include "strata/kernels/dec_head.hpp"
 #include "strata/kernels/dec_products.hpp"
 #include "strata/kernels/dec_recurrent.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -3883,7 +3884,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                     strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
                                                     (int) n_vocab_, (int) HT, cs);
-                } else {
+                } else if (head_->type() != 8 || !dec_head(head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs)) {
                     native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
                 }
             } catch (const std::exception& e) {

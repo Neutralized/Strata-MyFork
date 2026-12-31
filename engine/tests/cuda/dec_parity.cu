@@ -18,6 +18,7 @@ void prepare_checks();   // dec_attention_parity.cu
 void selection_checks();
 void attend_checks();
 void hc_checks();   // dec_hc_parity.cu
+void head_checks();   // dec_head_parity.cu
 
 namespace {
 constexpr auto& G = strata::core::kCompiledGeometry;
@@ -134,6 +135,7 @@ int main(int argc, char** argv) {
     if (part.empty() || part == "selection") selection_checks();
     if (part.empty() || part == "attend") attend_checks();
     if (part.empty() || part == "hc") hc_checks();
+    if (part.empty() || part == "head") head_checks();
     ck(cudaStreamDestroy(g_st), "destroy");
     std::printf("dec_parity: %s\n", g_fail == 0 ? "all passed" : "FAILED");
     return g_fail == 0 ? 0 : 1;

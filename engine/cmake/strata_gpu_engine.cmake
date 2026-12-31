@@ -76,6 +76,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dec_attention.cu
                           src/kernels/cuda/dec_select.cu
                           src/kernels/cuda/dec_hc.cu
+                          src/kernels/cuda/dec_head.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/native_gdn.cu
@@ -1028,7 +1029,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME mmvf_rows_parity COMMAND mmvf_rows_parity)
   set_tests_properties(mmvf_rows_parity PROPERTIES ENVIRONMENT "STRATA_MMVF_ROWS=1" TIMEOUT 120)
   if(STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)   # the decode window's joined kernels (dec_*.cu) against the ones they replace and against doubles
-    add_executable(dec_parity tests/cuda/dec_parity.cu tests/cuda/dec_layers.cu tests/cuda/dec_attention_parity.cu tests/cuda/dec_hc_parity.cu
+    add_executable(dec_parity tests/cuda/dec_parity.cu tests/cuda/dec_layers.cu tests/cuda/dec_attention_parity.cu tests/cuda/dec_hc_parity.cu tests/cuda/dec_head_parity.cu
                    tests/cuda/dec_before.cu tests/cuda/dec_before_select.cu)
     target_include_directories(dec_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda ${_strata_gpu_include_directories})
     target_link_libraries(dec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
