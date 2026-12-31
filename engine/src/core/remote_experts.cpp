@@ -8,6 +8,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/q8_experts.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -342,14 +343,16 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
             xe = d_xr_;
         }
-        strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+        L.act_f32 = !zero_copy_ && strata::kernels::q8_experts_f32(fmt);   // (rows read from the host's memory are quantized into this card's)
+        if (!L.act_f32) strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
 #if defined(STRATA_NANO)
         L.down_by_neuron = fmt.down_by_neuron;
 #endif
         if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                               groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
+                                               groups_, (int64_t) dst_.size(), L.act_f32 ? (const void*) xe : (const void*) d_q8_, d_scratch_,
+                                               zero_copy_ && !reduce ? z_out_ : d_out_, s);
     } else {
         strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
         strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,

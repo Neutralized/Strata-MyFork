@@ -1184,6 +1184,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft*, int, std::string& err) { err
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/draft_kernels.hpp"
+#include "strata/kernels/q8_experts.hpp"
+#include "strata/kernels/q8_products.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -1605,6 +1608,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+                expert_layout_.act_f32 = strata::kernels::q8_experts_f32(expert_layout_);
                 if (f_blob > 0 && f_blob != expert_layout_.bytes) {
                     err = "mtp: experts.txt blob_bytes (" + std::to_string(f_blob) + ") does not match layout (" +
                           std::to_string(expert_layout_.bytes) + ")";
@@ -1735,8 +1739,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
-        sample_ = b.take<float>(T * N);
+        shared_ = b.take<float>(T * N); parts_ = b.take<float>(std::max(T * K, K + 1) * N); y_ = b.take<float>(T * N);
+        sample_ = b.take<float>(T * N); sh_gate_ = b.take<float>(T); pick_scratch_ = b.take<uint8_t>(strata::kernels::draft_pick_scratch_bytes());
         {
             const strata::kernels::GrShapes gsh{g.n_embd, g.hc, g.hc_lr};
             uint8_t* gr_mem = b.take<uint8_t>(strata::kernels::gr_workspace_bytes(gsh));
@@ -2175,6 +2179,15 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    {
+        using namespace strata::kernels;
+        const auto* se = (const uint8_t*) q8("mlp.shared_expert.gate_proj.weight");
+        joined_ = draft_kernels_ok(g_->n_embd, g_->hc, ss_->k) && q8_products_ok(g_->n_embd) && q8_products_ok(g_->n_head * g_->head_dim) &&
+                  dense4_ == nullptr && !mtp_q8_sm60() && (dhead_ != nullptr ? dhead_type_ : head->type()) == (int) GGML_Q8_0 && native_experts_ &&
+                  expert_layout_.act_f32 && se != nullptr && q8("mlp.shared_expert.up_proj.weight") == se + expert_layout_.up_off &&
+                  q8("mlp.shared_expert.down_proj.weight") == se + expert_layout_.down_off;
+        shared_blob_ = se;
+    }
     return true;
 }
 
@@ -2342,11 +2355,11 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
     const bool full = step_row0 >= 0;
     if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
-    if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err)) return false;
-    return !full || record_rest(step_row0, cs, err);
+    if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err, full)) return false;
+    return !full || record_rest(step_row0, cs, err, joined_);
 }
 
-bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err, bool with_q) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
@@ -2364,7 +2377,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
         g_mp.stamp(0, cs);
-        if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
+        const NativeEmbed* const ne = native_embed();
+        const bool own_rows = joined_ && ne != nullptr && ne->type() == 30;   // draft_inputs reads a BF16 table itself
+        if (own_rows) {
+        } else if (ne != nullptr) {   // plan v0.3 P6: the GGUF-form table
             ne->gather_dev(tok_, T, emb_, cs);
         } else {
             const auto* codes = (const uint8_t*) we->data;
@@ -2373,23 +2389,35 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
-        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
-        g_mp.stamp(1, cs);
-        if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
-            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
-        else
-            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
-        for (int c0 = 0; c0 < T * HC; c0 += 8) {
-            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
-            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        if (joined_) {
+            DraftInputs in;
+            if (own_rows) { in.table = (const uint16_t*) ne->rows(); in.tok = tok_; }
+            else in.emb = emb_;
+            in.emb_gamma = f32("pre_fc_norm_embedding.weight"); in.emb_out = en_;
+            in.hidden = Rin_; in.hidden_gamma = f32("pre_fc_norm_hidden.weight"); in.hidden_out = hn_; in.per_stream = hnorm_stream_;
+            if (step_in_ != nullptr) { in.copies[0] = step_in_[0]; in.copies[1] = step_in_[1]; in.n_copies = 2; }
+            draft_inputs(in, T, EPS, cs);
+            g_mp.stamp(1, cs);
+            draft_input_products(wp_fc_hidden, wp_fc_embedding, hn_, en_, R_, T, cs);
+        } else {
+            native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+            native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+            native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
+            g_mp.stamp(1, cs);
+            if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
+                native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            else
+                native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            for (int c0 = 0; c0 < T * HC; c0 += 8) {
+                const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+                native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+                native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            }
+            add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         }
-        add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         g_mp.stamp(2, cs);
         // ---- the attention hyper-connection
-        const bool qfuse_hc = mtp_qfuse_hc_on();
+        const bool qfuse_hc = !joined_ && mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -2407,9 +2435,16 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         }
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
-        if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        if (joined_) {
+            int wt_q = 0;
+            const Q8Part p[3] = {{wp_k_proj, mixed_, N, kcur_, NKV * HD, (int) (NKV * HD), T}, {wp_v_proj, mixed_, N, vcur_, NKV * HD, (int) (NKV * HD), T},
+                                 {wq("self_attn.q_proj.weight", wt_q), mixed_, N, qfull_, NH * 2 * HD, (int) (NH * 2 * HD), 1}};
+            q8_products(p, with_q ? 3 : 2, N, cs);
+        } else {
+            if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+            native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+            native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        }
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {
@@ -2472,7 +2507,60 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
 }
 
-bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+// coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft (counter = this
+// cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
+void MtpDrafter::record_coupled_sample(const int32_t* step, cudaStream_t cs) {
+    using namespace strata::kernels;
+    const bool sub = dhead_ != nullptr;
+    const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+    if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
+        spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                          cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
+                          spec_gate_pick(), spec_draft_temp_scale(), cs);
+    else
+        coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                             cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
+}
+
+// One row: the router and the shared expert's gate (one launch where bf16_gemv has the pair, else two); the top-k; the routed experts and the shared one, gate/up then down; their
+// sum; the last read (2), which also writes that sum into the streams; the head's rows.
+void MtpDrafter::record_joined_end(cudaStream_t cs) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    const int64_t N = g.n_embd, K = ss_->k, NX = g.n_expert;
+    const uint16_t *gate = bf16("mlp.gate.weight"), *sgate = bf16("mlp.shared_expert_gate.weight");
+    if (!bf16_gemv_fp32_mmvf_multi_aux(mixed_, N, gate, logits_, NX, N, NX, 1, sgate, sh_gate_, 1, cs)) {
+        bf16_gemv_fp32_mmvf_multi(mixed_, N, gate, logits_, NX, N, NX, 1, cs);
+        bf16_gemv_fp32_mmvf_multi(mixed_, N, sgate, sh_gate_, 1, N, 1, 1, cs);
+    }
+#ifdef STRATA_Q4_OPT
+    if (native_router_enabled() && strata::core::q4_router_fast(NX, K)) native_router_topk_logits(logits_, ids_, w_, 1, cs);
+    else
+#endif
+        router_top10(logits_, 1, (int) NX, (int) K, ids_, w_, cs);
+    g_mp.stamp(9, cs);
+    float* const h = (float*) hit_scratch_;
+    q8_experts_row_gate_up(ids_, (int) K, experts_, shared_blob_, mixed_, h, cs);
+    q8_experts_row_down(ids_, (int) K, experts_, shared_blob_, h, parts_, cs);
+    g_mp.stamp(10, cs);
+    g_mp.stamp(11, cs);
+    draft_combine(parts_, w_, sh_gate_, y_, cs);
+    g_mp.stamp(12, cs);
+    FusedGrArgs fa;
+    fa.R = R_; fa.R_out = R_; fa.apply = true; fa.bo_prev = y_; fa.inj_prev = inj2_;
+    fa.w_norm = f32("hyper_connection_mixer.hc_norm.weight");
+    fa.w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+    fa.w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+    fa.eps = EPS; fa.lo = lo_; fa.rs = rs_; fa.inject_out = dummy_inj_; fa.mixed = sample_;
+    fused_gr_read_multi(&fa, 1, xn_, cs);
+    g_mp.stamp(13, cs);
+    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    const Q8Part p{dhead_ != nullptr ? (const void*) dhead_ : head_->weights(), sample_, N, head_logits_, nv, (int) nv, 1};
+    q8_products(&p, 1, N, cs);
+    g_mp.stamp(14, cs);
+}
+
+bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, bool q_done) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
     const ModelGeometry& g = *g_;
@@ -2490,7 +2578,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);   // #783 PR-f
     try {
         // ---- dense attention over every cell
-        native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        if (joined_ && !q_done) {
+            const Q8Part p{wp_q_proj, mixed_, N, qfull_, NH * 2 * HD, (int) (NH * 2 * HD), T};
+            q8_products(&p, 1, N, cs);
+        } else if (!joined_) native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
         if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
@@ -2516,11 +2607,16 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
-        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        if (joined_) {
+            const Q8Part p{wp_o_proj, attn32_, NH * HD, bo_, N, (int) N, T};
+            q8_products(&p, 1, NH * HD, cs);
+        } else {
+            native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+            native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        }
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
-        const bool qfuse_hc = mtp_qfuse_hc_on();
+        const bool qfuse_hc = !joined_ && mtp_qfuse_hc_on();
         bool q8_mlp = false;
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -2538,6 +2634,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
         g_mp.stamp(8, cs);
+        if (joined_) {
+            record_joined_end(cs);
+            if (coupled_rec_) record_coupled_sample(step, cs);   // (else the caller's record_pick)
+            return true;
+        }
         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
         // combine, the write
         NativeSharedWeights nsw;
@@ -2611,9 +2712,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
-            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                  (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+            if (!expert_layout_.act_f32) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                                  expert_layout_.act_f32 ? (const void*) mixed_ : (const void*) hit_xq_, hit_scratch_, parts_, cs);
         } else {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
@@ -2692,15 +2793,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
-            // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
-            // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
-            if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
-                spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
-                                  cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
-                                  spec_gate_pick(), spec_draft_temp_scale(), cs);
-            else
-                coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
-                                     cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
+            record_coupled_sample(step, cs);
             return true;
         }
         if (argmax_rows_wanted()) {
@@ -2720,6 +2813,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         return false;
     }
     return true;
+}
+
+void MtpDrafter::record_pick(int j, cudaStream_t cs) {
+    strata::kernels::DraftPick p;
+    p.logits = head_logits_; p.n = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_); p.table = dhead_ != nullptr ? dvocab_ : nullptr;
+    p.R = R_; p.R_next = Rin_; p.R_words = g_->hc * g_->n_embd;
+    p.tok = tok_; p.force = force_on_ ? m_force_ : nullptr; p.out = m_out_; p.prob = m_prob_; p.j = j; p.scratch = pick_scratch_;
+    strata::kernels::draft_pick(p, cs);
+    g_mp.stamp(15, cs);
 }
 
 namespace {
@@ -2786,21 +2888,23 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     copy_from_mapped_multi(in, 7, cs_);
-    ok = record_front(T, 0, cs_, err);
+    ok = record_front(T, 0, cs_, err, T == 1);
     if (ok) {
         if (T > 1) {
             copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
-            native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+            if (!joined_) native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
-        ok = record_rest(ra, cs_, err);
+        ok = record_rest(ra, cs_, err, joined_ && T == 1);
         coupled_rec_ = false;
     }
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    const bool pick = ok && joined_ && !coupled;
+    if (pick) record_pick(0, cs_);
+    else if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    if (ok && !pick && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 
@@ -2816,16 +2920,20 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
-    copy_from_mapped_multi(in, 2, cs_);
+    if (joined_) step_in_ = in;
+    else copy_from_mapped_multi(in, 2, cs_);
     coupled_rec_ = coupled;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
+    step_in_ = nullptr;
     coupled_rec_ = false;
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    const bool pick = ok && joined_ && !coupled;
+    if (pick) record_pick(j, cs_);
+    else if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    if (ok && !pick && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 

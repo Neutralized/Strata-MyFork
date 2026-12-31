@@ -451,7 +451,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     f.act_bytes = row_size_of(vdt_g, n_embd);
     f.h_bytes = row_size_of(vdt_d, n_ff);
-    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+    if (q8_expert_acts_f32(gu_type, d_type, n_embd, n_ff) && n_ff <= FF) {   // (the pool's ff rows hold the intermediate)
+        f.gu_act = f.d_act = kNativeActF32;
+        f.act_bytes = (size_t) n_embd * sizeof(float);
+        f.h_bytes = (size_t) n_ff * sizeof(float);
+        f.h_f32 = true;
+    }
+    if (f.act_bytes > kNativeActBytes || (!f.h_f32 && f.h_bytes > kNativeHBytes)) {
 #endif
         err = "native experts: activation larger than the pool's buffers";
         return false;
@@ -572,6 +578,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+    if (f.gu_act == kNativeActF32) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act).from_float(x, dst, f.n_embd);
@@ -591,6 +598,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+    if (f.d_act == kNativeActF32) { if (dst != h) std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act).from_float(h, dst, f.n_ff);
@@ -615,11 +623,50 @@ int native_gu_mt_min(int gu_type) {
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
+#if !defined(STRATA_NANO)
+namespace {
+// Q8_0 rows times F32 activations on a CPU without AVX2 and FMA: kq_avx2.cpp's sums, one lane at a time
+float q8f32_dot_plain(const uint8_t* w, int nb, const float* x) {
+    float acc[8] = {};
+    for (int b = 0; b < nb; ++b, w += 34, x += 32) {
+        uint16_t half;
+        std::memcpy(&half, w, 2);
+        const int e = (half >> 10) & 31, m = half & 1023;
+        const float mag = e == 0 ? std::ldexp((float) m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp((float) (m | 1024), e - 25);
+        const float d = half & 0x8000 ? -mag : mag;
+        const int8_t* q = (const int8_t*) w + 2;
+        for (int l = 0; l < 8; ++l) {
+            float s = (float) q[l] * x[l];
+            for (int i = 1; i < 4; ++i) s = std::fma((float) q[i * 8 + l], x[i * 8 + l], s);
+            acc[l] = std::fma(d, s, acc[l]);
+        }
+    }
+    const float a = acc[0] + acc[4], b = acc[1] + acc[5], c = acc[2] + acc[6], d = acc[3] + acc[7];
+    return (a + c) + (b + d);
+}
+int rows_ahead(size_t row) { return row_pf_bytes() > 0 ? (int) ((size_t) (row_pf_bytes() + (int) row - 1) / row) : 0; }
+}  // namespace
+#endif
+
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
 #if defined(STRATA_NANO)
     if (f.gu_type == kMxfp4Type) { mx::nano_up_rows<Arithmetic>(f, blob, act, nt, ff, r0, r1); return; }
+#else
+    if (f.gu_act == kNativeActF32) {   // Q8_0: the same operations a token in any group, so in both arithmetics
+        const auto* x = (const float* const*) act;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (cpu_avx2_ok()) { q8f32_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, x, nt, ff, r0, r1, rows_ahead(f.gu_row), row_pf_hint()); return; }
+#endif
+        for (int r = r0; r < r1; ++r)
+            for (int t = 0; t < nt; ++t) {
+                const float g = q8f32_dot_plain(blob + (size_t) r * f.gu_row, (int) f.n_embd / 32, x[t]);
+                const float u = q8f32_dot_plain(blob + f.up_off + (size_t) r * f.gu_row, (int) f.n_embd / 32, x[t]);
+                ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+            }
+        return;
+    }
 #endif
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
@@ -856,6 +903,16 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
                       int r0, int r1) {
 #if defined(STRATA_NANO)
     if (f.d_type == kMxfp4Type) { mx::nano_down_rows<Arithmetic>(f, blob, hq, nt, out, r0, r1); return; }
+#else
+    if (f.d_act == kNativeActF32) {
+        const auto* h = (const float* const*) hq;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (cpu_avx2_ok()) { q8f32_rows(blob + f.down_off, f.d_row, (int) f.n_ff, h, nt, out, r0, r1, rows_ahead(f.d_row), row_pf_hint()); return; }
+#endif
+        for (int r = r0; r < r1; ++r)
+            for (int t = 0; t < nt; ++t) out[t][r] = q8f32_dot_plain(blob + f.down_off + (size_t) r * f.d_row, (int) f.n_ff / 32, h[t]);
+        return;
+    }
 #endif
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.

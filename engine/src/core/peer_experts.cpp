@@ -9,6 +9,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/q8_experts.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -464,7 +465,10 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
         );
 
         const float* cur_x = d_x_m + (size_t) tb * H;
-        if (f.had_gu) {
+        const bool act_f32 = strata::kernels::q8_experts_f32(f);   // Q8_0 experts: the rows as they are, on this card first
+        if (act_f32) {
+            strata::kernels::copy_from_mapped(d_x_, cur_x, (int64_t) n * H, s);
+        } else if (f.had_gu) {
             strata::kernels::hadamard_rows(cur_x, d_x_, n, H, f.had_block, d_sx_, s);
             strata::kernels::quantize_q8_1_rows(d_x_, n, H, d_q8_, s);
         } else {
@@ -476,9 +480,10 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
         L.down_by_neuron = f.down_by_neuron;
 #endif
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+        L.act_f32 = act_f32;
         strata::kernels::native_expert_grouped(
             L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
-            CAP, CAP, d_q8_, d_scratch_, d_out_, s
+            CAP, CAP, act_f32 ? (const void*) d_x_ : (const void*) d_q8_, d_scratch_, d_out_, s
         );
 
         strata::kernels::scatter_rows_and_signal_fixed_f32(
@@ -551,14 +556,15 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         const auto& f = lay.fmt[(size_t) layer];
         // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
         if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
-        strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+        L.act_f32 = strata::kernels::q8_experts_f32(f);
+        if (!L.act_f32) strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
 #if defined(STRATA_NANO)
         L.down_by_neuron = f.down_by_neuron;
 #endif
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
-        strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
-                                               d_scratch_, d_out_, s);
+        strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows,
+                                               L.act_f32 ? (const void*) d_x_ : (const void*) d_q8_, d_scratch_, d_out_, s);
     } else {
         err = "peer experts: only native packs are supported";
         return false;

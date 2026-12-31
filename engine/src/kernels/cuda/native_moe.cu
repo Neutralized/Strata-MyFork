@@ -23,12 +23,15 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+
+#include "lane_ops.cuh"
 
 namespace strata::kernels {
 namespace {
@@ -148,6 +151,55 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
     sum.w += sh.w;
     output4[c4] = sum;
 }
+#if !defined(STRATA_NANO)   // (Nano's window: nano_expert_combine_norm)
+// combine_k10_vec4_hits with the wait for the CPU's rows and their copy folded in: block = 512 columns of a token
+__global__ void combine_cpu_rows_kernel(const volatile uint32_t* flag, uint32_t value, const float4* cpu4, const float4* __restrict__ hits4,
+                                        const int32_t* __restrict__ dst, const int32_t* __restrict__ count, const float* __restrict__ weights,
+                                        const float4* __restrict__ shared4, float4* __restrict__ output4, int64_t n4) {
+    const int tk = blockIdx.y, lane = threadIdx.x & 31;
+    const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    // the token's ranks whose rows are the card's
+    uint32_t mask = 0;
+    const int nh = *count;
+#pragma unroll 1
+    for (int b = 0; b < nh; b += 32) {
+        const int r = b + lane < nh ? dst[b + lane] - tk * KU : -1;
+        mask |= r >= 0 && r < KU ? 1u << r : 0u;
+    }
+    mask |= lanes::lane_xor<16>(mask); mask |= lanes::lane_xor<8>(mask); mask |= lanes::lane_xor<4>(mask); mask |= lanes::lane_xor<2>(mask); mask |= lanes::lane_xor<1>(mask);
+    cpu4 += (int64_t) tk * KU * n4 + c4;
+    hits4 += (int64_t) tk * KU * n4 + c4;
+    float4 p[KU];
+    float w[KU];
+    const bool in = c4 < n4;
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {   // what the card has, while the CPU computes
+        w[k] = weights[tk * KU + k];
+        p[k] = in && ((mask >> k) & 1u) ? hits4[k * n4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    const float4 sh = in ? shared4[tk * n4 + c4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (threadIdx.x == 0) {
+        while (*lanes::global_mem(flag) < value) strata_spin_pause();
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (!in) return;
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {
+        if ((mask >> k) & 1u) { p[k].x = 0.0f + p[k].x; p[k].y = 0.0f + p[k].y; p[k].z = 0.0f + p[k].z; p[k].w = 0.0f + p[k].w; }   // (-0 -> +0, as the add onto a zeroed row)
+        else p[k] = cpu4[k * n4];
+    }
+    float4 sum = make_float4(p[0].x * w[0], p[0].y * w[0], p[0].z * w[0], p[0].w * w[0]);
+#pragma unroll
+    for (int k = 1; k < KU; ++k) {
+        sum.x = fmaf(p[k].x, w[k], sum.x);
+        sum.y = fmaf(p[k].y, w[k], sum.y);
+        sum.z = fmaf(p[k].z, w[k], sum.z);
+        sum.w = fmaf(p[k].w, w[k], sum.w);
+    }
+    output4[tk * n4 + c4] = make_float4(sum.x + sh.x, sum.y + sh.y, sum.z + sh.z, sum.w + sh.w);
+}
+#endif
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -199,6 +251,29 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
         reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+bool native_moe_combine_cpu_rows_supported(const float* cpu_rows, const float* hits, const float* shared, const float* output, int64_t n_embd,
+                                           int64_t k, int n_tok) {
+#if !defined(STRATA_NANO)
+    return cpu_rows != nullptr && ((uintptr_t) hits & 15u) == 0 && native_moe_combine_hits_supported(cpu_rows, shared, output, n_embd, k, n_tok);
+#else
+    (void) cpu_rows; (void) hits; (void) shared; (void) output; (void) n_embd; (void) k; (void) n_tok;
+    return false;
+#endif
+}
+void native_moe_combine_cpu_rows(const uint32_t* flag, uint32_t value, const float* cpu_rows, const float* hits, const int32_t* dst,
+                                 const int32_t* count, const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                 int n_tok, void* stream) {
+    if (!stream || flag == nullptr || !native_moe_combine_cpu_rows_supported(cpu_rows, hits, shared, output, n_embd, k, n_tok))
+        throw std::invalid_argument("native MoE combine (CPU rows) requires a flag, the shape's top-k, aligned spans");
+#if !defined(STRATA_NANO)
+    const int64_t n4 = n_embd >> 2;
+    combine_cpu_rows_kernel<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        flag, value, reinterpret_cast<const float4*>(cpu_rows), reinterpret_cast<const float4*>(hits), dst, count, weights,
+        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+#endif
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {

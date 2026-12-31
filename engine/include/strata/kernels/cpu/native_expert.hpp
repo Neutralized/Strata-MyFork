@@ -22,10 +22,14 @@ constexpr size_t native_act_bytes_for(int64_t n) {
     const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
     return q8k > q81 ? q8k : q81;
 }
-/// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292); never below the
-/// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).
+/// Whether an expert takes F32 activations although its weights are quantized: Q8_0 gate, up and down (q8_experts.hpp has the card's side).
+constexpr bool q8_expert_acts_f32(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    return gu_type == 8 && d_type == 8 && n_embd == strata::core::kCompiledGeometry.n_embd && n_ff == strata::core::kCompiledGeometry.n_ff;
+}
+/// Bytes of the largest activation any native layer uses: a row of F32 values (Q8_0 experts, Nano), never below 4096.
 inline constexpr size_t kNativeActBytes =
-    native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 4096;
+    (size_t) strata::core::kCompiledGeometry.n_embd * sizeof(float) > 4096 ? (size_t) strata::core::kCompiledGeometry.n_embd * sizeof(float) : 4096;
+static_assert(native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) <= kNativeActBytes);
 /// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292); never below 1024,
 /// and it grows with the compiled expert width (1024 values as Q8_K need 1168).
 inline constexpr size_t kNativeHBytes =
@@ -55,7 +59,7 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
-    /// Nano MXFP4: the down rows read the F32 intermediate as it is (h_bytes = n_ff floats).  The pool hands its
+    /// Nano MXFP4 and Q8_0 experts: the down rows read the F32 intermediate as it is (h_bytes = n_ff floats).  The pool hands its
     /// own ff rows to native_down_rows instead of quantizing them into its hq buffers (which are sized for int8).
     bool h_f32 = false;
     /// MXFP4 down rows stored by neuron (mxfp4_by_neuron.hpp) instead of as in the GGUF: the form of every blob behind
@@ -71,8 +75,16 @@ constexpr size_t kNvfp4Tail = 16;
 constexpr int kMxfp4Type = 39;
 constexpr size_t kMxfp4BlockBytes = 17;
 constexpr float kNanoActClamp = 16.0f;
-/// The F32 "activation format" of an MXFP4 layer (gu_act / d_act): ggml's GGML_TYPE_F32 id.
+/// The F32 "activation format" of an MXFP4 or Q8_0 layer (gu_act / d_act): ggml's GGML_TYPE_F32 id.
 constexpr int kNativeActF32 = 0;
+
+/// A Q8_0 expert back on int8 activations: a Hadamard-folded layer, whose rotation runs in front of the quantizers.
+inline void q8_expert_acts_int8(NativeFmt& f) {
+    f.gu_act = f.d_act = 8;   // Q8_0, 34 bytes of 32 values
+    f.act_bytes = (size_t) (f.n_embd / 32) * 34;
+    f.h_bytes = (size_t) (f.n_ff / 32) * 34;
+    f.h_f32 = false;
+}
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
