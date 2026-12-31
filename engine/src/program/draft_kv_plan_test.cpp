@@ -1,10 +1,9 @@
 // src/program/draft_kv_plan_test.cpp - which path computes the draft layer's prompt K/V (header-only, CPU).
 //
-//   1. STRATA_SPLIT_MTP_BATCH: unset, empty, 0 and text that is not a number are off; any other whole number is on;
-//   2. one GPU: the batched pass is tried whatever the variable says (the default before this change);
-//   3. a layer split: the default stays the drafter's own pass, silently; with the variable on the batched pass is
-//      tried, unless the pack has no GGUF-form token table, which is reported instead;
-//   4. no draft layer: nothing is tried and nothing is said.
+//   1. one GPU: the batched pass is tried;
+//   2. a layer split with the drafter on its last stage: the batched pass is tried, unless the pack has no GGUF-form
+//      token table, which is reported instead; with the drafter elsewhere its own pass runs, silently;
+//   3. no draft layer: nothing is tried and nothing is said.
 #include "strata/program/draft_kv_plan.hpp"
 
 #include <cstdio>
@@ -22,38 +21,26 @@ void check(bool ok, const char* what) {
 
 int main() {
     std::printf("draft_kv_plan_test\n");
-    check(!dkv::split_env_on(nullptr), "unset is off");
-    check(!dkv::split_env_on(""), "empty is off");
-    check(!dkv::split_env_on("0"), "0 is off");
-    check(!dkv::split_env_on("off"), "text that is not a number is off");
-    check(dkv::split_env_on("1"), "1 is on");
-    check(dkv::split_env_on("2"), "any other whole number is on");
-
-    for (const bool env : {false, true})
+    for (const bool here : {false, true})
         for (const bool native : {false, true}) {
-            const dkv::Plan p = dkv::plan(true, false, env, native);
+            const dkv::Plan p = dkv::plan(true, false, here, native);
             check(p.try_batched && p.why == nullptr, "one GPU: the batched pass is tried, nothing is reported");
         }
-
-    {
-        const dkv::Plan p = dkv::plan(true, true, false, true);
-        check(!p.try_batched && p.why == nullptr, "split, variable off: the drafter's own pass, silently");
-    }
-    {
-        const dkv::Plan p = dkv::plan(true, true, false, false);
-        check(!p.try_batched && p.why == nullptr, "split, variable off, no token table: still silent");
+    for (const bool native : {false, true}) {
+        const dkv::Plan p = dkv::plan(true, true, false, native);
+        check(!p.try_batched && p.why == nullptr, "split, the drafter elsewhere: its own pass, silently");
     }
     {
         const dkv::Plan p = dkv::plan(true, true, true, true);
-        check(p.try_batched && p.why == nullptr, "split, variable on: the batched pass is tried on the last stage");
+        check(p.try_batched && p.why == nullptr, "split, the drafter on the last stage: the batched pass is tried there");
     }
     {
         const dkv::Plan p = dkv::plan(true, true, true, false);
-        check(!p.try_batched && p.why != nullptr, "split, variable on, no token table: declined with a reason");
+        check(!p.try_batched && p.why != nullptr, "split, no token table: declined with a reason");
     }
     for (const bool multi : {false, true})
-        for (const bool env : {false, true}) {
-            const dkv::Plan p = dkv::plan(false, multi, env, true);
+        for (const bool here : {false, true}) {
+            const dkv::Plan p = dkv::plan(false, multi, here, true);
             check(!p.try_batched && p.why == nullptr, "no draft layer: nothing tried, nothing said");
         }
 

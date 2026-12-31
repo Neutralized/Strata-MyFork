@@ -37,9 +37,8 @@ int main() {
     // concurrent_read_off (STRATA_PIPED_CONCURRENT): runs with nothing set; each setting alone keeps it off, named
     CHECK(concurrent_read_off({}) == nullptr);
     bool ConcurrentReadSetup::*const each[] = {
-        &ConcurrentReadSetup::prefill_help, &ConcurrentReadSetup::split_mtp_batch, &ConcurrentReadSetup::fs_slots,
-        &ConcurrentReadSetup::pcie_dma,     &ConcurrentReadSetup::helper_caches,   &ConcurrentReadSetup::staged_source,
-        &ConcurrentReadSetup::other_source};
+        &ConcurrentReadSetup::prefill_help,  &ConcurrentReadSetup::fs_slots,      &ConcurrentReadSetup::pcie_dma,
+        &ConcurrentReadSetup::helper_caches, &ConcurrentReadSetup::staged_source, &ConcurrentReadSetup::other_source};
     const char* named[std::size(each)] = {};
     auto same = [](const char* a, const char* b) { return a != nullptr && b != nullptr && std::strcmp(a, b) == 0; };
     for (size_t i = 0; i < std::size(each); ++i) {
@@ -50,7 +49,7 @@ int main() {
         for (size_t j = 0; j < i; ++j) CHECK(!same(named[i], named[j]));   // a reason of its own
     }
     CHECK(same(named[0], "STRATA_PREFILL_HELP"));
-    CHECK(same(named[3], "--pcie-mode dma"));
+    CHECK(same(named[2], "--pcie-mode dma"));
     // with several, the first in the struct's order is named
     for (size_t i = 0; i < std::size(each); ++i) {
         ConcurrentReadSetup s;
