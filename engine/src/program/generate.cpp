@@ -16825,6 +16825,27 @@ int main(int argc, char** argv) {
             strata::platform::name_this_thread("strata-adapt");
             strata::aux_cpus::pin_current_thread();
         };
+#if !defined(STRATA_NANO)
+        // the serial loop's round on the same kept thread (a request runs one of the two loops): joined before the next window
+        struct WorkerRound {
+            strata::core::OneWorker& w;
+            bool on = false;
+            void start(std::function<void()> job) { w.submit(std::move(job)); on = true; }
+            bool joinable() const { return on; }
+            void join() { w.wait(); on = false; }
+            ~WorkerRound() { if (on) w.wait(); }
+        };
+        std::vector<float> serial_usage;   // that round's snapshot of the routing counts
+        // Would adapt() swap anything?  Its own rule on each layer's two ends, asked before a thread is woken for the round.  A helper
+        // card's tier, the PCIe share's admission and the overlapped copies have work of their own in every round.
+        const auto round_swaps = [&](const std::vector<float>& usage_snap) -> bool {
+            if (remote_opt || peer.valid() || aov || !drive.d.fetch_avail.empty()) return true;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (strata::core::scan::swap_pays(usage_snap.data() + l * g.n_expert, host_res.data() + l * g.n_expert, (int) g.n_expert, 2.0f, o.adapt_min_gain))
+                    return true;
+            return false;
+        };
+#endif
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
@@ -16987,20 +17008,14 @@ int main(int argc, char** argv) {
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
-#if defined(STRATA_NANO)
             // Without the overlap too: copies nobody submitted wait for whatever driver call comes next, and run beside its window
             if (!swaps.empty()) (void) cudaStreamQuery(adapt_stream);
-#else
-            if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
-#endif
             (void) main_live;
             for (auto& st : stages)
                 if (st->adapt_live) {
                     const strata::core::OnDevice on(st->dev);
                     cudaEventRecord(st->adapt_ev, st->adapt_stream);
-#if defined(STRATA_NANO)
                     (void) cudaStreamQuery(st->adapt_stream);   // submitted now, as the first card's above
-#endif
                 }
             if (peer.valid()) {                   // multi-GPU: the peer takes the next most-routed CPU misses
                 std::vector<int32_t> r0 = host_res;
@@ -18847,6 +18862,9 @@ int main(int argc, char** argv) {
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
                 std::vector<float> usnap;
                 snapshot_usage(usnap);
+#if !defined(STRATA_NANO)
+                if (round_swaps(usnap))
+#endif
                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
             }
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
@@ -24125,6 +24143,9 @@ int main(int argc, char** argv) {
                 auto pl_round = [&]() {
                     pl_round_due = false;
                     snapshot_usage(pl_usage);   // (no round runs: nothing reads it)
+#if !defined(STRATA_NANO)
+                    if (!round_swaps(pl_usage)) return;
+#endif
                     pl_job = PlJob::Adapt;
                     pl_submit([&] { pl_worker_here(); pl_adapt_ok = adapt(pl_usage); });
                 };
@@ -25181,13 +25202,23 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                // the adaptive tier beside the commit and the draft (as in generate)
+#if defined(STRATA_NANO)
+                std::thread adapt_thr;
+#else
+                WorkerRound adapt_thr{pl_worker};
+#endif
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+#if defined(STRATA_NANO)
                     std::vector<float> usnap;
                     snapshot_usage(usnap);
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+#else
+                    snapshot_usage(serial_usage);
+                    if (round_swaps(serial_usage)) adapt_thr.start([&] { pl_worker_here(); adapt_ok = adapt(serial_usage); });
+#endif
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);

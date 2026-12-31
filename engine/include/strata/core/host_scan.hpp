@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && !defined(__CUDACC__)
 #define STRATA_SCAN_AVX2 1
@@ -101,6 +102,19 @@ STRATA_SCAN_FN uint64_t at_least_avx2(const float* v, float lim) {
     for (int j = 0; j < 8; ++j)
         m |= (uint64_t) (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(v + 8 * j), l, _CMP_GE_OQ)) << (8 * j);
     return m;
+}
+STRATA_SCAN_FN void swap_ends_avx2(const float* u, const int32_t* r, int n8, float& most, float& least) {   // n8: a multiple of 8
+    __m256 hi = _mm256_set1_ps(most), lo = _mm256_set1_ps(least);
+    const __m256 none_hi = hi, none_lo = lo;
+    for (int i = 0; i < n8; i += 8) {
+        const __m256 v = _mm256_loadu_ps(u + i), miss = _mm256_loadu_ps((const float*) (r + i));   // (the sign bit: not in VRAM)
+        hi = _mm256_max_ps(hi, _mm256_blendv_ps(none_hi, v, miss));
+        lo = _mm256_min_ps(lo, _mm256_blendv_ps(v, none_lo, miss));
+    }
+    alignas(32) float h[8], l[8];
+    _mm256_store_ps(h, hi);
+    _mm256_store_ps(l, lo);
+    for (int j = 0; j < 8; ++j) { most = h[j] > most ? h[j] : most; least = l[j] < least ? l[j] : least; }
 }
 STRATA_SCAN_FN size_t usage_avx2(float* u, size_t n, double* heat, float decay, float* snap) {
     const __m256 d = _mm256_set1_ps(decay);
@@ -199,6 +213,21 @@ inline int count_negative(const int32_t* v, int n) {
     for (int b = 0; b < n; b += 64)
         for (uint64_t m = negative_bits(v + b, n - b < 64 ? n - b : 64); m != 0; m &= m - 1) ++c;
     return c;
+}
+
+/// Can the adaptive tier swap anything in a layer: its most used missing expert (r < 0), used at least `enough`, is ahead of the least
+/// used resident one by `gain`.
+inline bool swap_pays(const float* u, const int32_t* r, int n, float enough, float gain) {
+    float most = -std::numeric_limits<float>::infinity(), least = std::numeric_limits<float>::infinity();
+    int i = 0;
+#if defined(STRATA_SCAN_AVX2)
+    if (g_avx2) swap_ends_avx2(u, r, i = n & ~7, most, least);
+#endif
+    for (; i < n; ++i) {
+        if (r[i] < 0) most = u[i] > most ? u[i] : most;
+        else least = u[i] < least ? u[i] : least;
+    }
+    return most >= enough && !(most < least + gain);
 }
 
 /// One round of the routing counts: snap = u, heat += u (null: not kept), u *= decay.
