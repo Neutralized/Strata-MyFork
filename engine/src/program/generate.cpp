@@ -17747,6 +17747,27 @@ int main(int argc, char** argv) {
                     if (!why.empty()) std::fprintf(stderr, "strata serve: CUDA%d: %s\n", stp->dev, why.c_str());
                 }
             }
+#ifdef _WIN32
+            // Everything the engine pinned (experts, the K/V copy, token rows, staging), as Windows counts it for each card: the
+            // expert limits (STRATA_SPLIT_PIN_LAST_GIB ...) bound only a part of it, and too much page-locked RAM ends in a bugcheck
+            {
+                std::vector<int> devs{0};
+                (void) cudaGetDevice(&devs[0]);
+                for (const auto& stp : stages)
+                    if (std::find(devs.begin(), devs.end(), stp->dev) == devs.end()) devs.push_back(stp->dev);
+                for (const int dev : devs) {
+                    cudaDeviceProp prop{};
+                    uint64_t budget = 0, usage = 0;
+                    std::string why;
+                    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    if (strata::platform::gpu_shared_memory_budget(prop.luid, budget, usage, why))
+                        std::fprintf(stderr, "strata serve: CUDA%d: %.2f GiB of RAM pinned for it with everything loaded (Windows allows %.2f GiB)\n",
+                                     dev, (double) usage / 1073741824.0, (double) budget / 1073741824.0);
+                    else
+                        std::fprintf(stderr, "strata serve: CUDA%d: pinned RAM unknown (%s)\n", dev, why.c_str());
+                }
+            }
+#endif
         }
         // STRATA_SLOT_READ (opt-in, #5864, off until the two-card measurement: =1): the pipelined groups can read a
         // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
@@ -24048,6 +24069,13 @@ int main(int argc, char** argv) {
                 // asynchronous tier's job does host work alone: it ends)
                 auto die = [&](const std::string& m) -> int {
                     std::fprintf(stderr, "strata serve: pipelined decode: %s\n", m.c_str());
+                    // the windows as the error left them, read before the release below moves their flags (the trace: STRATA_VERIFY_TRACE=1)
+                    for (int st = 0; st < 2; ++st)
+                        for (int par = 0; par < 2; ++par)
+                            if (PV[st][par] != nullptr) PV[st][par]->trace_dump(stderr);
+                    std::fflush(stderr);
+                    pl_diag_print(stderr);
+                    std::fflush(stderr);
                     strata::core::diag_pipeline_fn().store(nullptr);
                     strata::core::release_gpu_waits(stderr);
 #if defined(STRATA_NANO)

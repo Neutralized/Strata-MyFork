@@ -128,6 +128,9 @@ public:
     /// #649 (STRATA_VERIFY_TRACE=1, opt-in): the last windows' host-side handshake events and the GPU's breadcrumbs
     /// (in mapped memory, so they read while the GPU hangs).  Nothing when the trace is off.
     void trace_dump(std::FILE* f) const;
+    /// The message of a refused graph launch: the card and the window.  HIP reports a kernel that failed at the next call, so the
+    /// window at fault can be the one before (trace_dump shows how far each of them came).
+    std::string launch_failed(int e, int64_t T, int64_t pos0) const;
 
     /// #267: raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU
     /// cannot finish drains instead of staying resident, then wait up to `timeout_ms` for its streams.  For the

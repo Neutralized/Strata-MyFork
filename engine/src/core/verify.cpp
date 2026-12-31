@@ -756,6 +756,11 @@ void Verifier::trace_ev(const char* what, int64_t step, int64_t layer, int64_t a
     e = {trace_now_ns(), this, windows, step, layer, aux, rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_), what};
 }
 
+std::string Verifier::launch_failed(int e, int64_t T, int64_t pos0) const {
+    return "verify: launch (CUDA" + std::to_string(device_) + ", " + std::to_string((long long) T) + " tokens at position " +
+           std::to_string((long long) pos0) + "): " + cudaGetErrorString((cudaError_t) e);
+}
+
 void Verifier::trace_dump(std::FILE* f) const {
     if (!g_trace || f == nullptr) return;
     static const char* names[kProfPer] = {"pre", "hc-read0", "qkv gemv", "conv", "ab", "z", "rec", "kv-idx",
@@ -4427,7 +4432,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) { err = launch_failed((int) le, T, pos0); return false; }
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
     return true;
@@ -4678,7 +4683,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
-        if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = launch_failed((int) le, T, pos0); return false; }
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
 #else
@@ -4912,7 +4917,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if defined(STRATA_VERIFY_HGL)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
-        err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
+        err = launch_failed((int) launch_result, T, pos0);
         return false;
     }
 #endif
@@ -6884,7 +6889,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = launch_failed((int) le, T, pos0); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
