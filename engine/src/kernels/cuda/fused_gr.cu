@@ -8,6 +8,7 @@
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
+#include "strata/kernels/dec_hc.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -4261,6 +4262,9 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
 
 // One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
 // memory, the by-value launch argument), whatever the window is.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO)
+namespace { int g_dec_hc[64] = {}; }   // per card, set by fused_gr_check: 0 not checked, 1 not used, 2 the read is dec_hc_read
+#endif
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                       unsigned long long* stamp_buf, int stamp_i0) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
@@ -4317,6 +4321,12 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         }
         return q8;
     }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO)
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_dec_hc[dev] == 2 && dec_hc_read(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) return q8;
+    }
+#endif
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
     static const int v3_env = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     static int split3[64] = {};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit
@@ -4752,7 +4762,8 @@ namespace {
 // tolerance on 1..4 tokens, the pending write off and on: a direct call, and the same call replayed from a captured graph
 // (the way the decode loop runs it), each against the plain read on the same inputs. Returns 2 = passed, 1 = could not run
 // (the read stays on, as before), 0 = disagrees (the caller marks the card: the default read runs).
-int rdna_gr_check(int dev, std::string* why) {
+// `dec`: the decode window's read (dec_hc.hpp) instead, which leaves lo and rs alone.
+int rdna_gr_check(int dev, std::string* why, bool dec = false) {
     constexpr int TM = 4;
     std::mt19937 rng(20261204u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -4858,14 +4869,15 @@ int rdna_gr_check(int dev, std::string* why) {
             m.xn = set[0].xn;
             m.T = T;
             launch_multi(m, kHcPlain, st, nullptr, 0, false);
-            rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
+            if (!dec) rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
+            else if (!dec_hc_read(a[1], T, set[1].xn, st)) { *why = "another shape"; verdict = 0; break; }
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 if (verdict == 2) *why = "a kernel of the check failed";
                 verdict = 0;
                 break;
             }
-            if (!close(set[1].lo, set[0].lo, (size_t) T * LR, "lo", T, apply, "") ||
-                !close(set[1].rs, set[0].rs, (size_t) T * HC, "rs", T, apply, "") ||
+            if ((!dec && !close(set[1].lo, set[0].lo, (size_t) T * LR, "lo", T, apply, "")) ||
+                (!dec && !close(set[1].rs, set[0].rs, (size_t) T * HC, "rs", T, apply, "")) ||
                 !close(set[1].inj, set[0].inj, (size_t) T * HC, "inject", T, apply, "") ||
                 !close(set[1].mixed, set[0].mixed, (size_t) T * N, "mixed", T, apply, "") ||
                 (apply != 0 && !close(set[1].R_out, set[0].R_out, (size_t) T * D, "R", T, apply, ""))) {
@@ -4878,7 +4890,8 @@ int rdna_gr_check(int dev, std::string* why) {
             bool gok = cudaMemsetAsync(set[1].R_out, 0xFF, span, st) == cudaSuccess &&
                        cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
             if (gok) {
-                rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
+                if (dec) (void) dec_hc_read(a[1], T, set[1].xn, st);
+                else rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
                 gok = cudaStreamEndCapture(st, &g) == cudaSuccess;
             }
             if (gok) gok = cudaGraphInstantiate(&ge, g, 0) == cudaSuccess;
@@ -4888,8 +4901,8 @@ int rdna_gr_check(int dev, std::string* why) {
                 verdict = 0;
             }
             if (verdict == 2 &&
-                (!close(set[1].lo, set[0].lo, (size_t) T * LR, "lo", T, apply, " under the captured graph") ||
-                 !close(set[1].rs, set[0].rs, (size_t) T * HC, "rs", T, apply, " under the captured graph") ||
+                ((!dec && !close(set[1].lo, set[0].lo, (size_t) T * LR, "lo", T, apply, " under the captured graph")) ||
+                 (!dec && !close(set[1].rs, set[0].rs, (size_t) T * HC, "rs", T, apply, " under the captured graph")) ||
                  !close(set[1].inj, set[0].inj, (size_t) T * HC, "inject", T, apply, " under the captured graph") ||
                  !close(set[1].mixed, set[0].mixed, (size_t) T * N, "mixed", T, apply, " under the captured graph") ||
                  (apply != 0 &&
@@ -4907,8 +4920,8 @@ int rdna_gr_check(int dev, std::string* why) {
     cudaFree(base);
     cudaGetLastError();
     if (verdict == 2)
-        std::fprintf(stderr, "strata hc: CUDA%d: the rdna read matches the plain read (1-%d tokens, the pending write off "
-                             "and on, a direct call and a captured graph; max diff %.2e)\n", dev, TM, (double) worst);
+        std::fprintf(stderr, "strata hc: CUDA%d: the %s read matches the plain read (1-%d tokens, the pending write off "
+                             "and on, a direct call and a captured graph; max diff %.2e)\n", dev, dec ? "decode window's two-launch" : "rdna", TM, (double) worst);
     return verdict;
 }
 
@@ -4950,6 +4963,15 @@ void fused_gr_check() {
     }
 #endif
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NANO)
+    // RDNA: the decode window's read (dec_hc.hpp) where it agrees with the plain one on this card; a switch that names another read keeps that
+    if (g_dec_hc[dev] == 0) {
+        std::string why;
+        const bool named = std::getenv("STRATA_HC_SPLIT") != nullptr || std::getenv("STRATA_GR_V3") != nullptr;
+        g_dec_hc[dev] = !named && fused_gr_supported(N, HC, LR) && rdna_gr_check(dev, &why, true) == 2 ? 2 : 1;
+        if (!named && g_dec_hc[dev] == 1) std::fprintf(stderr, "strata hc: CUDA%d: the decode window's two-launch read is not used: %s\n", dev, why.c_str());
+    }
+#endif
     const int want = env_variant();
     int v70 = 0;
     std::string why70;
