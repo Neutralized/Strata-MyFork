@@ -41,6 +41,7 @@ struct Inputs {
     bool drafter = false;           ///< the stage that carries the MTP drafter and the head
     int64_t drafter_mib = kDrafterMib; ///< VRAM reserved when `drafter` is true (larger for Q4_0 / IQ4_NL MTP packs)
     int64_t df2_bind_mib = 0;       ///< the drafter's stage with DFlash2 on it: df2_search_mib (0: no DFlash2 there)
+    int64_t window_mib = kWindowMib; ///< a later stage's verify windows: the estimate, or what they are known to take
     int64_t pipe_window_mib = 0;    ///< --pipeline-windows: a second verifier on every stage
     int64_t pipe_snap_mib = 0;      ///< --pipeline-windows 2 or more: the first stage's second GDN state
 };
@@ -71,7 +72,7 @@ size_t slots_left(size_t n, int64_t give, size_t least, Bytes bytes) {
 
 /// What the plan keeps free on the card, in MiB (generate.cpp's `reserve` before the shift).
 inline int64_t reserve_mib(const Inputs& in) {
-    return in.base_reserve_mib + in.prompt_buffers_mib + (in.later ? kWindowMib : in.pipe_snap_mib) + in.pipe_window_mib +
+    return in.base_reserve_mib + in.prompt_buffers_mib + (in.later ? in.window_mib : in.pipe_snap_mib) + in.pipe_window_mib +
            (in.drafter ? in.drafter_mib + in.df2_bind_mib : 0);
 }
 

@@ -113,6 +113,11 @@ public:
     /// `lent`: (layer * n_expert + expert, slot) of `cache`, this stage's own cache.
     bool nano_refill(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent, int64_t n_expert, std::string& err);
 #else
+    /// Gives the lent slots their experts back on this path's copy stream: the experts in page-locked RAM by DMA, between them the others
+    /// through the Stager's threads and ring, one event for a group of copies.  Waits for this path's own work first (it reads the lent
+    /// memory) and returns once every copy has landed.  `lent`: (layer * n_expert + expert, slot) of `cache`, this stage's own cache.
+    /// Any thread, while this path runs nothing.
+    bool refill_slots(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent, int64_t n_expert, std::string& err);
     /// The request's K/V, announced by the lend before it sizes a loan: `end` is the position its prompt ends at, `rows` the tokens of
     /// the read the loan is for.  The selection's score table and a streamed session's staging pool (--kv-resident) are laid out for
     /// that, not for the whole context; a short read, which fetches only the K/V cells its rows select (as a decode window does) instead
@@ -179,6 +184,11 @@ public:
     /// #340: the streamed ring's slot count for chunks that stream every expert, instead of the pinned-share rule
     /// (0 = that rule). Set before any `bytes_needed`/`init` (both count the ring); STRATA_PREFILL_RING still wins.
     static void set_ring_override(int slots);
+#if !defined(STRATA_NANO)
+    /// A lent layout's staging slots (staging_ring_rule.hpp): at most this many in every size and layout made until it is set back to 0.
+    static void set_ring_limit(int slots);
+    static constexpr int kRingLeast = 32;       ///< the staged walk's slots, which every layout has
+#endif
     /// #583: the auto chunk scan's byte-budget ring, for chunks above `small_max` (0.1.39's auto chunk: a prompt that
     /// fits it keeps 0.1.39's ring).  0 slots = none.  A layer split's set_ring_override and STRATA_PREFILL_RING win.
     static void set_ring_budget(int slots, int64_t small_max);
@@ -293,12 +303,10 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
-#if defined(STRATA_NANO)
-    /// NANO: called at the very end of a stage call by every stage but the last, with the position reached: its rows are with
+    /// Called at the very end of a stage call by every stage but the last, with the position reached: its rows are with
     /// the next stage and nothing of the call uses this stage's device buffers any more.  At the end of a read the loan can so
     /// go back to the cache while the later stages still compute.  Runs on that stage's thread, with its device current.
     std::function<void(int64_t done)> on_stage_done;
-#endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;

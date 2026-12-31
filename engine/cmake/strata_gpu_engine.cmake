@@ -113,6 +113,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(NOT STRATA_SHAPE STREQUAL "nano")
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/qsa_prompt_select.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -1341,6 +1344,36 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})   # (kv_append, gate_attn)
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+
+  # The refill of the prompt path's lent slots (GPU, synthetic, no model); it holds prefill.cpp itself, to reach what a refill uses.
+  if(NOT STRATA_ARCH_NANO)
+    add_executable(refill_slots_test EXCLUDE_FROM_ALL tests/prefill/refill_slots_test.cpp)
+    target_include_directories(refill_slots_test PRIVATE ${_strata_gpu_include_directories} src/prefill)
+    target_compile_definitions(refill_slots_test PRIVATE $<TARGET_PROPERTY:strata_prefill,COMPILE_DEFINITIONS>)
+    target_link_libraries(refill_slots_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  endif()
+
+  # The prompt path's buffers: bytes_needed against carve for every chunk size (addresses only, no model, no kernels; the q4_lite shape).
+  if(STRATA_SHAPE STREQUAL "q4_lite")
+    add_executable(prompt_layout_sizes_test EXCLUDE_FROM_ALL tests/prefill/prompt_layout_sizes_test.cpp)
+    target_include_directories(prompt_layout_sizes_test PRIVATE ${_strata_gpu_include_directories} src/prefill)
+    target_compile_definitions(prompt_layout_sizes_test PRIVATE $<TARGET_PROPERTY:strata_prefill,COMPILE_DEFINITIONS>)
+    target_link_libraries(prompt_layout_sizes_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  endif()
+
+  if(NOT STRATA_SHAPE STREQUAL "nano")
+    # A prompt read's selection without a table of scores against the FP32 scores and the reference top-k (one card, no model).
+    add_executable(qsa_prompt_select_test EXCLUDE_FROM_ALL tests/prefill/qsa_prompt_select_test.cpp)
+    target_include_directories(qsa_prompt_select_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_prompt_select_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
+
+  # The staged prompt walk's expert order (cached first, streamed in groups) against id order, bit for bit (GPU, synthetic, no model; the q4_lite expert shape).
+  if(STRATA_SHAPE STREQUAL "q4_lite")
+    add_executable(expert_order_test EXCLUDE_FROM_ALL tests/prefill/expert_order_test.cpp)
+    target_include_directories(expert_order_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(expert_order_test PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+  endif()
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).

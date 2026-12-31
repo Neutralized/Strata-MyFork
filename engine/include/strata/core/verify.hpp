@@ -142,6 +142,10 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
+    /// The bytes init() takes on the current card for windows of up to `max_t` tokens: counted, nothing is allocated.  0: init would refuse.
+    /// (set_pcie_share_off comes first.)  A Nano verifier's are nano_device_bytes.
+    static uint64_t device_bytes(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, int max_t);
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
@@ -221,8 +225,8 @@ public:
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
-    /// `logits` false (with `on` false): nobody reads the windows' logits either; a Nano window then ends at the head's input rows
-    /// (final_R, #879's check on them).  The other builds compute them all the same.
+    /// `logits` false (with `on` false): nobody reads the windows' logits either; a window then ends at the head's input rows
+    /// (final_R, #879's check on them).
     void set_head_sampling(bool on, bool logits = true) {
         head_sampling_ = on;
         head_logits_wanted_ = on || logits;
@@ -857,6 +861,23 @@ private:
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
+    // The last stage's windows of a read (set_head_sampling(false, false)): they end at the head's input, [ar_off_][sel_long_][T]
+    cudaGraphExec_t exec_read_[2][2][strata::kernels::kVerifyLongT + 1] = {};
+    bool launched_read_[2][2][strata::kernels::kVerifyLongT + 1] = {};
+    bool read_rec_ = false;    ///< record_window is recording such a graph
+    bool read_off_ = false;    ///< one of them could not be made: reads run the window's own graphs
+    bool headless() const;
+    bool size_only_ = false;           ///< device_bytes: init() counts its buffers and makes nothing
+    uint64_t size_only_bytes_ = 0;
+    bool capture_read(int T);
+    /// The graph a T-token window runs under the current variant, and whether it ran before
+    bool runs_read(int T) const { return headless() && exec_read_[ar_off_ ? 1 : 0][sel_long_][T] != nullptr; }
+    cudaGraphExec_t window_exec(int T) const {
+        return runs_read(T) ? exec_read_[ar_off_ ? 1 : 0][sel_long_][T] : ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    }
+    bool& window_launched(int T) {
+        return runs_read(T) ? launched_read_[ar_off_ ? 1 : 0][sel_long_][T] : ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    }
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
