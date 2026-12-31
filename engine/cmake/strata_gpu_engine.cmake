@@ -1393,6 +1393,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(expert_order_test EXCLUDE_FROM_ALL tests/prefill/expert_order_test.cpp)
     target_include_directories(expert_order_test PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(expert_order_test PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    # the prompt's BF16 products with their inputs in one and in two parts, against exact sums (GPU, synthetic, no model)
+    add_executable(bf16x2_test EXCLUDE_FROM_ALL tests/prefill/bf16x2_test.cpp)
+    target_include_directories(bf16x2_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(bf16x2_test PRIVATE strata_prefill ${_strata_gpu_runtime_target})
   endif()
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
