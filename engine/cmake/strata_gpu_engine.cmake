@@ -107,6 +107,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(NOT STRATA_SHAPE STREQUAL "nano")
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/qsa_prompt_select.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -1316,6 +1319,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(prompt_layout_sizes_test PRIVATE ${_strata_gpu_include_directories} src/prefill)
     target_compile_definitions(prompt_layout_sizes_test PRIVATE $<TARGET_PROPERTY:strata_prefill,COMPILE_DEFINITIONS>)
     target_link_libraries(prompt_layout_sizes_test PRIVATE strata_engine strata_prefill strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+  endif()
+
+  if(NOT STRATA_SHAPE STREQUAL "nano")
+    # A prompt read's selection without a table of scores against the FP32 scores and the reference top-k (one card, no model).
+    add_executable(qsa_prompt_select_test EXCLUDE_FROM_ALL tests/prefill/qsa_prompt_select_test.cpp)
+    target_include_directories(qsa_prompt_select_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_prompt_select_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
 
   # The staged prompt walk's expert order (cached first, streamed in groups) against id order, bit for bit (GPU, synthetic, no model; the q4_lite expert shape).

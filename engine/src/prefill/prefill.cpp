@@ -74,6 +74,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_prompt_select.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
@@ -1656,11 +1657,21 @@ struct Prefill::Impl {
     std::vector<int32_t> steps_host;
     PinnedUpload steps_up;
     int32_t* sel_ids = nullptr;
-    float* sel_scores = nullptr;          // [sel_batch, max_blocks]
+    float* sel_scores = nullptr;          // select_floats
     float* tp_ref_sc = nullptr;           // STRATA_SELECT_TWO_PASS_CHECK=1 when m.attn is too small: today's row and ids
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
     int64_t sel_batch = 256, max_blocks = 0;
+    /// T queries of q_idx without the table, into sel_ids (steps_dev / steps_host: theirs)
+    bool select_rows(const float* pooled, int64_t T, const strata::kernels::QsaShapes& s) {
+        namespace k = strata::kernels;
+        bool ok = true;
+        for (int64_t t0 = 0; ok && t0 < T; t0 += k::kPromptSelectRows) {
+            const int64_t nb = std::min(k::kPromptSelectRows, T - t0), last = steps_host[(size_t) ((t0 + nb - 1) * k::kStepCount + k::kStepNBid)];
+            ok = k::qsa_prompt_select(pooled, q_idx + t0 * kIdxQW, steps_dev + t0 * k::kStepCount, nb, last, cap, s, sel_ids + t0 * cap, sel_scores, cs);
+        }
+        return ok;
+    }
     // KV streaming: the cells `stage` holds, and whether they are a short read's own chunk only (stage_pages)
     int64_t stage_cells = 0;
     bool stage_chunk_only = false;
@@ -2225,6 +2236,18 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     return a.used;
 }
+/// Whether the selection goes without a table of scores: the FP32 scorer's picks at every length (qsa_prompt_select.hpp).
+bool select_no_table(int64_t max_blocks) {
+    if (!strata::kernels::qsa_prompt_select_on(max_blocks)) return false;
+    static const bool check = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr;   // (it scores a second time, into the table)
+    return !check;
+}
+/// The selection's scratch: qsa_prompt_select's lists, or the table [sel_batch, max_blocks].
+size_t select_floats(size_t T, int64_t max_blocks, int64_t sel_batch) {
+    if (select_no_table(max_blocks))
+        return (size_t) strata::kernels::qsa_prompt_select_bytes(std::min((int64_t) T, strata::kernels::kPromptSelectRows)) / sizeof(float);
+    return (size_t) sel_batch * (size_t) max_blocks;
+}
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
@@ -2232,7 +2255,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
-    a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+    a.take<float>(select_floats(T, max_blocks, sel_batch), ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
 }
@@ -3239,7 +3262,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.q = b.take<float>(T * kQW, ok); m.idx_raw = b.take<float>(T * kIdxK, ok); m.q_idx = b.take<float>(T * kIdxQW, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-        m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+        m.sel_scores = b.take<float>(select_floats(T, m.max_blocks, m.sel_batch), ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
@@ -6216,7 +6239,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
+                    const bool no_table = select_no_table(m.max_blocks);
+                    if (no_table && !m.select_rows(st.idx_pooled, T, s)) {
+                        err = "prefill: the selection does not take this shape";
+                        return false;
+                    }
+                    for (int64_t t0 = 0; !no_table && t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
@@ -10561,7 +10589,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
-                        for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
+                        const bool no_table = select_no_table(m.max_blocks);
+                        if (no_table && !m.select_rows(st.idx_pooled, T, s)) {
+                            err = "prefill: the selection does not take this shape";
+                            return false;
+                        }
+                        for (int64_t q0 = 0; !no_table && q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +

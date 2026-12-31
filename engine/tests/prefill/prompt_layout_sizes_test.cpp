@@ -81,7 +81,7 @@ int layout_sizes_main() {
                 const std::pair<const void*, uint64_t> sets[] = {
                     {m.GU, fused::group_bytes(R, (int) g.n_expert)}, {m.H, fused::act_bytes(R, kFF)}, {m.Xq, fused::act_bytes(T, N)}, {m.Dm, (uint64_t) R * N * 4},
                     {m.row_sd, (uint64_t) R * 4}, {m.gated, (uint64_t) T * D * 4}, {m.xn16, (uint64_t) T * D * 2}, {m.lo, (uint64_t) T * LR * 4}, {m.lo16, (uint64_t) T * LR * 2},
-                    {m.attn_scratch, 4}, {m.sel_scores, (uint64_t) m.sel_batch * m.max_blocks * 4}, {m.y_h, (uint64_t) T * ZV * 2}};
+                    {m.attn_scratch, 4}, {m.sel_scores, select_floats((size_t) T, m.max_blocks, m.sel_batch) * 4}, {m.y_h, (uint64_t) T * ZV * 2}};
                 for (const auto& [p, n] : sets)
                     if (!pf_hc_region() && (p == m.gated || p == m.xn16 || p == m.lo || p == m.lo16)) continue;
                     else if (p == nullptr || (const uint8_t*) p < r0 || (const uint8_t*) p + n > r1) { ++bad; std::printf("T %lld: a buffer of %llu bytes is not inside the region\n", (long long) T, (unsigned long long) n); }
