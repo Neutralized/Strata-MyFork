@@ -4,8 +4,8 @@
 //   1. stb_image decodes to 8-bit RGB (JPEG, PNG, BMP, GIF first frame, ...);
 //   2. the target size is "smart_resize": both sides rounded to a multiple of patch * merge, then scaled down to the largest picture of at
 //      most max_pixels, or up to at least min_pixels (the limits are token counts times patch^2 * merge^2);
-//   3. the picture is resized to the target (bicubic, a = -0.5), as the official preprocessor does it (VitGeometry::hf_direct_resize).  Without
-//      that flag it goes llama.cpp's way: aspect ratio kept, centred on a black canvas;
+//   3. the picture is resized to the target (bicubic, a = -0.5), as the official preprocessor does it (Qwen4, VitGeometry::hf_direct_resize).
+//      Without that flag (Qwen3.8-Flash-Next) it goes llama.cpp's way: aspect ratio kept, centred on a black canvas;
 //   4. (v / 255 - mean) / std per channel, planar CHW float32.
 #pragma once
 
@@ -37,10 +37,10 @@ struct Size2 {
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err);
 bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 
-// The HF Qwen2-VL smart_resize with halves rounded away from zero, as llama.cpp has it
+// The HF Qwen2-VL smart_resize with halves rounded away from zero, as llama.cpp has it (Qwen3.8-Flash-Next)
 Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels);
 
-// Official Hugging Face smart_resize (Qwen4, Qwen3.8-Flash-Next): Python round() ties-to-even to `align`, then double-precision
+// Official Hugging Face smart_resize (Qwen4): Python round() ties-to-even to `align`, then double-precision
 // min_pixels / max_pixels bounds (used together with direct resize_bicubic, no black canvas padding).
 Size2 smart_resize_hf(int w, int h, int align, int min_pixels, int max_pixels);
 

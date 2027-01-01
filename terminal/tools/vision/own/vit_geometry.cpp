@@ -104,9 +104,13 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (!shape_is(gg, "mm.0.bias", {g.merger_hidden}, err) || !shape_is(gg, "mm.2.weight", {g.merger_hidden, g.out_dim}, err) ||
         !shape_is(gg, "mm.2.bias", {g.out_dim}, err))
         return false;
-    // The preprocessor_config of Qwen4 and of Qwen3.8-Flash-Next names the same class (Qwen2VLImageProcessorFast): sides rounded ties to even,
-    // the whole picture resized to them, no black border.
-    g.hf_direct_resize = g.projector == "qwen3vl_merger";
+    // Qwen4 (and Qwen3.6, projection_dim=2048) follows the official preprocessor_config: sides rounded ties to even, the whole picture resized to
+    // them, no black border.  Qwen3.8-Flash-Next (out_dim=2560) keeps the border although its config names the same preprocessor: with it the
+    // model misread 1 of 951 six-digit numbers in screenshots, resized the official way 13.
+    std::string model_name;
+    gg.get_str("general.name", model_name);
+    const bool is_qwen4_name = model_name.find("Qwen4") != std::string::npos || model_name.find("qwen4") != std::string::npos;
+    g.hf_direct_resize = (g.projector == "qwen3vl_merger") && (g.out_dim == 2048 || is_qwen4_name);
     return true;
 }
 

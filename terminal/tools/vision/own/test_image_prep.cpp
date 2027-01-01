@@ -2,8 +2,9 @@
 //
 //   strata-vision-own-prep-check <mmproj.gguf> <oracle dir> <min_tokens> <max_tokens> <image> [<image> ...]
 // The oracle files come from strata-vision-prep-oracle (oracle_prep.cpp) run with the same limits.  For every image: our decode, smart_resize,
-// bicubic resize and normalisation must reproduce the oracle's float buffer exactly (same size, every value equal).  mtmd pads to the target, we
-// resize to it (hf_direct_resize): its files differ where a side is rounded; files written from the official preprocessing (Pillow) are equal.
+// bicubic resize and normalisation must reproduce the oracle's float buffer exactly (same size, every value equal).  mtmd pads to the target;
+// with hf_direct_resize (Qwen4) we resize to it: there its files differ where a side is rounded, and files written from the official preprocessing
+// (Pillow) are equal.
 // Without images it only runs the self-checks of smart_resize.
 #include "image_prep.h"
 
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
         CHECK(smart_resize(64, 48, 32, 8192, 4194304).w * smart_resize(64, 48, 32, 8192, 4194304).h >= 8192);
         CHECK(smart_resize(0, 5, 32, 8192, 4194304) == (Size2{0, 0}));
     }
-    // --- the official smart_resize_hf + direct bicubic resize (Qwen4, Qwen3.8-Flash-Next) ---
+    // --- the official smart_resize_hf + direct bicubic resize (Qwen4) ---
     {
         const int align = 32, mn = 8 * 1024, mx = 4096 * 1024;
         // Primary F26 regression: 672x336 (336/32 = 10.5 -> ties-to-even 10 -> 320)
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
         for (float v : prep_q4.chw) if (std::fabs(v - 1.0f) > 1e-6f) { any_nonwhite = true; break; }
         CHECK(!any_nonwhite);
 
-        // The other way (hf_direct_resize=false) keeps exact legacy sizing + padding unchanged
+        // Qwen3.8-Flash-Next (hf_direct_resize=false) keeps exact legacy sizing + padding unchanged
         CHECK(prepared_size(672, 336, g_legacy, 8, 4096) == (Size2{672, 352}));
         CHECK(prepared_size(640, 400, g_legacy, 8, 4096) == (Size2{640, 416}));
         CHECK(prepare_image(white, g_legacy, 8, 4096, prep_legacy, err_legacy, &res_legacy));
