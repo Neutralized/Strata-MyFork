@@ -862,6 +862,90 @@ int main() {
               "matches report the entry's serial");
     }
     {
+        // a layer split cannot borrow: what it takes is moved out of the cache whole, so a conversation that only shares the
+        // start of every new chat with the prompt is taken when that loses no more tokens than it saves, and left parked otherwise
+        auto cp = [](size_t n, bool pinned = false) {
+            ConversationCheckpoint c; c.ids.assign(n, 1); c.pinned = pinned; return c;
+        };
+        auto chat = [&](size_t n, std::vector<ConversationCheckpoint> cks, int32_t own = 2) {   // a shared start of 40 tokens, then its own text
+            SavedConversation s = image({});
+            s.live.ids.assign(n, own);
+            std::fill(s.live.ids.begin(), s.live.ids.begin() + 40, 1);
+            for (auto& c : cks) if (c.ids.size() > 40) std::fill(c.ids.begin() + 40, c.ids.end(), own);
+            s.checkpoints = std::move(cks);
+            return s;
+        };
+        auto prompt = [](size_t same, int64_t own) {   // `same` tokens of the chat, then text of its own
+            std::vector<int64_t> p(same, 2);
+            std::fill(p.begin(), p.begin() + 40, 1);
+            p.insert(p.end(), 5, own);
+            return p;
+        };
+        constexpr int64_t end = 40;   // the shared start: a header of 20 tokens, the system prompt
+        ConversationCache cache(1 << 20, 4);
+        check(cache.put(chat(300, {cp(20), cp(40), cp(150), cp(250)})), "park a long chat: header, system prompt, two turns");
+        const auto fresh = cache.best(prompt(40, 9), {}, true);
+        check(fresh.tokens == 40 && cache.borrows(fresh) && !cache.worth_taking(fresh, 20, end) && !cache.worth_taking(fresh, 0, end),
+              "a new chat with the same system prompt leaves the long one parked");
+        check(cache.worth_taking(fresh, 20, 39) && cache.worth_taking(fresh, 20, -1),
+              "past the shared start, or without a turn token: taken as before");
+        const auto next = cache.best(prompt(300, 9), {}, true);
+        check(next.live && next.tokens == 300 && cache.worth_taking(next, 20, end), "the same chat going on is taken");
+        const auto again = cache.best(prompt(250, 9), {}, true);
+        check(!again.live && again.tokens == 250 && cache.worth_taking(again, 249, 1000), "its re-rendered last reply is taken");
+        const auto fork = cache.best(prompt(150, 9), {}, true);
+        check(fork.tokens == 150 && cache.borrows(fork) && cache.worth_taking(fork, 140, end),
+              "the same chat forked at an earlier turn is taken, whatever its old tail holds");
+        check(cache.size() == 1 && cache.find(fresh.serial) != nullptr, "asking changes nothing");
+        SavedConversation gone = cache.take(cache.index_of(fresh.serial));
+        check(!cache.worth_taking(fresh, 0, end), "a match whose entry went is not taken");
+        check(cache.put(chat(60, {cp(20), cp(40), cp(55)}, 4)), "park a short chat in its place");
+        const auto small = cache.best(prompt(40, 9), {}, true);
+        check(small.index == fresh.index && !cache.worth_taking(fresh, 0, end), "a stale serial does not take the entry that has its index now");
+        check(small.tokens == 40 && cache.borrows(small) && cache.worth_taking(small, 0, end), "20 tokens lost, 40 saved: taken");
+        check(cache.worth_taking(small, 20, end), "20 lost, 20 saved: taken");
+        check(!cache.worth_taking(small, 21, end), "20 lost, 19 saved: left parked");
+        // several parked chats: the best match among those worth taking
+        const auto pick = [&](int64_t have, int64_t shared_end) {
+            const auto may = [&](const ConversationCache::Match& m) { return cache.worth_taking(m, have, shared_end); };
+#ifdef STRATA_WITH_LOOP
+            return cache.best(prompt(40, 9), {}, true, 0, may);
+#else
+            return cache.best(prompt(40, 9), {}, true, may);
+#endif
+        };
+        check(cache.put(std::move(gone)), "park the long chat again, the newest now");
+        const auto both = cache.best(prompt(40, 9), {}, true);
+        check(both.tokens == 40 && both.serial != small.serial, "two equal matches: the newest, long one is the best");
+        check(pick(20, end).serial == small.serial && pick(20, end).tokens == 40, "the short older one is taken instead");
+        check(pick(20, -1).serial == both.serial, "without a turn token: the best one as before");
+        check(cache.put(chat(70, {cp(20), cp(40), cp(65)}, 5)), "a third chat, 30 tokens past the shared start");
+        const auto third = cache.best(prompt(40, 9), {}, true);
+        check(pick(20, end).serial == small.serial, "three equal matches, 20 saved: only the shortest may go");
+        check(pick(0, end).serial == third.serial, "40 saved: the newest of the two that may go");
+        check(pick(21, end).tokens == 0 && cache.size() == 3, "19 saved: none, all stay parked");
+        ConversationCache other(1 << 20, 4);
+        SavedConversation header = image({});   // another client's short chat: the same header, its own system prompt
+        header.live.ids.assign(30, 3);
+        std::fill(header.live.ids.begin(), header.live.ids.begin() + 20, 1);
+        header.checkpoints = {cp(20), cp(25)};
+        std::fill(header.checkpoints[1].ids.begin() + 20, header.checkpoints[1].ids.end(), 3);
+        check(other.put(std::move(header)) && other.put(chat(300, {cp(20), cp(40), cp(250)})), "a short chat with the header only, a long one");
+        const auto may = [&](const ConversationCache::Match& m) { return other.worth_taking(m, 0, end); };
+#ifdef STRATA_WITH_LOOP
+        const auto shorter = other.best(prompt(40, 9), {}, true, 0, may);
+#else
+        const auto shorter = other.best(prompt(40, 9), {}, true, may);
+#endif
+        check(other.best(prompt(40, 9), {}, true).tokens == 40 && shorter.tokens == 20 && shorter.index == 0,
+              "the longest match may not go, a shorter one in another chat may");
+        ConversationCache pins(1 << 20, 4);
+        check(pins.put(chat(300, {cp(20), cp(40, true), cp(250)})), "park a long chat with a pinned prefix");
+        const auto pin = pins.best(prompt(40, 9), {}, true);
+        check(pin.tokens == 40 && !pins.borrows(pin) && pins.worth_taking(pin, 20, end), "a pinned prefix is taken as before");
+        check(!pins.worth_taking(pins.best(std::vector<int64_t>{5, 6, 7}, {}, true), 0, end), "no match, nothing to take");
+    }
+    {
         // the outgoing conversation fits only in the guarded donor's room: make_room refuses before evicting anything
         auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
         SavedConversation a = image({1, 2, 3, 4, 10, 11});

@@ -327,6 +327,7 @@ public:
         bool live = false;
         uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
     };
+    struct AnyMatch { bool operator()(const Match&) const { return true; } };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
@@ -422,12 +423,12 @@ public:
                entries_.size() < slots_ && bytes() <= budget_ - held - incoming;
     }
 
-    template<class Token>
+    template<class Token, class May = AnyMatch>   // (`may`: only the matches it allows count)
 #ifdef STRATA_WITH_LOOP
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, May may = {}) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec, May may = {}) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
@@ -443,7 +444,7 @@ public:
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = live || e.chain ? conversation_prefix_shared(c, shared, prompt.size(), images)
                                                   : conversation_prefix(c, prompt, images);
-                if (n > best.tokens) best = {i, n, live, serials_[i]};
+                if (const Match m{i, n, live, serials_[i]}; n > best.tokens && may(m)) best = m;
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
@@ -496,6 +497,14 @@ public:
             deepest = std::max(deepest, c.ids.size());
         }
         return (size_t) m.tokens < deepest;
+    }
+    // A layer split cannot borrow, it restores whole images only: taking an entry that borrows() would leave parked moves it into
+    // the session, and the new request overwrites everything after the match.  When the match lies in the start that new chats
+    // share (up to `shared_end`, -1: none), that is worth it only if it loses no more tokens than it saves over `have`, what the
+    // request reuses without it.  Any other match is taken as before; a stale one never.
+    bool worth_taking(const Match& m, int64_t have, int64_t shared_end) const {
+        if (m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        return m.tokens > shared_end || !borrows(m) || (int64_t) entries_[m.index].live.ids.size() - m.tokens <= m.tokens - have;
     }
     // The entry with this identity: its index (SIZE_MAX: gone), or the entry itself (nullptr: gone; the pointer is
     // valid until the cache changes).

@@ -119,6 +119,36 @@ int main() {
         check(eviction_victim(st.data(), st.size(), 6, t4) == 1, "the root is never the victim, tail flag or not");
         check(eviction_victim(st.data(), st.size(), 6, nullptr) == 1, "no tail flags: the plain policy");
     }
+    {   // a template's header (root) + the client's system prompt, kept like a pin while a chat's turns rotate
+        std::vector<int64_t> lens = {5000, 9000};
+        std::vector<uint64_t> stamps = {1, 2};
+        for (int turn = 1; turn <= 12; ++turn) {
+            lens.push_back(9000 + 500 * turn);
+            stamps.push_back(uint64_t(2 + turn));
+            if (lens.size() <= 6) continue;
+            bool keep[7];
+            for (size_t i = 0; i < lens.size(); ++i) keep[i] = lens[i] == 9000;
+            const size_t v = eviction_victim(stamps.data(), stamps.size(), 6, nullptr, keep);
+            lens.erase(lens.begin() + (std::ptrdiff_t) v);
+            stamps.erase(stamps.begin() + (std::ptrdiff_t) v);
+        }
+        check(lens.size() == 6 && lens[0] == 5000 && lens[1] == 9000 && lens.back() == 15000,
+              "header root and system prompt stay, the newest turns rotate");
+    }
+    {   // one system turn holds everything, or the header is too short for a root: the flags change no victim
+        bool same = true;
+        const bool none[7] = {}, root[7] = {true};
+        for (uint64_t seed = 1; seed <= 2000; ++seed) {
+            uint64_t x = seed * 2654435761u, st[7];
+            for (uint64_t& v : st) v = (x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60;
+            for (size_t n = 2; n <= 7; ++n)
+                for (int64_t cap = 1; cap <= 6; ++cap) {
+                    const size_t v = eviction_victim(st, n, cap, nullptr);
+                    same &= eviction_victim(st, n, cap, nullptr, none) == v && eviction_victim(st, n, cap, nullptr, root) == v;
+                }
+        }
+        check(same, "no system prompt behind a header: the same victims as before");
+    }
     {   // pin=N: a pinned shared prefix is never the victim, however stale its stamp
         const std::vector<uint64_t> st = {1, 2, 30, 4, 5, 6, 7};
         const bool pin1[7] = {false, true, false, false, false, false, false};
