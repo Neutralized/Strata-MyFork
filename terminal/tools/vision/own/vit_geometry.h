@@ -40,10 +40,11 @@ struct VitGeometry {
     float rope_theta = 10000.0f;
     float mean[3] = {0.5f, 0.5f, 0.5f};
     float stdv[3] = {0.5f, 0.5f, 0.5f};
-    int min_tokens = 8;               // the image's token limits (Qwen's preprocessor_config; --min-tokens / --max-tokens override)
+    int min_tokens = 64;              // the image's token limits (Qwen's preprocessor_config; --min-tokens / --max-tokens override)
     int max_tokens = 4096;
     int merger_in = 0;                // width * merge^2
     int merger_hidden = 0;            // mm.0's output width
+    bool hf_direct_resize = false;    // the official preprocessor_config: ties-to-even smart_resize + direct bicubic resize (no black padding)
 
     // tokens a patch grid gives: (w / merge) * (h / merge) for a w x h patch grid
     int align() const { return patch * merge; }   // image sides are multiples of this

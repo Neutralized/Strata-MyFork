@@ -104,6 +104,9 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (!shape_is(gg, "mm.0.bias", {g.merger_hidden}, err) || !shape_is(gg, "mm.2.weight", {g.merger_hidden, g.out_dim}, err) ||
         !shape_is(gg, "mm.2.bias", {g.out_dim}, err))
         return false;
+    // The preprocessor_config of Qwen4 and of Qwen3.8-Flash-Next names the same class (Qwen2VLImageProcessorFast): sides rounded ties to even,
+    // the whole picture resized to them, no black border.
+    g.hf_direct_resize = g.projector == "qwen3vl_merger";
     return true;
 }
 
